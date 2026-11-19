@@ -91,25 +91,33 @@ pub async fn map_port(internal_port: u16) -> Option<Grant> {
 // MARK: - Gateway
 
 /// The default gateway's IPv4 address, if the platform can name one.
+///
+/// Every branch goes through [`agi_platform::std_command`], never
+/// `std::process::Command::new`. `route` and `ip` are console programs, and
+/// this crate is linked into the window binary, which is a Windows-subsystem
+/// program with no console of its own: a child started without
+/// `CREATE_NO_WINDOW` is given a brand new console window, so enumerating the
+/// route table put a black rectangle on screen for as long as `route print -4`
+/// took to finish. The helper is a plain `Command` off Windows.
 pub async fn default_gateway() -> Option<IpAddr> {
     let output = tokio::task::spawn_blocking(|| {
         #[cfg(target_os = "macos")]
         {
-            std::process::Command::new("route")
+            agi_platform::std_command("route")
                 .args(["-n", "get", "default"])
                 .output()
                 .ok()
         }
         #[cfg(target_os = "linux")]
         {
-            std::process::Command::new("ip")
+            agi_platform::std_command("ip")
                 .args(["route", "show", "default"])
                 .output()
                 .ok()
         }
         #[cfg(target_os = "windows")]
         {
-            std::process::Command::new("route")
+            agi_platform::std_command("route")
                 .args(["print", "-4"])
                 .output()
                 .ok()
@@ -146,16 +154,32 @@ pub async fn default_gateway() -> Option<IpAddr> {
     }
     #[cfg(target_os = "windows")]
     {
-        for line in text.lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 3 && fields[0] == "0.0.0.0" && fields[1] == "0.0.0.0" {
-                if let Ok(ip) = fields[2].parse() {
-                    return Some(ip);
-                }
-            }
+        if let Some(gateway) = gateway_from_route_print(&text) {
+            return Some(gateway);
         }
     }
     linux_gateway()
+}
+
+/// The gateway of the default route in `route print -4`'s table.
+///
+/// The table's default row is `0.0.0.0  0.0.0.0  <gateway>  <interface>  <metric>`;
+/// every other row (on-link routes, the interface list above the table) either
+/// fails the address test or carries `On-link` where the gateway would be.
+///
+/// Compiled on every host so the parser has a test everywhere; only the Windows
+/// branch of [`default_gateway`] calls it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn gateway_from_route_print(text: &str) -> Option<IpAddr> {
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 3 && fields[0] == "0.0.0.0" && fields[1] == "0.0.0.0" {
+            if let Ok(ip) = fields[2].parse() {
+                return Some(ip);
+            }
+        }
+    }
+    None
 }
 
 /// `/proc/net/route` as a fallback (and the only source on a bare Linux).
@@ -515,5 +539,48 @@ mod tests {
         let (_, control) =
             upnp_control(description, "http://10.0.0.1/desc.xml").expect("a service");
         assert_eq!(control, "http://10.0.0.1/ctl/ppp");
+    }
+
+    /// A captured `route print -4`, trimmed to the parts the parser walks.
+    const ROUTE_PRINT: &str = r#"
+===========================================================================
+Interface List
+ 13...bc 0f 2b 8a 4c 11 ......Realtek PCIe GbE Family Controller
+  1...........................Software Loopback Interface 1
+ 19...00 15 5d 9a 3f 02 ......Hyper-V Virtual Ethernet Adapter
+===========================================================================
+
+IPv4 Route Table
+===========================================================================
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0      192.168.1.1      192.168.1.50     25
+        127.0.0.0        255.0.0.0         On-link         127.0.0.1    331
+        127.0.0.1  255.255.255.255         On-link         127.0.0.1    331
+    192.168.1.0    255.255.255.0         On-link      192.168.1.50    281
+  255.255.255.255  255.255.255.255         On-link         127.0.0.1    331
+===========================================================================
+Persistent Routes:
+  Network Address          Netmask  Gateway Address  Metric
+          0.0.0.0          0.0.0.0      192.168.1.1  Default
+===========================================================================
+"#;
+
+    #[test]
+    fn route_print_yields_the_default_gateway() {
+        assert_eq!(
+            gateway_from_route_print(ROUTE_PRINT),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))
+        );
+    }
+
+    #[test]
+    fn route_print_without_a_default_route_yields_nothing() {
+        // A machine with no default route: on-link rows only, so nothing has
+        // `0.0.0.0 0.0.0.0` in the destination/netmask columns.
+        let text = "Network Destination        Netmask          Gateway       Interface  Metric\n\
+                    127.0.0.0        255.0.0.0         On-link         127.0.0.1    331\n";
+        assert_eq!(gateway_from_route_print(text), None);
+        assert_eq!(gateway_from_route_print(""), None);
     }
 }
