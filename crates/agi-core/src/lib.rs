@@ -882,6 +882,31 @@ impl Core {
             .unwrap_or_default()
     }
 
+    /// Drop one roster device and every connection it holds.
+    ///
+    /// A build with no phone server answers `false`, which is the honest
+    /// answer: there is no roster here to remove anything from.
+    pub fn revoke_device(&self, id: &str) -> bool {
+        let source = self
+            .devices
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        source.is_some_and(|source| source.revoke_device(id))
+    }
+
+    /// Drop every token this account minted for one device.
+    pub fn revoke_account_device(&self, account: &str, device: &str) -> usize {
+        let source = self
+            .devices
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        source
+            .map(|source| source.revoke_account_device(account, device))
+            .unwrap_or(0)
+    }
+
     pub fn attach_pairing(&self, source: Arc<dyn PairingSource>) {
         *self
             .pairing
@@ -3049,6 +3074,29 @@ impl Core {
                 let removed = self.peers.remove(&id);
                 CommandResponse::ok(json!({ "removed": removed }))
             }
+            Command::DeviceForget { id } => {
+                // Local only: the roster is this computer's, and a phone that
+                // was provisioned here loses its connection with its token.
+                let removed = self.revoke_device(&id);
+                CommandResponse::ok(json!({ "removed": removed }))
+            }
+            Command::AccountDeviceRemove { device_id } => {
+                // The account id is read before the call: a successful removal
+                // may be followed by a refused session (the caller removed
+                // itself, or the session expired), and the tokens minted for
+                // that account still have to go.
+                let account = self.account.user_id();
+                match self.account.remove_device(&device_id).await {
+                    Ok(user) => {
+                        let account = user.as_ref().map(|user| user.id.clone()).or(account);
+                        if let Some(account) = account {
+                            self.revoke_account_device(&account, &device_id);
+                        }
+                        CommandResponse::ok(json!({ "removed": true, "user": user }))
+                    }
+                    Err(error) => CommandResponse::error(error.code, error.message),
+                }
+            }
             Command::Account => {
                 // A reading from the relay is better than a cached one, but a
                 // launch with no network must still draw the last known account.
@@ -3833,6 +3881,26 @@ impl Core {
 pub trait DeviceStatusSource: Send + Sync {
     /// Every phone that may connect, with whether it is connected now.
     fn device_views(&self) -> Vec<agi_protocol::api::DeviceView>;
+
+    /// Revoke one roster entry and close its live connections.
+    ///
+    /// The default answers `false`: a build that composes no phone server (a
+    /// test, a daemon without one) has nothing to revoke, and the window then
+    /// says so instead of claiming a deletion that never happened.
+    fn revoke_device(&self, _id: &str) -> bool {
+        false
+    }
+
+    /// Revoke every token this account minted for one device, and close their
+    /// connections. Returns how many were revoked.
+    ///
+    /// A device may hold a phone token (`account:<user>:<device>`) and a peer
+    /// token (`peer:<user>:<device>`), each maybe scoped to an engine; removing
+    /// the device has to kill all of them, which is why matching lives here
+    /// rather than in the account client.
+    fn revoke_account_device(&self, _account: &str, _device: &str) -> usize {
+        0
+    }
 }
 
 pub trait PairingSource: Send + Sync {

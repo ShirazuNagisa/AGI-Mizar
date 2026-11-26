@@ -330,6 +330,8 @@ export interface AccountUser {
 
 /** A phone paired to this computer, as the kernel sees it. */
 export interface DeviceStatus {
+  /** The roster id; what `device_forget` takes. */
+  id: string
   name: string
   /** The hardware the phone reported (`iPhone17,1`), when it reported one. */
   model?: string
@@ -569,6 +571,8 @@ export type Command =
   | { op: 'selfhost_desktops' }
   | { op: 'peer_pair'; room: string; code: string }
   | { op: 'peer_forget'; id: string }
+  | { op: 'device_forget'; id: string }
+  | { op: 'account_device_remove'; deviceId: string }
   | { op: 'account' }
   | { op: 'account_login'; identifier: string; password: string }
   | { op: 'account_logout' }

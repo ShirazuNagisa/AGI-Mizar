@@ -657,6 +657,70 @@ impl AccountService {
             .map_err(|_| AccountError::new("BAD_ANSWER", "the computer's hello was not readable"))
     }
 
+    /// Remove one device from the account, then read the account again.
+    ///
+    /// `DELETE /account/v1/devices/{id}` revokes the device's session on the
+    /// relay. The answer is the account object because the window has to lose
+    /// the row at once; `Ok(None)` means the relay refused *this* session (401)
+    /// and the local one has been dropped, exactly as [`refresh`] does. Any
+    /// other refusal — `SELF_DEVICE` for the calling device, `NO_SUCH_DEVICE`
+    /// for an id that is gone — is an error the window can show.
+    pub async fn remove_device(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<AccountUser>, AccountError> {
+        let Some(token) = self.token() else {
+            return Err(AccountError::new(
+                "SIGN_IN_REQUIRED",
+                "sign in to the account before removing a device",
+            ));
+        };
+        let Some(caller) = self.device_id() else {
+            return Err(AccountError::new(
+                "SIGN_IN_REQUIRED",
+                "this install has no account device id",
+            ));
+        };
+        let device_id = device_id.trim();
+        if device_id.is_empty() || device_id.contains('/') {
+            return Err(AccountError::new(
+                "MALFORMED_FRAME",
+                "that is not a device id",
+            ));
+        }
+        let response = self
+            .http
+            .delete(format!("{}/account/v1/devices/{device_id}", self.base))
+            .header("x-mizar-client-id", &caller)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|error| AccountError::new("UNREACHABLE", format!("the relay: {error}")))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            // Same rule as `refresh`: a session the relay no longer accepts is
+            // forgotten rather than kept and retried.
+            let previous = self.user().map(|user| user.id);
+            self.forget();
+            self.announce(false, previous);
+            return Ok(None);
+        }
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let (code, message, contact) = failure(&text, status);
+            return Err(AccountError {
+                code,
+                message: match contact {
+                    Some(contact) => format!("{message} ({contact})"),
+                    None => message,
+                },
+            });
+        }
+        // The device list is part of the account object, so a fresh read is what
+        // lets the window drop the row without guessing.
+        self.refresh().await
+    }
+
     /// Sign out: tell the relay, then forget the token whatever it said.
     pub async fn logout(&self) -> Result<(), AccountError> {
         let previous = self.user().map(|user| user.id);
@@ -860,6 +924,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn a_stored_session_is_read_back_without_the_password() {
@@ -942,14 +1007,19 @@ mod tests {
         assert_eq!(phones.len(), 1);
     }
 
-    /// A fake relay: `/login` and `/me`, with the envelope the real one speaks.
-    async fn fake_relay() -> (String, tokio::task::JoinHandle<()>) {
-        use axum::routing::{get, post};
-        use axum::{extract::State, Json, Router};
-        use std::sync::Arc;
+    /// What the fake relay has been told, in order.
+    #[derive(Clone, Default)]
+    struct Seen {
+        log: Arc<Mutex<Vec<String>>>,
+        /// Devices the fake has removed; `/me` stops listing them.
+        removed: Arc<Mutex<Vec<String>>>,
+    }
 
-        #[derive(Clone, Default)]
-        struct Seen(Arc<Mutex<Vec<String>>>);
+    /// A fake relay: `/login`, `/me` and device removal, with the envelope the
+    /// real one speaks.
+    async fn fake_relay() -> (String, Seen, tokio::task::JoinHandle<()>) {
+        use axum::routing::{delete, get, post};
+        use axum::{extract::State, Json, Router};
 
         async fn login(
             State(seen): State<Seen>,
@@ -961,7 +1031,7 @@ mod tests {
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or_default()
                 .to_string();
-            seen.0
+            seen.log
                 .lock()
                 .unwrap()
                 .push(format!("login {} {}", body["identifier"], device_id));
@@ -987,28 +1057,74 @@ mod tests {
                 .and_then(|value| value.to_str().ok())
                 .unwrap_or_default()
                 .to_string();
-            seen.0.lock().unwrap().push(format!("me {token}"));
+            seen.log.lock().unwrap().push(format!("me {token}"));
             if token != "Bearer session-token" {
                 return (
                     axum::http::StatusCode::UNAUTHORIZED,
                     Json(json!({"error": "UNAUTHENTICATED", "message": "no session"})),
                 );
             }
+            let removed = seen.removed.lock().unwrap().clone();
+            let mut devices = vec![
+                json!({"id": "d1", "name": "Mac", "model": "Mac", "platform": "macos",
+                       "loginAt": 1, "lastSeenAt": 2, "current": true}),
+                json!({"id": "d2", "name": "iPhone", "model": "iPhone", "platform": "ios",
+                       "loginAt": 3, "lastSeenAt": 4, "current": false}),
+            ];
+            devices.retain(|device| {
+                let id = device["id"].as_str().unwrap_or_default();
+                !removed.iter().any(|gone| gone == id)
+            });
             (
                 axum::http::StatusCode::OK,
                 Json(json!({
                     "user": {
                         "id": "u1", "username": "shirazu", "email": null,
                         "plan": "paid", "paidUntil": 1_800_000_000_000i64,
-                        "devices": [
-                            {"id": "d1", "name": "Mac", "model": "Mac", "platform": "macos",
-                             "loginAt": 1, "lastSeenAt": 2, "current": true},
-                            {"id": "d2", "name": "iPhone", "model": "iPhone", "platform": "ios",
-                             "loginAt": 3, "lastSeenAt": 4, "current": false}
-                        ]
+                        "devices": devices
                     }
                 })),
             )
+        }
+
+        /// `DELETE /account/v1/devices/{id}`: the account API's own spelling of
+        /// the path, with the session and this machine's id on the headers.
+        async fn remove_device(
+            State(seen): State<Seen>,
+            axum::extract::Path(id): axum::extract::Path<String>,
+            headers: axum::http::HeaderMap,
+        ) -> (axum::http::StatusCode, Json<Value>) {
+            let authorization = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let client = headers
+                .get("x-mizar-client-id")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            seen.log
+                .lock()
+                .unwrap()
+                .push(format!("delete {id} {authorization} {client}"));
+            match id.as_str() {
+                "self" => (
+                    axum::http::StatusCode::FORBIDDEN,
+                    Json(json!({"error": "SELF_DEVICE", "message": "this is the calling device"})),
+                ),
+                "gone" => (
+                    axum::http::StatusCode::NOT_FOUND,
+                    Json(json!({"error": "NO_SUCH_DEVICE", "message": "no such device"})),
+                ),
+                _ => {
+                    seen.removed.lock().unwrap().push(id.clone());
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({"ok": true, "deviceId": id})),
+                    )
+                }
+            }
         }
 
         async fn connect(Json(body): Json<Value>) -> Json<Value> {
@@ -1035,19 +1151,20 @@ mod tests {
             .route("/account/v1/login", post(login))
             .route("/account/v1/me", get(me))
             .route("/account/v1/connect", post(connect))
+            .route("/account/v1/devices/:id", delete(remove_device))
             .route("/account/v1/lan/certificate", post(lan_certificate))
-            .with_state(seen);
+            .with_state(seen.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (format!("http://{address}"), handle)
+        (format!("http://{address}"), seen, handle)
     }
 
     #[tokio::test]
     async fn signing_in_registers_this_machine_and_reads_the_account_back() {
-        let (base, server) = fake_relay().await;
+        let (base, _seen, server) = fake_relay().await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("account.json");
         let service = AccountService::new(base);
@@ -1074,7 +1191,7 @@ mod tests {
 
     #[tokio::test]
     async fn connecting_to_a_desktop_returns_both_credentials() {
-        let (base, server) = fake_relay().await;
+        let (base, _seen, server) = fake_relay().await;
         let dir = tempfile::tempdir().unwrap();
         let service = AccountService::new(base.clone());
         service.load(dir.path().join("account.json"));
@@ -1092,7 +1209,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_lan_certificate_is_read_back() {
-        let (base, server) = fake_relay().await;
+        let (base, _seen, server) = fake_relay().await;
         let dir = tempfile::tempdir().unwrap();
         let service = AccountService::new(base);
         service.load(dir.path().join("account.json"));
@@ -1107,7 +1224,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_revoked_session_is_forgotten_not_kept() {
-        let (base, server) = fake_relay().await;
+        let (base, _seen, server) = fake_relay().await;
         let dir = tempfile::tempdir().unwrap();
         let service = AccountService::new(base);
         service.load(dir.path().join("account.json"));
@@ -1116,6 +1233,48 @@ mod tests {
 
         assert!(service.refresh().await.unwrap().is_none());
         assert!(!service.signed_in());
+        server.abort();
+    }
+
+    /// Removing a device is one DELETE and one `/me`: the path and both headers
+    /// are the contract with the account service, and the fresh object is what
+    /// the window drops the row from.
+    #[tokio::test]
+    async fn removing_a_device_calls_the_account_api_and_reads_the_account_back() {
+        let (base, seen, server) = fake_relay().await;
+        let dir = tempfile::tempdir().unwrap();
+        let service = AccountService::new(base);
+        service.load(dir.path().join("account.json"));
+        service.login("shirazu", "hunter2").await.unwrap();
+        let caller = service.device_id().unwrap();
+
+        let user = service.remove_device("d2").await.unwrap().unwrap();
+        let ids: Vec<&str> = user
+            .devices
+            .iter()
+            .map(|device| device.id.as_str())
+            .collect();
+        assert_eq!(ids, ["d1"], "the removed phone leaves the account object");
+        let log = seen.log.lock().unwrap().clone();
+        assert_eq!(
+            &log[log.len() - 2..],
+            [
+                format!("delete d2 Bearer session-token {caller}"),
+                "me Bearer session-token".to_string(),
+            ]
+        );
+
+        // A refusal is an error and changes nothing locally.
+        let self_error = service.remove_device("self").await.unwrap_err();
+        assert_eq!(self_error.code, "SELF_DEVICE");
+        let unknown = service.remove_device("gone").await.unwrap_err();
+        assert_eq!(unknown.code, "NO_SUCH_DEVICE");
+        assert!(
+            service.signed_in(),
+            "a refusal does not sign this machine out"
+        );
+        assert!(service.remove_device("  ").await.is_err());
+
         server.abort();
     }
 }

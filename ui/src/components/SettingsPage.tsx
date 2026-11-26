@@ -52,6 +52,11 @@ interface SettingsPageProps {
   server: ServerView
   /** Called after a saved server choice so the window can reread and reconnect. */
   onServerChanged: () => Promise<void>
+  /**
+   * Remove one device: `accountDevice` picks the relay first (the account's
+   * list) or this computer's roster only (a locally paired phone).
+   */
+  onRemoveDevice: (id: string, accountDevice: boolean) => Promise<void>
   theme: ThemePreference
   onThemeChange: (theme: ThemePreference) => void
   kernel: Kernel
@@ -84,6 +89,7 @@ export function SettingsPage({
   serverConnected,
   server,
   onServerChanged,
+  onRemoveDevice,
   theme,
   onThemeChange,
   kernel,
@@ -148,6 +154,9 @@ export function SettingsPage({
                         : (account?.devices.filter((device) => device.platform !== 'ios') ?? [])
                     }
                     online={onlineDesktops}
+                    onRemove={
+                      selfHosted ? undefined : (device) => onRemoveDevice(device.id, true)
+                    }
                     empty={
                       selfHosted
                         ? '自建服务器不提供账户设备列表'
@@ -163,8 +172,8 @@ export function SettingsPage({
                       selfHosted
                         ? // The local roster knows the paired phones without an
                           // account; that is what a self-hosted install has.
-                          devices.map((device, index) => ({
-                            id: `local-${index}`,
+                          devices.map((device) => ({
+                            id: device.id,
                             name: device.name,
                             model: device.model ?? '',
                             platform: 'ios',
@@ -177,12 +186,11 @@ export function SettingsPage({
                     online={
                       selfHosted
                         ? new Set(
-                            devices.flatMap((device, index) =>
-                              device.online ? [`local-${index}`] : [],
-                            ),
+                            devices.filter((device) => device.online).map((device) => device.id),
                           )
                         : phoneOnlineIds(account, devices, running)
                     }
+                    onRemove={(device) => onRemoveDevice(device.id, !selfHosted)}
                     empty={
                       selfHosted
                         ? '还没有配对的手机'
@@ -607,36 +615,111 @@ function DeviceList({
   devices,
   online,
   empty,
+  onRemove,
 }: {
   devices: import('../api').AccountDevice[]
   online: Set<string>
   empty: string
+  /**
+   * Remove one row, when this caller may: an account's device asks the relay,
+   * a self-hosted install's local roster does not.
+   */
+  onRemove?: (device: import('../api').AccountDevice) => Promise<void>
 }) {
   if (devices.length === 0) return <Empty>{empty}</Empty>
   return (
     <div className="flex flex-col gap-2">
       {devices.map((device) => (
-        <div key={device.id} className="flex items-center gap-3">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 text-[12px] text-fg">
-              <span
-                className={
-                  online.has(device.id)
-                    ? 'size-2 shrink-0 bg-fg'
-                    : 'size-2 shrink-0 border border-fg'
-                }
-              />
-              <span className="truncate">{device.name}</span>
-              {device.current ? (
-                <span className="mz-border px-1 text-[12px]">本机</span>
-              ) : null}
-            </div>
-            <div className="truncate text-[12px] text-muted">
-              {device.model} · 最近 {relative(device.lastSeenAt)}
-            </div>
+        <DeviceRow
+          key={device.id}
+          device={device}
+          online={online.has(device.id)}
+          onRemove={onRemove}
+        />
+      ))}
+    </div>
+  )
+}
+
+/**
+ * One device row, with its own two-step removal.
+ *
+ * The first press turns the row's button into the question ("确认删除") and the
+ * second one asks the kernel. A native `confirm` would block the window on every
+ * tap and cannot be styled; the revert timer keeps a stale question from
+ * deleting a device minutes later.
+ */
+function DeviceRow({
+  device,
+  online,
+  onRemove,
+}: {
+  device: import('../api').AccountDevice
+  online: boolean
+  onRemove?: (device: import('../api').AccountDevice) => Promise<void>
+}) {
+  const [confirming, setConfirming] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    if (!confirming) return
+    const timer = window.setTimeout(() => setConfirming(false), 3000)
+    return () => window.clearTimeout(timer)
+  }, [confirming])
+  // The machine the window is drawn on is the one thing the operator cannot
+  // remove from here: it would end the session they are using.
+  const removable = onRemove !== undefined && !device.current
+  const remove = async () => {
+    if (onRemove === undefined || busy) return
+    if (!confirming) {
+      setConfirming(true)
+      setError(null)
+      return
+    }
+    setConfirming(false)
+    setBusy(true)
+    setError(null)
+    try {
+      await onRemove(device)
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : '删除失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 text-[12px] text-fg">
+            <span className={online ? 'size-2 shrink-0 bg-fg' : 'size-2 shrink-0 border border-fg'} />
+            <span className="truncate">{device.name}</span>
+            {device.current ? (
+              <span className="mz-border px-1 text-[12px]">本机</span>
+            ) : null}
+          </div>
+          <div className="truncate text-[12px] text-muted">
+            {device.model} · 最近 {relative(device.lastSeenAt)}
           </div>
         </div>
-      ))}
+        {removable ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={busy}
+            aria-label={confirming ? `确认删除 ${device.name}` : `删除 ${device.name}`}
+            onClick={() => void remove()}
+            className={confirming ? 'bg-ink text-bg' : undefined}
+          >
+            {busy ? '删除中…' : confirming ? '确认删除' : '删除'}
+          </Button>
+        ) : null}
+      </div>
+      {error === null ? null : (
+        <p className="text-[12px] leading-5 text-muted">
+          <span className="bg-ink px-1 text-bg">{error}</span>
+        </p>
+      )}
     </div>
   )
 }

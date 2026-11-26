@@ -678,6 +678,13 @@ impl Tunnels {
             let prefs = core.remote_prefs();
             prefs.enabled && prefs.allow_wan
         }));
+        // A device removed from the account is revoked here as well: the relay
+        // revokes the account-side session, and the host drops the tokens it
+        // minted for that device plus any socket still holding one.
+        let mizar = Arc::clone(&self.mizar);
+        client.set_device_revoked_hook(Arc::new(move |account: &str, device: &str| {
+            agi_core::DeviceStatusSource::revoke_account_device(&*mizar, account, device);
+        }));
         client
     }
 

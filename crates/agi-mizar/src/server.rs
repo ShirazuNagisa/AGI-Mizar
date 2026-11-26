@@ -82,6 +82,13 @@ pub struct MizarServer {
     relay: Mutex<Option<Arc<RelayClient>>>,
     /// Notices every connected phone receives: today, that the tunnel moved.
     notices: broadcast::Sender<Value>,
+    /// Roster ids that were just revoked.
+    ///
+    /// A revocation happens on the window's thread (or the relay's), while the
+    /// socket that has to be closed belongs to `serve_peer`'s task. A broadcast
+    /// is the one-way signal between them: every open connection listens, and
+    /// the one whose device id matches sends its last frame and leaves.
+    revoked: broadcast::Sender<String>,
     /// Devices whose app is on screen: they see an approval already, so waking
     /// them for it is noise. Presence is host-local, never sent to the relay.
     foreground: Mutex<std::collections::HashSet<String>>,
@@ -346,6 +353,41 @@ impl agi_core::DeviceStatusSource for MizarServer {
             })
             .collect()
     }
+
+    /// Revoke one roster entry and close its sockets.
+    ///
+    /// The roster write and the disconnect are one operation from the caller's
+    /// point of view: a token that is revoked but still has a socket open would
+    /// keep reading this computer's sessions until it happened to reconnect.
+    fn revoke_device(&self, id: &str) -> bool {
+        let revoked = self.store.revoke(id).unwrap_or(false);
+        if revoked {
+            self.announce_revoked(id);
+        }
+        revoked
+    }
+
+    /// Revoke every token this account minted for one device.
+    ///
+    /// Both markers are matched (`account:` for a phone, `peer:` for another
+    /// computer), because the same device id can arrive under either kind.
+    fn revoke_account_device(&self, account: &str, device: &str) -> usize {
+        let revoked = crate::relay::revoke_device_tokens(&self.store, account, device);
+        for id in &revoked {
+            self.announce_revoked(id);
+        }
+        revoked.len()
+    }
+}
+
+impl MizarServer {
+    /// Tell every socket that one device's token is gone.
+    ///
+    /// A send with no receiver is not an error: no phone is connected, so there
+    /// is nothing to close.
+    fn announce_revoked(&self, id: &str) {
+        let _ = self.revoked.send(id.to_string());
+    }
 }
 
 impl agi_core::RelayStatusSource for MizarServer {
@@ -379,6 +421,7 @@ impl MizarServer {
             activity_revision: AtomicU64::new(0),
             relay: Mutex::new(None),
             notices: broadcast::channel(16).0,
+            revoked: broadcast::channel(16).0,
             foreground: Mutex::new(std::collections::HashSet::new()),
             live: Mutex::new(std::collections::HashMap::new()),
             http: reqwest::Client::builder()
@@ -4240,6 +4283,11 @@ async fn serve_peer(server: Arc<MizarServer>, peer: String, connection: Peer) {
         outbound: out,
     } = connection;
 
+    // Subscribed before the handshake, not after it: a revocation that lands
+    // between `authenticate` and the method loop must still close this socket,
+    // and a receiver that existed first cannot miss it.
+    let mut device_revoked = server.revoked.subscribe();
+
     // The handshake is the only frame allowed to be unauthenticated.
     // Bounded: a LAN client (this path has no relay deadline) that opens a
     // socket and says nothing would otherwise hold a connection -- and the
@@ -4520,6 +4568,35 @@ async fn serve_peer(server: Arc<MizarServer>, peer: String, connection: Peer) {
                             None,
                             ErrorCode::Unauthenticated,
                             "this device is blocked on this computer",
+                        ),
+                    )
+                    .await;
+                    break;
+                }
+                continue;
+            }
+            revoked = device_revoked.recv() => {
+                let gone = match revoked {
+                    Ok(id) if id == device.id => true,
+                    // Another device's row: this connection keeps its token.
+                    Ok(_) => false,
+                    // A slow receiver lost the id that mattered. The roster is
+                    // the authority, so ask it rather than keep a dead token.
+                    Err(broadcast::error::RecvError::Lagged(_)) => !server
+                        .store
+                        .devices()
+                        .iter()
+                        .any(|entry| entry.id == device.id && entry.is_live()),
+                    Err(_) => break,
+                };
+                if gone {
+                    tracing::warn!("mizar: {} was revoked; closing the socket", device.name);
+                    let _ = send(
+                        &out,
+                        ServerFrame::error(
+                            None,
+                            ErrorCode::DeviceRevoked,
+                            "this device is not paired, or was revoked",
                         ),
                     )
                     .await;

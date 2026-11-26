@@ -466,6 +466,36 @@ export function App() {
     }
   }, [])
 
+  // Removing a device has two sources of truth. An account device is removed
+  // from the relay first, and that answer already carries the fresh account
+  // object; a locally paired one only exists in this computer's roster. Either
+  // way the kernel has dropped the token by the time the command answers, so one
+  // snapshot reread is enough for the list.
+  const removeDevice = useCallback(
+    async (id: string, accountDevice: boolean) => {
+      setAccountError(null)
+      try {
+        if (accountDevice) {
+          const answer = await kernel.send<{ removed: boolean; user: AccountUser | null }>({
+            op: 'account_device_remove',
+            deviceId: id,
+          })
+          // Paint the row away with the answer, then let the shared account
+          // state settle on the same reading.
+          setAccount(answer.user)
+          await refreshAccount()
+        } else {
+          await kernel.send({ op: 'device_forget', id })
+        }
+        await refreshState()
+      } catch (error) {
+        setAccountError(error instanceof Error ? error.message : '删除设备失败')
+        throw error
+      }
+    },
+    [refreshAccount, refreshState],
+  )
+
   // The platform the shell reported, for the copy that differs between the two
   // desktops. The pre-render attribute already answered it; this is the answer
   // the kernel owns, and it updates if a browser page was opened without one.
@@ -684,6 +714,7 @@ export function App() {
             serverConnected={serverConnected}
             server={serverView}
             onServerChanged={serverChanged}
+            onRemoveDevice={removeDevice}
             theme={theme}
             onThemeChange={chooseTheme}
             kernel={kernel}

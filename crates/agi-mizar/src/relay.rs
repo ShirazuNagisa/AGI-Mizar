@@ -45,6 +45,13 @@ type AccountSource = Arc<dyn Fn() -> Option<(String, String)> + Send + Sync>;
 /// Whether this computer currently accepts same-account peers.
 pub type PeerPolicy = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// What to do when the relay says one account device was removed.
+///
+/// The roster holds the tokens but only the composed server owns the sockets,
+/// so the tunnel reports the event and the host decides what to revoke and
+/// which connections to close. Arguments are `(account, device)`.
+pub type DeviceRevokedHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 /// The path a computer dials to establish its tunnel.
 pub const TUNNEL_PATH: &str = "/tunnel";
 
@@ -84,6 +91,8 @@ pub struct RelayClient {
     store: Mutex<Option<Arc<DeviceStore>>>,
     /// The operator's remote-peer switch, read when the relay asks for a peer.
     peer_policy: Mutex<Option<PeerPolicy>>,
+    /// What to do when the relay says an account device was removed.
+    revoked_hook: Mutex<Option<DeviceRevokedHook>>,
     /// Tells the read loop to hang up so the next dial carries fresher headers.
     kick: broadcast::Sender<()>,
 }
@@ -165,6 +174,7 @@ impl RelayClient {
             account: Mutex::new(None),
             store: Mutex::new(None),
             peer_policy: Mutex::new(None),
+            revoked_hook: Mutex::new(None),
             kick: broadcast::channel(4).0,
         })
     }
@@ -225,6 +235,17 @@ impl RelayClient {
             .peer_policy
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(policy);
+    }
+
+    /// Give the tunnel the host's revoker, for `device-revoked` frames.
+    ///
+    /// Without one the tunnel still revokes the roster tokens it holds; the
+    /// hook is what reaches the sockets a token was holding open.
+    pub fn set_device_revoked_hook(&self, hook: DeviceRevokedHook) {
+        *self
+            .revoked_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
     }
 
     /// Hang up so the next dial presents the current account headers.
@@ -467,6 +488,7 @@ impl RelayClient {
                 Some("ws-msg") => self.forward_stream_message(&frame, &out).await,
                 Some("ws-close") => self.close_stream(&frame),
                 Some("provision") => self.provision_phone(frame, out.clone()),
+                Some("device-revoked") => self.device_revoked(&frame),
                 Some("error") => {
                     let message = frame
                         .get("message")
@@ -577,6 +599,43 @@ impl RelayClient {
             };
             let _ = out.send(frame.into()).await;
         });
+    }
+
+    /// The relay removed a device from the account.
+    ///
+    /// The frame names the account and the device; what to revoke is this
+    /// machine's business. A frame missing either field is ignored, the way any
+    /// type this build does not know is: a newer relay must not end the tunnel.
+    fn device_revoked(&self, frame: &Value) {
+        let account = frame
+            .get("account")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let device = frame
+            .get("device")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if account.is_empty() || device.is_empty() {
+            return;
+        }
+        let hook = self
+            .revoked_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(account, device);
+            return;
+        }
+        // A tunnel with no composed phone server still owns a roster.
+        let store = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(store) = store {
+            revoke_device_tokens(&store, account, device);
+        }
     }
 
     /// Start proxying one phone WebSocket.
@@ -1118,6 +1177,34 @@ fn provision_for_phone(
         }
     }
     store.issue(name, Some(marker)).map(|issued| issued.token)
+}
+
+/// Revoke the tokens this account minted for one device.
+///
+/// One device can hold a phone token (`account:<user>:<device>[:engine]`) and a
+/// peer token (`peer:<user>:<device>[:engine]`): removing the device has to kill
+/// both, whatever engine it was scoped to. Returns the roster ids that were live
+/// and are now revoked, so the caller can close the sockets that held them.
+pub fn revoke_device_tokens(store: &DeviceStore, account: &str, device: &str) -> Vec<String> {
+    let mut revoked = Vec::new();
+    for prefix in [
+        format!("account:{account}:{device}"),
+        format!("peer:{account}:{device}"),
+    ] {
+        for entry in store.devices() {
+            if !entry.is_live() {
+                continue;
+            }
+            let Some(marker) = entry.model.as_deref() else {
+                continue;
+            };
+            let matches = marker == prefix || marker.starts_with(&format!("{prefix}:"));
+            if matches && store.revoke(&entry.id).unwrap_or(false) {
+                revoked.push(entry.id);
+            }
+        }
+    }
+    revoked
 }
 
 /// Revoke every token this account was provisioned, without touching the tunnel.

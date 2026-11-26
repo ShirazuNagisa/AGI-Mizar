@@ -619,6 +619,13 @@ pub enum Command {
     /// Local only: the other computer keeps the device token it issued until it
     /// is removed there, which is why the window says so.
     PeerForget { id: String },
+    /// Forget one paired device on this machine.
+    ///
+    /// Local only, like `PeerForget`: the roster drops the token this computer
+    /// issued and every open connection of that device is closed. A phone the
+    /// account provisioned is removed through `AccountDeviceRemove` instead,
+    /// which is the one that also tells the account service.
+    DeviceForget { id: String },
     /// The account this window is signed in to, and the devices under it.
     Account,
     /// Sign in to the relay's account service.
@@ -628,6 +635,18 @@ pub enum Command {
     },
     /// Forget the account on this machine.
     AccountLogout,
+    /// Remove one device from the account, then forget its tokens here.
+    ///
+    /// The relay revokes the account-side session first; only after it answers
+    /// does this machine drop the `account:`/`peer:` tokens it minted for that
+    /// device. A refusal (the calling device itself, an unknown id) changes
+    /// nothing locally.
+    AccountDeviceRemove {
+        /// The account's device id. Spelled the way the account API spells it
+        /// (`deviceId`) rather than the snake_case the other commands use.
+        #[serde(rename = "deviceId")]
+        device_id: String,
+    },
     /// Recent delegation audit lines (UI token only).
     RemoteAudit,
     /// Check the pieces the remote-agent feature needs; `repair` also rewrites
@@ -843,6 +862,7 @@ impl Command {
                 | Self::AccountLogin { .. }
                 | Self::AccountLogout
                 | Self::AccountDesktops
+                | Self::AccountDeviceRemove { .. }
                 | Self::AccountGithubStart
                 | Self::AccountGithubExchange { .. }
                 | Self::AccountAppleStart
@@ -1125,6 +1145,41 @@ mod tests {
         }
         .needs_account());
         assert!(Command::AccountDesktops.needs_account());
+    }
+
+    /// Removing a device exists twice on purpose: the roster is local and
+    /// works without an account, the account list is the relay's and does not.
+    #[test]
+    fn the_two_device_removals_split_local_from_account() {
+        let forget: Command = serde_json::from_value(serde_json::json!({
+            "op": "device_forget", "id": "roster-1"
+        }))
+        .unwrap();
+        assert!(matches!(forget, Command::DeviceForget { ref id } if id == "roster-1"));
+        assert!(!forget.is_remote(), "the tool token must not drop devices");
+        assert!(
+            !forget.needs_account(),
+            "a self-hosted install still has a roster"
+        );
+
+        // The account API's spelling of the id, so the window and the relay do
+        // not disagree about the same field.
+        let remove: Command = serde_json::from_value(serde_json::json!({
+            "op": "account_device_remove", "deviceId": "acct-device-1"
+        }))
+        .unwrap();
+        assert!(matches!(
+            remove,
+            Command::AccountDeviceRemove { ref device_id } if device_id == "acct-device-1"
+        ));
+        assert!(
+            !remove.is_remote(),
+            "the tool token must not remove devices"
+        );
+        assert!(
+            remove.needs_account(),
+            "removing an account device calls the account service"
+        );
     }
 
     #[test]
