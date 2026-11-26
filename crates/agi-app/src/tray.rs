@@ -13,7 +13,9 @@
 //! are. Both end at the same three places: the window, its settings, and a quit
 //! that actually quits.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WebviewWindow, Wry};
@@ -29,14 +31,37 @@ const PANEL: &str = "tray-panel";
 /// The panel's width in logical pixels, shared with the page.
 pub(crate) const PANEL_WIDTH: f64 = 232.0;
 
-/// The tray, so a refresh can replace its menu.
+/// The tray, so a refresh can replace its menu or repaint its icon.
 static TRAY: Mutex<Option<TrayIcon<Wry>>> = Mutex::new(None);
+
+/// Whether the panel's dismiss-on-blur handler is already attached. The panel
+/// is created after [`install`] has run, so the handler is attached once the
+/// window exists; this keeps a second call from attaching it twice.
+static PANEL_DISMISS_WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// When the panel last hid itself because it lost focus.
+///
+/// A tray click is an outside click as far as the window server is concerned:
+/// the click that dismisses the panel can therefore also be the click that
+/// reaches the tray icon, and without this mark the same click would hide the
+/// panel and immediately reopen it — the toggle would be dead. [`toggle_panel`]
+/// reads this mark to recognise that second half of one click.
+static LAST_AUTO_HIDE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long after an automatic hide a tray click is still treated as the click
+/// that closed the panel rather than a new "open" request.
+const AUTO_HIDE_ECHO: Duration = Duration::from_millis(300);
 
 /// The point a Windows panel was opened from (the pointer), kept so the resize
 /// that follows the first measurement can put the panel back under the icon
 /// instead of leaving it floating mid-screen.
 #[cfg(windows)]
 static PANEL_ANCHOR: Mutex<Option<tauri::PhysicalPosition<f64>>> = Mutex::new(None);
+
+/// Whether the taskbar is currently light, so the two-second poll only repaints
+/// the icon when the answer actually changed.
+#[cfg(windows)]
+static TASKBAR_IS_LIGHT: AtomicBool = AtomicBool::new(true);
 
 /// Install the tray icon and the close-to-tray behaviour.
 pub fn install(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
@@ -48,35 +73,41 @@ pub fn install(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
         .icon(tauri::image::Image::from_bytes(include_bytes!(
             "../icons/tray-white.png"
         ))?)
-        // Template would recolour the image to match the menu bar (black on
-        // light, white on dark). This icon is already the white cut-out the
-        // design calls for, so it stays as drawn.
-        .icon_as_template(false)
+        // A template image is the menu bar's own vocabulary: macOS uses only
+        // the alpha channel and paints the glyph in the bar's foreground
+        // colour, so the ring is black on a light menu bar and white on a dark
+        // one — legible in both, with no second asset and no polling.
+        .icon_as_template(true)
         // A left click is "show me the window" — unless the operator asked for
         // the menu instead, which is the menu-bar-only way to work. The flag is
         // read now and re-applied whenever it changes.
         .show_menu_on_left_click(shell::tray_menu_only());
 
-    // The notification area is drawn small and in colour, so the bundle's own
-    // tile is the right mark. A right-click menu is where Windows puts the two
-    // actions the flyout does not carry (show the window, quit). The menu is
-    // the *right* button's here: a left click is the shell's own action
-    // (`left_click`), because leaving it to the platform meant that whenever
-    // that menu did not come up, the page it replaced was suppressed too and
-    // the icon answered nothing at all.
+    // The notification area draws its own theme, not the app's: the icon is the
+    // same white ring as the menu bar's, but tray-icon cannot template-recolour
+    // it, so the glyph is painted black or white from the taskbar's light/dark
+    // switch (see `follow_taskbar_theme`). The icon itself has no tile or
+    // background — at 16pt a coloured square is a smudge, not a mark. A
+    // right-click menu is where Windows puts the two actions the flyout does
+    // not carry (show the window, quit). The menu is the *right* button's here:
+    // a left click is the shell's own action (`left_click`), because leaving it
+    // to the platform meant that whenever that menu did not come up, the page
+    // it replaced was suppressed too and the icon answered nothing at all.
     #[cfg(windows)]
-    let builder = TrayIconBuilder::with_id("main")
-        .icon(tauri::image::Image::from_bytes(include_bytes!(
-            "../icons/32x32.png"
-        ))?)
-        .menu(&tray_menu(app)?)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => show_window(app),
-            "settings" => show_settings(app),
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .show_menu_on_left_click(false);
+    let builder = {
+        let light = read_taskbar_is_light();
+        TASKBAR_IS_LIGHT.store(light, Ordering::Relaxed);
+        TrayIconBuilder::with_id("main")
+            .icon(tray_icon(light)?)
+            .menu(&tray_menu(app)?)
+            .on_menu_event(|app, event| match event.id().as_ref() {
+                "open" => show_window(app),
+                "settings" => show_settings(app),
+                "quit" => app.exit(0),
+                _ => {}
+            })
+            .show_menu_on_left_click(false)
+    };
 
     // Tauri's tray also exists on the Unix desktops, where the panel simply
     // follows the pointer; nothing there needs a menu of its own.
@@ -111,6 +142,22 @@ pub fn install(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
 
     *TRAY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tray);
 
+    // The taskbar's theme can change while the app runs (Settings, a theme
+    // switch, a scheduled dark mode), and the notification area does not tell
+    // anyone. Poll it the way the Dock icon already polls the window theme:
+    // every two seconds, on the main thread, and repaint only on a change.
+    #[cfg(windows)]
+    {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let handle = handle.clone();
+                let _ = handle.run_on_main_thread(move || follow_taskbar_theme(&handle));
+            }
+        });
+    }
+
     // Closing the window hides it. The kernel keeps running, the tray keeps the
     // way back, and the only thing that ends the process is Quit.
     let handle = app.clone();
@@ -123,16 +170,59 @@ pub fn install(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
         }
     });
 
-    if let Some(panel) = app.get_webview_window(PANEL) {
-        let handle = panel.clone();
-        panel.on_window_event(move |event| {
-            if let tauri::WindowEvent::Focused(false) = event {
-                let _ = handle.hide();
-            }
-        });
-    }
+    // The panel is created later (it needs the kernel URL), so its handler is
+    // attached then: `watch_panel_dismiss` is called from `attach_kernel` right
+    // after the window exists, and again from `toggle_panel` in case a build
+    // ever shows the panel through another path. Attaching it here could only
+    // fail — at this point `get_webview_window("tray-panel")` is None, which is
+    // exactly why clicks outside the panel never dismissed it.
 
     Ok(())
+}
+
+/// Make the tray page hide itself when it stops being the focused window.
+///
+/// Called once the `tray-panel` window exists. Clicking another app, the
+/// desktop, or another menu-bar item takes focus away from the panel, and the
+/// window server reports that as `WindowEvent::Focused(false)` on every desktop;
+/// no global mouse listener is needed. Idempotent, and safe to call from the
+/// main thread only (window events and the tray callbacks both run there).
+pub fn watch_panel_dismiss(app: &AppHandle) {
+    if PANEL_DISMISS_WATCHED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Some(panel) = app.get_webview_window(PANEL) else {
+        // No panel yet: leave the flag off so a later call can attach it.
+        PANEL_DISMISS_WATCHED.store(false, Ordering::Relaxed);
+        return;
+    };
+    let handle = panel.clone();
+    panel.on_window_event(move |event| {
+        if let tauri::WindowEvent::Focused(false) = event {
+            // A panel hidden by the toggle itself also resigns focus; only a
+            // hide that this handler performs is an "outside click" worth
+            // remembering, or a quick reopen would look like a repeat of the
+            // click that just closed it.
+            if handle.is_visible().unwrap_or(false) {
+                let _ = handle.hide();
+                *LAST_AUTO_HIDE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+            }
+        }
+    });
+}
+
+/// Whether the panel hid itself (rather than being toggled shut) a moment ago.
+///
+/// Reads and clears the mark: exactly one tray click can be the closing half of
+/// an outside click.
+fn panel_just_auto_hid() -> bool {
+    let mut last = LAST_AUTO_HIDE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let earlier = last.take();
+    earlier.is_some_and(|at| at.elapsed() <= AUTO_HIDE_ECHO)
 }
 
 /// The notification-area menu.
@@ -197,8 +287,18 @@ pub fn toggle_panel(app: &AppHandle) {
         show_window(app);
         return;
     };
+    // The window is created after `install`; attach the dismiss handler on the
+    // first click that can reach it, in case a build never ran the attach path.
+    watch_panel_dismiss(app);
     if panel.is_visible().unwrap_or(false) {
         let _ = panel.hide();
+        return;
+    }
+    // The same click that dismissed the panel can arrive here as a click on
+    // the tray icon (the panel lost focus first). In that case the person just
+    // closed the panel, so do not open it again — the toggle would otherwise
+    // be unable to close anything.
+    if panel_just_auto_hid() {
         return;
     }
 
@@ -359,6 +459,92 @@ pub fn show_window(app: &AppHandle) {
     }
 }
 
+/// Whether `SystemUsesLightTheme` says the taskbar is light.
+///
+/// The registry value is a DWORD where 1 is light; 0 is dark. Windows treats
+/// the switch as a boolean, so any other non-zero value is light as well.
+///
+/// `None` means the value could not be read: no `Personalize` key, a profile
+/// that has never opened Settings, or a policy that removed it. The fallback
+/// is light, because that is the out-of-the-box Windows taskbar and it keeps
+/// the answer predictable: an unreadable registry and a fresh profile both
+/// paint the black glyph, never a colour that depends on when the read failed.
+#[cfg(any(windows, test))]
+fn taskbar_is_light(system_uses_light_theme: Option<u32>) -> bool {
+    match system_uses_light_theme {
+        Some(0) => false,
+        Some(_) => true,
+        None => true,
+    }
+}
+
+/// Read the taskbar's light/dark switch from the current user's settings.
+///
+/// `SystemUsesLightTheme` (not `AppsUseLightTheme`) is the one Explorer uses for
+/// the taskbar and notification area, which is the surface the icon sits on.
+#[cfg(windows)]
+fn read_taskbar_is_light() -> bool {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let value = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|key| key.get_value::<u32, _>("SystemUsesLightTheme"))
+        .ok();
+    taskbar_is_light(value)
+}
+
+/// The tray image for a taskbar whose light/dark switch is `light`.
+///
+/// One asset, painted per theme: white as drawn for a dark taskbar, the same
+/// glyph with its RGB zeroed (alpha untouched) for a light one. Doing this in
+/// memory keeps the icon set to one file, exactly as macOS keeps one template.
+#[cfg(windows)]
+fn tray_icon(light: bool) -> tauri::Result<tauri::image::Image<'static>> {
+    let white = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-white.png"))?;
+    Ok(if light {
+        blackened_icon(white)
+    } else {
+        white.to_owned()
+    })
+}
+
+/// Zero every pixel's RGB while keeping its alpha: white glyph to black glyph.
+#[cfg(any(windows, test))]
+fn blackened_icon(icon: tauri::image::Image<'_>) -> tauri::image::Image<'static> {
+    let mut rgba = icon.rgba().to_vec();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel[0] = 0;
+        pixel[1] = 0;
+        pixel[2] = 0;
+    }
+    tauri::image::Image::new_owned(rgba, icon.width(), icon.height())
+}
+
+/// Repaint the notification-area icon if the taskbar switched light/dark.
+///
+/// Runs on the main thread; the poller in [`install`] wakes it every two
+/// seconds. Reading the registry is cheap, but the icon is only replaced when
+/// the answer changes, so the tray is not asked to redraw on every tick.
+#[cfg(windows)]
+fn follow_taskbar_theme(app: &AppHandle) {
+    let light = read_taskbar_is_light();
+    if TASKBAR_IS_LIGHT.swap(light, Ordering::Relaxed) == light {
+        return;
+    }
+    let Some(tray) = app.tray_by_id("main") else {
+        return;
+    };
+    match tray_icon(light) {
+        Ok(icon) => {
+            if let Err(error) = tray.set_icon(Some(icon)) {
+                tracing::warn!("tray: icon repaint failed — {error}");
+            }
+        }
+        Err(error) => tracing::warn!("tray: icon could not be decoded — {error}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +565,27 @@ mod tests {
     fn a_click_is_the_page_where_there_is_no_native_menu() {
         assert_eq!(left_click(true), TrayClick::Panel);
         assert_eq!(left_click(false), TrayClick::Panel);
+    }
+
+    /// `SystemUsesLightTheme` is "1 = light, 0 = dark", any other non-zero is
+    /// light (Windows reads it as a boolean), and unreadable means light — the
+    /// out-of-the-box taskbar, and the documented fallback.
+    #[test]
+    fn the_taskbar_switch_maps_to_light() {
+        assert!(taskbar_is_light(Some(1)));
+        assert!(!taskbar_is_light(Some(0)));
+        assert!(taskbar_is_light(Some(2)));
+        assert!(taskbar_is_light(None));
+    }
+
+    /// Turning the white glyph black must touch only RGB: the alpha channel is
+    /// the whole shape of a template-like mark, and a zeroed alpha would erase
+    /// the icon on a dark taskbar instead of recolouring it.
+    #[test]
+    fn blackening_keeps_the_glyph_alpha() {
+        let white = tauri::image::Image::new(&[255, 255, 255, 200, 12, 34, 56, 0], 2, 1);
+        let black = blackened_icon(white);
+        assert_eq!(black.rgba(), &[0, 0, 0, 200, 0, 0, 0, 0]);
+        assert_eq!((black.width(), black.height()), (2, 1));
     }
 }

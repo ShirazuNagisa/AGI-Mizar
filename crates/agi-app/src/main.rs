@@ -321,6 +321,11 @@ fn attach_kernel(
     .build()
     .map_err(|error| error.to_string())?;
     panel.hide().map_err(|error| error.to_string())?;
+    // The panel exists now, so the outside-click handler has a window to watch.
+    // `tray::install` runs before this window is built and its lookup was empty,
+    // which is why the panel never used to collapse when something else was
+    // clicked. Registering here is the single writer of that handler.
+    tray::watch_panel_dismiss(app);
     // Looking at the tray page without a click is the only way to check
     // it on a machine that cannot script the tray.
     if std::env::var("MIZAR_SHOW_PANEL").is_ok() {
