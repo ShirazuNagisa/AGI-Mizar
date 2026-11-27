@@ -17,7 +17,7 @@ use agi_protocol::engine::EngineId;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -495,4 +495,120 @@ async fn a_phone_that_says_nothing_about_its_account_is_left_as_it_was() {
         handshake(&server, &issued.token, Some("account-b")).await["type"],
         "welcome"
     );
+}
+
+/// Open a phone socket, say hello, and return it ready for commands.
+async fn phone(server: &Arc<MizarServer>, token: &str) -> PhoneSocket {
+    let url = format!("ws://127.0.0.1:{}/mizar/v1/ws", server.port());
+    let (mut socket, _) = connect_async(url).await.expect("a socket");
+    socket
+        .send(Message::Text(
+            json!({
+                "v": 1, "type": "hello", "id": "h1",
+                "payload": { "token": token, "appVersion": "0.1.0" },
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("the hello goes out");
+    let welcome = next_frame(&mut socket).await;
+    assert_eq!(welcome["type"], "welcome", "{welcome}");
+    socket
+}
+
+type PhoneSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+/// Read one frame from a phone socket, skipping whatever arrives before it.
+async fn next_frame(socket: &mut PhoneSocket) -> Value {
+    let message = socket.next().await.expect("a frame").expect("text");
+    let value: Value = serde_json::from_str(message.to_text().expect("text")).expect("JSON");
+    value
+}
+
+/// Send one command and return its answer, ignoring frames that are not it.
+async fn call(socket: &mut PhoneSocket, method: &str, payload: Value) -> Value {
+    socket
+        .send(Message::Text(
+            json!({ "v": 1, "type": method, "id": "command-1", "payload": payload }).to_string(),
+        ))
+        .await
+        .expect("the command goes out");
+    loop {
+        let value = next_frame(socket).await;
+        if value.get("id").and_then(Value::as_str) == Some("command-1") {
+            return value;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_mute_list_a_phone_registers_with_is_forwarded_to_the_relay() {
+    // The switch lives in the app, but the app is not asked before iOS draws a
+    // banner for a backgrounded phone. The only place it can take effect is the
+    // sender, so `push.register` has to carry it to the relay -- which is what
+    // this asserts, on the wire rather than on the parsed struct.
+    let (server, store, _dir) = start().await;
+    let (base, seen) = fake_relay().await;
+    server.attach_relay(RelayClient::new(base, "a-tunnel-token", 1));
+    let issued = store.issue("phone", None).expect("a token");
+    let mut socket = phone(&server, &issued.token).await;
+
+    let answer = call(
+        &mut socket,
+        "push.register",
+        json!({
+            "token": "push-token",
+            "platform": "ios",
+            "environment": "sandbox",
+            "mutedKinds": ["approval"],
+        }),
+    )
+    .await;
+    assert_eq!(answer["type"], "ok", "{answer}");
+    let registrations = requests_to(&seen, "/push/v1/register");
+    let body = &registrations
+        .last()
+        .expect("the registration reached the relay")
+        .body;
+    assert_eq!(body["mutedKinds"], json!(["approval"]));
+
+    // A list the host cannot use is forwarded as an empty array, not as the
+    // garbage and not by leaving the key out. Either would work for the relay --
+    // it treats both as "nothing muted" -- but an absent key is
+    // indistinguishable from a phone built before the setting existed, and the
+    // operator reading `/push/v1/status` is better served by "it sent a list and
+    // nothing in it was usable".
+    let answer = call(
+        &mut socket,
+        "push.register",
+        json!({
+            "token": "push-token",
+            "platform": "ios",
+            "environment": "sandbox",
+            "mutedKinds": ["invented", 7, "   "],
+        }),
+    )
+    .await;
+    assert_eq!(answer["type"], "ok", "{answer}");
+    let registrations = requests_to(&seen, "/push/v1/register");
+    let body = &registrations
+        .last()
+        .expect("the second registration reached the relay")
+        .body;
+    assert_eq!(body["mutedKinds"], json!([]));
+
+    // And a phone that never heard of the setting sends no key at all.
+    let answer = call(
+        &mut socket,
+        "push.register",
+        json!({ "token": "push-token", "platform": "ios", "environment": "sandbox" }),
+    )
+    .await;
+    assert_eq!(answer["type"], "ok", "{answer}");
+    let registrations = requests_to(&seen, "/push/v1/register");
+    let body = &registrations
+        .last()
+        .expect("the third registration reached the relay")
+        .body;
+    assert!(body.get("mutedKinds").is_none(), "{body}");
 }

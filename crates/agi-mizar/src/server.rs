@@ -5041,6 +5041,58 @@ fn notification_subtitle(host: &str, title: Option<&str>) -> String {
     }
 }
 
+/// Notification kinds a phone is allowed to switch off.
+///
+/// The same three the host emits today. A phone that mutes something else is
+/// ignored rather than refused: the list is a preference, and a preference the
+/// host cannot read is not a reason to stop telling this phone anything at all.
+const MUTED_KINDS: [&str; 3] = ["approval", "question", "turn_end"];
+
+/// Longest mute entry, in characters.
+const MUTED_KIND_MAX_CHARS: usize = 32;
+
+/// Mute entries one registration may carry.
+///
+/// Three kinds exist; the cap, like the one on the relay, leaves room for a few
+/// more without letting a hostile body grow a registration the host replays to
+/// the relay on every reconnect.
+const MUTED_KINDS_MAX: usize = 8;
+
+/// Narrow the kinds a phone switched off on itself.
+///
+/// The phone cannot enforce this itself: iOS draws a banner for a backgrounded
+/// app without asking it, so the setting only has effect if it reaches the
+/// sender -- here, and then the relay. The relay is deliberately told only
+/// strings, so this is the side that knows which kinds exist; anything a phone
+/// invents is dropped rather than forwarded, because the relay honours whatever
+/// it is given for as long as the registration lives.
+///
+/// `None` means the phone said nothing, and the field stays out of the body --
+/// that is every phone built before the setting existed. `Some` (possibly empty)
+/// means it did say something and nothing survived the narrowing, which is a
+/// registration the relay stores as "no mutes".
+fn muted_kinds_of(payload: &Value) -> Option<Vec<String>> {
+    let field = payload.get("mutedKinds")?;
+    let mut kinds: Vec<String> = Vec::new();
+    for entry in field.as_array().into_iter().flatten() {
+        let Some(kind) = entry.as_str() else {
+            continue;
+        };
+        let kind = kind.trim();
+        if kind.is_empty() || kind.chars().count() > MUTED_KIND_MAX_CHARS {
+            continue;
+        }
+        if !MUTED_KINDS.contains(&kind) || kinds.iter().any(|kept| kept == kind) {
+            continue;
+        }
+        kinds.push(kind.to_string());
+        if kinds.len() >= MUTED_KINDS_MAX {
+            break;
+        }
+    }
+    Some(kinds)
+}
+
 fn push_registration_body(device_id: &str, payload: &Value, token: &str) -> Value {
     let mut body = json!({
         "deviceId": device_id,
@@ -5058,6 +5110,12 @@ fn push_registration_body(device_id: &str, payload: &Value, token: &str) -> Valu
         if let Some(value) = payload.get(field) {
             body[field] = value.clone();
         }
+    }
+    // Narrowed here rather than whitelisted like the fields above: the relay
+    // stores this body and replays it on every reconnect, so whatever passes
+    // this point becomes a rule the operator cannot change except from the phone.
+    if let Some(kinds) = muted_kinds_of(payload) {
+        body["mutedKinds"] = json!(kinds);
     }
     body
 }
@@ -5186,6 +5244,60 @@ mod tests {
             "apns",
         );
         assert_eq!(v2["liveActivityVersion"], 2);
+    }
+
+    #[test]
+    fn push_registration_keeps_only_the_mutes_the_relay_can_act_on() {
+        // Trimmed, deduplicated, and limited to kinds this host actually emits:
+        // anything else in the list would be listened to by the relay for the
+        // life of the registration without ever matching a notification.
+        let body = push_registration_body(
+            "phone",
+            &json!({
+                "token": "apns",
+                "mutedKinds": ["approval", " approval ", "invented", "turn_end", 7, null, "   "],
+            }),
+            "apns",
+        );
+        assert_eq!(body["mutedKinds"], json!(["approval", "turn_end"]));
+
+        // A list that cannot be read is not a reason to refuse the phone. The
+        // key is present and empty rather than absent, so the relay's stored row
+        // says "it sent a list nobody could use" instead of looking like a phone
+        // built before the setting existed.
+        for broken in [
+            json!("approval"),
+            json!({ "approval": true }),
+            json!(7),
+            json!(null),
+        ] {
+            let body = push_registration_body(
+                "phone",
+                &json!({ "token": "apns", "mutedKinds": broken }),
+                "apns",
+            );
+            assert_eq!(body["mutedKinds"], json!([]), "{broken}");
+        }
+
+        // Silence is silence: an old phone sends no field, and adding an empty
+        // one would be a body the relay has to interpret for no reason.
+        let legacy = push_registration_body("phone", &json!({ "token": "apns" }), "apns");
+        assert!(legacy.get("mutedKinds").is_none());
+
+        // Bounded like the relay bounds it, so a body cannot grow unbounded from
+        // here even if a phone sends thousands of entries.
+        let many: Vec<Value> = (0..51)
+            .map(|index| json!(format!("kind-{index}")))
+            .collect();
+        let body = push_registration_body(
+            "phone",
+            &json!({ "token": "apns", "mutedKinds": many }),
+            "apns",
+        );
+        // Every entry above is unknown to this host, so nothing survives -- and
+        // the registration still goes out.
+        assert_eq!(body["mutedKinds"], json!([]));
+        assert_eq!(body["token"], "apns");
     }
 
     #[test]
