@@ -313,9 +313,11 @@ fn attach_kernel(
 
     // The Computer Use HUD must load the same kernel origin, which is only
     // knowable once this navigation has landed. `attach` finds it, and keeps
-    // the launch from blocking on a page that has not drawn yet.
+    // the launch from blocking on a page that has not drawn yet. It also takes
+    // the toolbox switch, because an unenabled tool has nothing to indicate:
+    // that launch builds no visible panel at all.
     #[cfg(target_os = "macos")]
-    if let Err(error) = computer_use_hud::attach(app) {
+    if let Err(error) = computer_use_hud::attach(app, core.preferences_tool_prefs().computer_use) {
         startup::note(&format!("hud: 悬浮指示器未创建 — {error}"));
     }
 

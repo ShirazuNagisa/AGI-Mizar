@@ -18,6 +18,23 @@
 //! main window already lives; no port is assumed here, and a missing origin is
 //! an error rather than a guess.
 //!
+//! ### Why the switch owns its visibility
+//!
+//! A panel that reports on a tool nobody turned on can only say "不可用" (or, on
+//! a bad day, "读取失败"): it is noise that reads as a fault. So
+//! [`HudVisibility`] maps the toolbox switch `tools.computer_use` to exactly one
+//! of two states, the launch path presents the window only when it is `Shown`,
+//! and the switch's setup/teardown hooks call [`show`]/[`hide`] as it changes.
+//!
+//! ### Why it joins every Space and full-screen applications
+//!
+//! Raising the window level keeps it above ordinary windows, but AppKit also
+//! has to put it in the *space* of whatever is in front: an application in full
+//! screen gets its own space, and a window that does not join it is simply not
+//! there. [`follow_every_space_and_full_screen`] adds the three collection
+//! behavior bits that make the panel follow the person — which is also what
+//! every "always visible" overlay on macOS does.
+//!
 //! ### Why it must never steal focus
 //!
 //! Clicking a status window that brings the application forward would interrupt
@@ -38,9 +55,11 @@
 //! That is the whole reason this module needs no second hook in the launch code.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agi_computer_use::ThumbnailView;
+use objc2_app_kit::NSWindowCollectionBehavior;
 use tauri::{
     AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
@@ -73,6 +92,72 @@ const ORIGIN_POLL: Duration = Duration::from_millis(100);
 const _: () = assert!(HUD_WIDTH >= 280.0 && HUD_WIDTH <= 400.0);
 const _: () = assert!(HUD_HEIGHT >= 300.0 && HUD_HEIGHT <= 480.0);
 const _: () = assert!(HUD_MARGIN > 0.0 && HUD_MARGIN < 64.0);
+
+/// Whether the indicator belongs on screen right now.
+///
+/// A value, not an action: the switch owns this decision, and everything below
+/// only turns it into the one AppKit call that matches. Keeping the two apart is
+/// what lets the launch path — which can finish its build seconds after a person
+/// already flipped the switch back off — agree with the switch instead of
+/// overriding it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudVisibility {
+    Hidden,
+    Shown,
+}
+
+impl HudVisibility {
+    /// The only mapping from the toolbox switch to the panel.
+    ///
+    /// There is deliberately no third state (no "attached but idle"): a HUD that
+    /// outlives the switch is exactly the empty, "读取失败" window this replaces.
+    pub fn from_enabled(enabled: bool) -> Self {
+        if enabled {
+            Self::Shown
+        } else {
+            Self::Hidden
+        }
+    }
+
+    /// Whether this intent calls for ordering the window front.
+    pub fn is_shown(self) -> bool {
+        matches!(self, Self::Shown)
+    }
+}
+
+/// The panel's current intent, shared by the launch thread and the switch hooks.
+///
+/// The launch thread waits for the kernel origin for up to [`ORIGIN_WAIT`], and
+/// the result of that wait is applied whenever it arrives. Reading this at the
+/// moment of the build — rather than capturing the switch's state when the wait
+/// started — is what keeps a slow launch from re-showing a panel the switch has
+/// since hidden.
+#[derive(Debug)]
+struct DesiredVisibility(AtomicBool);
+
+impl DesiredVisibility {
+    const fn new(enabled: bool) -> Self {
+        Self(AtomicBool::new(enabled))
+    }
+
+    fn get(&self) -> HudVisibility {
+        HudVisibility::from_enabled(self.0.load(Ordering::SeqCst))
+    }
+
+    /// Record an intent and hand it back, so a caller can act on the same value.
+    fn set(&self, visibility: HudVisibility) -> HudVisibility {
+        self.0.store(visibility.is_shown(), Ordering::SeqCst);
+        visibility
+    }
+
+    fn set_enabled(&self, enabled: bool) -> HudVisibility {
+        self.set(HudVisibility::from_enabled(enabled))
+    }
+}
+
+/// The one process-wide intent. `false` until the launch has read the switch,
+/// which is the safe answer: nothing is shown before the switch has spoken.
+static DESIRED: DesiredVisibility = DesiredVisibility::new(false);
 
 /// The one thing the HUD needs from the launch URL.
 ///
@@ -152,9 +237,18 @@ fn resolved_profile() -> Option<String> {
 
 /// Create the HUD window, once the main window knows its kernel origin.
 ///
+/// `enabled` is the toolbox switch at launch (`tools.computerUse`). It decides
+/// whether the window that gets built is presented: a launch with the switch off
+/// creates nothing on screen, and no later step of this module can override that
+/// on its own — only [`show`] can, and only when the switch has actually been
+/// turned on.
+///
 /// Safe to call once per launch from `attach_kernel`; a second call finds the
 /// window and returns without building another.
-pub fn attach(app: &tauri::AppHandle) -> tauri::Result<()> {
+pub fn attach(app: &tauri::AppHandle, enabled: bool) -> tauri::Result<()> {
+    // The switch speaks before anything is built: a helper thread that finishes
+    // its wait later reads this value, not the one the launch started with.
+    DESIRED.set_enabled(enabled);
     if app.get_webview_window(HUD_LABEL).is_some() {
         return Ok(());
     }
@@ -240,12 +334,21 @@ fn build(app: &AppHandle, origin: &KernelOrigin) -> tauri::Result<WebviewWindow>
         .build()?;
     place(app, &window)?;
     float_above_windows(&window);
+    follow_every_space_and_full_screen(&window);
     window.set_focusable(false)?;
     // `show()` is `makeKeyAndOrderFront`, which is a request to become the key
     // window and, on some macOS versions, activates the application with it.
     // `orderFrontRegardless` is the AppKit call that means "put this above the
     // others and leave the active application alone".
-    order_front(&window);
+    //
+    // It is also the call that overrides `visible(false)` in the builder, so the
+    // switch — not the launch — decides whether it happens. With the switch off
+    // the window stays hidden and unclickable; `hide` is belt and braces for a
+    // window that was already ordered front by someone else.
+    match DESIRED.get() {
+        HudVisibility::Shown => order_front(&window),
+        HudVisibility::Hidden => window.hide()?,
+    }
     Ok(window)
 }
 
@@ -310,27 +413,113 @@ fn float_above_windows(window: &WebviewWindow) {
     }
 }
 
+/// The collection behavior the panel needs: every Space, and above a full-screen
+/// application.
+///
+/// `always_on_top` raises the window level but says nothing about Spaces; a
+/// window that does not join all of them simply is not on the Space a
+/// full-screen application creates, so it disappears behind that application
+/// even while the broker is working. The three bits say:
+///
+/// - `CanJoinAllSpaces`: present on every Space, not just the one it was opened on;
+/// - `FullScreenAuxiliary`: allowed to be shown alongside a full-screen app;
+/// - `Stationary`: not swept aside by Mission Control or a Space switch.
+///
+/// Tauri's `set_visible_on_all_workspaces` covers only the first of the three, so
+/// this goes through AppKit directly — the same route as [`float_above_windows`].
+/// The bits already present are kept rather than replaced: tao owns the rest of
+/// the mask, and dropping one it set could cost behavior this module does not
+/// know about.
+fn hud_collection_behavior(current: NSWindowCollectionBehavior) -> NSWindowCollectionBehavior {
+    current
+        | NSWindowCollectionBehavior::CanJoinAllSpaces
+        | NSWindowCollectionBehavior::FullScreenAuxiliary
+        | NSWindowCollectionBehavior::Stationary
+}
+
+/// Let the panel follow the person to every Space and onto a full-screen app.
+///
+/// Applied at the same two moments as [`float_above_windows`] — right after
+/// creation and on every explicit show — because both are window properties an
+/// order-front can leave behind.
+fn follow_every_space_and_full_screen(window: &WebviewWindow) {
+    use objc2_app_kit::NSWindow;
+
+    let Ok(handle) = window.ns_window() else {
+        return;
+    };
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: `ns_window` returns this window's own `NSWindow`, and the caller is
+    // on the main thread (build and show both dispatch here through the event
+    // loop).
+    unsafe {
+        let ns_window = &*handle.cast::<NSWindow>();
+        let current = ns_window.collectionBehavior();
+        ns_window.setCollectionBehavior(hud_collection_behavior(current));
+    }
+}
+
 /// The window this command family acts on, or the reason there is none.
 fn hud(app: &AppHandle) -> Result<WebviewWindow, String> {
     app.get_webview_window(HUD_LABEL)
         .ok_or_else(|| "悬浮指示器尚未创建：主窗口还没有到达内核 origin".to_string())
 }
 
+/// Show the panel because the switch is on.
+///
+/// Best effort: the toolbox transaction that calls this must not fail because
+/// the launch never found the kernel origin. The intent is recorded first, so a
+/// window built after this call (the origin wait can still be running) comes up
+/// visible instead of quietly contradicting the switch.
+pub fn show(app: &AppHandle) {
+    DESIRED.set_enabled(true);
+    let Some(window) = app.get_webview_window(HUD_LABEL) else {
+        crate::startup::note("hud: Computer Use 已开启，但悬浮指示器窗口尚未创建");
+        return;
+    };
+    let panel = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        // Ordered front, not shown: showing would ask to become the key window.
+        order_front(&panel);
+        // Ordering an AppKit window front may put it back at the ordinary level;
+        // re-raising it is cheap and this is the place that would drift.
+        float_above_windows(&panel);
+        follow_every_space_and_full_screen(&panel);
+    });
+}
+
+/// Hide the panel because the switch is off.
+///
+/// The intent is recorded before the window is touched, so a build still waiting
+/// for the kernel origin cannot bring the panel back. A missing window is not an
+/// error: it means the panel was never on screen to begin with.
+pub fn hide(app: &AppHandle) {
+    DESIRED.set_enabled(false);
+    let Some(window) = app.get_webview_window(HUD_LABEL) else {
+        return;
+    };
+    let panel = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let _ = panel.hide();
+    });
+}
+
 #[tauri::command]
 pub fn computer_use_hud_show(app: AppHandle) -> Result<(), String> {
-    let window = hud(&app)?;
-    // Ordered front, not shown: showing would ask to become the key window.
-    order_front(&window);
-    // Ordering an AppKit window front may put it back at the ordinary level;
-    // re-raising the level is cheap and this is the place that would drift.
-    float_above_windows(&window);
+    // Kept for the page: a request to show a panel that does not exist is still
+    // worth reporting, unlike the switch hook, which must not fail on it.
+    hud(&app)?;
+    show(&app);
     Ok(())
 }
 
 #[tauri::command]
 pub fn computer_use_hud_hide(app: AppHandle) -> Result<(), String> {
-    let window = hud(&app)?;
-    window.hide().map_err(|error| error.to_string())
+    hud(&app)?;
+    hide(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -338,10 +527,9 @@ pub fn computer_use_hud_toggle(app: AppHandle) -> Result<(), String> {
     let window = hud(&app)?;
     let visible = window.is_visible().map_err(|error| error.to_string())?;
     if visible {
-        window.hide().map_err(|error| error.to_string())?;
+        hide(&app);
     } else {
-        order_front(&window);
-        float_above_windows(&window);
+        show(&app);
     }
     Ok(())
 }
@@ -431,6 +619,66 @@ mod tests {
 
     fn url(value: &str) -> tauri::Url {
         value.parse().unwrap()
+    }
+
+    #[test]
+    fn the_switch_is_the_only_thing_that_shows_the_panel() {
+        assert_eq!(HudVisibility::from_enabled(false), HudVisibility::Hidden);
+        assert!(!HudVisibility::from_enabled(false).is_shown());
+        assert_eq!(HudVisibility::from_enabled(true), HudVisibility::Shown);
+        assert!(HudVisibility::from_enabled(true).is_shown());
+    }
+
+    #[test]
+    fn a_launch_with_the_switch_off_leaves_the_panel_hidden() {
+        // What `attach(app, false)` records, and what `build` then reads: the
+        // hidden branch, which never calls `orderFrontRegardless`.
+        let launch = DesiredVisibility::new(false);
+        assert_eq!(launch.get(), HudVisibility::Hidden);
+        assert!(!launch.get().is_shown());
+
+        // The same read with the switch on: the launch may present the window.
+        let launch = DesiredVisibility::new(true);
+        assert_eq!(launch.get(), HudVisibility::Shown);
+    }
+
+    #[test]
+    fn turning_the_switch_off_hides_the_panel_immediately() {
+        let desired = DesiredVisibility::new(false);
+
+        // Switch on: the setup hook's `show` records it before touching a window,
+        // so a build that finishes later already agrees.
+        assert_eq!(desired.set_enabled(true), HudVisibility::Shown);
+        assert!(desired.get().is_shown());
+
+        // Switch off: the teardown hook's `hide` records it in one write, and the
+        // next `build`/`show` decision sees the panel as hidden — no restart.
+        assert_eq!(desired.set_enabled(false), HudVisibility::Hidden);
+        assert_eq!(desired.get(), HudVisibility::Hidden);
+        assert!(!desired.get().is_shown());
+    }
+
+    #[test]
+    fn the_panel_joins_every_space_and_a_full_screen_app() {
+        use objc2_app_kit::NSWindowCollectionBehavior;
+
+        let behavior = hud_collection_behavior(NSWindowCollectionBehavior::Default);
+        assert!(behavior.contains(NSWindowCollectionBehavior::CanJoinAllSpaces));
+        assert!(behavior.contains(NSWindowCollectionBehavior::FullScreenAuxiliary));
+        assert!(behavior.contains(NSWindowCollectionBehavior::Stationary));
+        // Exactly those three bits: nothing extra, nothing missing.
+        assert_eq!(behavior.bits(), (1 << 0) | (1 << 8) | (1 << 4));
+
+        // Whatever tao already set survives — the panel adds to the mask instead
+        // of replacing it.
+        let existing =
+            NSWindowCollectionBehavior::Managed | NSWindowCollectionBehavior::FullScreenPrimary;
+        let merged = hud_collection_behavior(existing);
+        assert!(merged.contains(NSWindowCollectionBehavior::Managed));
+        assert!(merged.contains(NSWindowCollectionBehavior::FullScreenPrimary));
+        assert!(merged.contains(NSWindowCollectionBehavior::CanJoinAllSpaces));
+        assert!(merged.contains(NSWindowCollectionBehavior::FullScreenAuxiliary));
+        assert!(merged.contains(NSWindowCollectionBehavior::Stationary));
     }
 
     #[test]

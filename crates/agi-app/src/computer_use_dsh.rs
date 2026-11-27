@@ -406,7 +406,23 @@ fn install_lifecycle_hooks(app: &AppHandle, core: &Arc<agi_core::Core>) {
         let app = setup_app.clone();
         let core = Arc::clone(&setup_core);
         Box::pin(async move {
-            let migration = setup_computer_use(&app, &core).await?;
+            let migration = match setup_computer_use(&app, &core).await {
+                Ok(migration) => migration,
+                Err(error) => {
+                    // `agi_core` writes the switch back to false when setup
+                    // fails, including the startup reconciliation of a machine
+                    // whose grants were revoked since last time. An indicator
+                    // that stayed would be reporting a tool that is off — the
+                    // exact empty panel this module must not leave behind.
+                    crate::computer_use_hud::hide(&app);
+                    return Err(error);
+                }
+            };
+            // The transaction has already written `tools.computer_use = true`
+            // and the broker is running, so the indicator now has something to
+            // say. Showing it only here — never at the switch's first
+            // instruction — keeps a failed enable from leaving it on screen.
+            crate::computer_use_hud::show(&app);
             let mut message =
                 "Computer Use 已准备：broker 正在运行，DSH 托管条目已写入".to_string();
             if let Some(migration) = migration {
@@ -417,10 +433,18 @@ fn install_lifecycle_hooks(app: &AppHandle, core: &Arc<agi_core::Core>) {
         })
     });
 
+    let teardown_app = app.clone();
     let teardown_core = Arc::clone(core);
     let teardown: tools::ComputerUseTeardownHook = Arc::new(move || {
+        let app = teardown_app.clone();
         let core = Arc::clone(&teardown_core);
-        Box::pin(async move { teardown_computer_use(&core).await })
+        Box::pin(async move {
+            // The preference is already false when this runs. Hide first, so the
+            // window disappears in the same breath as the switch instead of
+            // lingering over a broker that no longer exists.
+            crate::computer_use_hud::hide(&app);
+            teardown_computer_use(&core).await
+        })
     });
 
     let confirm_app = app.clone();
