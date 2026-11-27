@@ -18,6 +18,21 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// How long a push registration keeps being replayed to the relay.
+///
+/// `last_seen_at` is refreshed by [`DeviceStore::authenticate`], which runs on
+/// every `hello` from a paired phone. A device that has not said hello for a
+/// week is not a phone the operator is holding: its APNs address may still be
+/// deliverable, but an approval from seven days ago is long dead, and replaying
+/// the registration every 60 seconds means every new approval is also sent to a
+/// phone that will never answer it. Seven days is deliberately generous -- a
+/// phone left in a drawer over a holiday stays registered -- while still
+/// letting a genuinely abandoned install fall out without an operator having to
+/// revoke it by hand. Nothing is lost by dropping it: the next time that phone
+/// connects it authenticates and registers again, so the window only has to
+/// cover "the phone comes back before this approval could still matter".
+pub const PUSH_REGISTRATION_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 /// One paired phone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Device {
@@ -418,16 +433,30 @@ impl DeviceStore {
         self.save()
     }
 
+    /// The registrations worth replaying to the relay right now.
+    ///
+    /// Liveness alone is not enough. A phone that was revoked is gone, but a
+    /// phone that merely stopped connecting is still `live`, and replaying its
+    /// address forever turns one abandoned install into a copy of every
+    /// approval for the rest of the host's life. `last_seen_at == 0` is a phone
+    /// that paired and never said hello: it has no wake-up worth spending, and
+    /// its first hello re-registers it anyway. A `last_seen_at` in the future
+    /// (the machine clock moved backwards) saturates to zero age instead of
+    /// producing a negative one, because the phone is more likely recent than
+    /// malicious.
     pub fn push_registrations(&self) -> Vec<serde_json::Value> {
         let state = self.state();
+        let now = crate::pairing::now_ms();
         state
             .push_registrations
             .iter()
             .filter(|(id, _)| {
-                state
-                    .devices
-                    .iter()
-                    .any(|device| device.id == **id && device.is_live())
+                state.devices.iter().any(|device| {
+                    device.id == **id
+                        && device.is_live()
+                        && device.last_seen_at != 0
+                        && now.saturating_sub(device.last_seen_at) <= PUSH_REGISTRATION_MAX_AGE_MS
+                })
             })
             .map(|(_, body)| body.clone())
             .collect()
@@ -791,6 +820,10 @@ mod tests {
     fn cached_push_registration_survives_reopen_and_revocation_removes_it() {
         let (store, dir) = store();
         let issued = store.issue("Phone", None).unwrap();
+        // Replay is for a phone that has connected; a freshly paired record is
+        // last_seen_at == 0 until its first hello, which the filter below
+        // treats as "no wake-up to spend yet".
+        assert!(store.authenticate(&issued.token).is_some());
         let body = serde_json::json!({"deviceId": issued.device.id, "token": "test-apns-address", "liveActivityVersion": 2, "liveActivityTokenObservedAt": 100});
         store
             .cache_push_registration(&issued.device.id, body.clone())
@@ -799,5 +832,68 @@ mod tests {
         assert_eq!(reopened.push_registrations(), vec![body]);
         reopened.revoke(&issued.device.id).unwrap();
         assert!(reopened.push_registrations().is_empty());
+    }
+
+    fn registration_body(device_id: &str) -> serde_json::Value {
+        serde_json::json!({"deviceId": device_id, "token": "test-apns-address"})
+    }
+
+    /// Backdate a hello, which is the one thing a test cannot make the clock do.
+    fn set_last_seen(store: &Arc<DeviceStore>, device_id: &str, last_seen_at: i64) {
+        {
+            let mut state = store.state();
+            let device = state
+                .devices
+                .iter_mut()
+                .find(|device| device.id == device_id)
+                .expect("the device is in the roster");
+            device.last_seen_at = last_seen_at;
+        }
+        store.save().unwrap();
+    }
+
+    #[test]
+    fn a_push_registration_expires_after_a_week_without_a_hello() {
+        let (store, _dir) = store();
+        let phone = store.issue("iPhone", None).unwrap();
+        store
+            .cache_push_registration(&phone.device.id, registration_body(&phone.device.id))
+            .unwrap();
+        // One millisecond past the window: past this point the approval a
+        // registration could deliver is older than anything worth a banner,
+        // and the phone will re-register on its next hello anyway.
+        set_last_seen(
+            &store,
+            &phone.device.id,
+            crate::pairing::now_ms() - PUSH_REGISTRATION_MAX_AGE_MS - 1,
+        );
+        assert!(store.push_registrations().is_empty());
+    }
+
+    #[test]
+    fn a_push_registration_for_a_recently_seen_device_is_replayed() {
+        let (store, _dir) = store();
+        let phone = store.issue("iPhone", None).unwrap();
+        // `authenticate` is exactly what a hello runs, so this is the ordinary
+        // path rather than a backdated clock.
+        assert!(store.authenticate(&phone.token).is_some());
+        let body = registration_body(&phone.device.id);
+        store
+            .cache_push_registration(&phone.device.id, body.clone())
+            .unwrap();
+        assert_eq!(store.push_registrations(), vec![body]);
+    }
+
+    #[test]
+    fn a_device_that_never_said_hello_is_not_replayed() {
+        let (store, _dir) = store();
+        let phone = store.issue("iPhone", None).unwrap();
+        assert_eq!(store.devices()[0].last_seen_at, 0);
+        store
+            .cache_push_registration(&phone.device.id, registration_body(&phone.device.id))
+            .unwrap();
+        // The registration exists, but the device has never proved it is still
+        // in the room; the first hello is what makes replay meaningful.
+        assert!(store.push_registrations().is_empty());
     }
 }

@@ -329,6 +329,14 @@ async fn a_question_push_names_the_session_and_the_text_to_draw() {
     assert_eq!(body["body"], "Which database should this use?");
     assert!(body["title"].is_string());
     assert_eq!(body["timeSensitive"], true);
+    // The banner has to name the machine that is blocked. The session is not in
+    // this core's snapshot, so the subtitle is the host alone -- never the
+    // dangling "test-host · " a naive join would leave.
+    assert_eq!(body["hostName"], "test-host");
+    assert_eq!(body["subtitle"], "test-host");
+    // A repeated wake-up for the same interaction replaces its banner instead
+    // of stacking a second one.
+    assert_eq!(body["collapseId"], "qs-1");
 }
 
 #[tokio::test]

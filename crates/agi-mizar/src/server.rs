@@ -3363,12 +3363,38 @@ impl MizarServer {
             }
         };
         let session = interaction.session.as_ref().map(|key| key.to_string());
+        // Which computer, and which conversation on it. The phone may be paired
+        // with several hosts and this banner has to answer "who is blocked?"
+        // before it is opened: without the host name every approval from every
+        // machine looked like the same opaque "需要审批". The session title is
+        // read from the same snapshot the window draws, so a title the operator
+        // has just seen on the desktop is the one on the Lock Screen. A session
+        // the snapshot has not seen (or one still untitled) degrades to the
+        // host alone -- the banner still names a machine, which is the part
+        // that was missing.
+        let host_name = self.store.host_name();
+        let session_title = interaction.session.as_ref().and_then(|key| {
+            let snapshot = self.core.snapshot();
+            snapshot
+                .sessions
+                .iter()
+                .find(|session| &session.key == key)
+                .and_then(|session| session.title.clone())
+        });
+        let subtitle = notification_subtitle(&host_name, session_title.as_deref());
         let body = json!({
             "kind": kind,
             "title": title,
             "body": body,
             "sessionId": session,
             "threadId": session,
+            "hostName": host_name,
+            "subtitle": subtitle,
+            // The same approval may be announced more than once (a retry, a
+            // replay after a relay restart). APNs replaces a notification with
+            // the same collapse id instead of stacking a second banner for a
+            // decision that is still exactly one decision.
+            "collapseId": interaction.id,
             "timeSensitive": true,
             // Empty rather than `foreground_devices()`: see the note above. The
             // relay reads an empty list as "every registered device".
@@ -4962,6 +4988,59 @@ fn activity_now() -> i64 {
         .unwrap_or_default()
 }
 
+/// How much of a notification's second line a banner can be trusted to show.
+///
+/// APNs itself will accept far more, but the phone draws a fixed number of
+/// lines: past roughly two lines of CJK text the beginning is all that is
+/// visible, and letting a runaway session title fill the payload would also
+/// drop the tool name out of the visible body. Counting `chars` and not bytes
+/// matters -- a Chinese title is three bytes per character, so a byte cap would
+/// silently cut a Chinese subtitle to a third of its length.
+const NOTIFICATION_SUBTITLE_MAX_CHARS: usize = 120;
+
+/// The line under the headline: which computer, and which conversation.
+///
+/// Session titles are engine free text. They may contain a newline (a pasted
+/// prompt, a multi-line summary), and a bare newline in an APNs subtitle is
+/// either folded into one unreadable run or honoured as a line break that eats
+/// the rest of the banner. So every control character and every whitespace run
+/// is flattened to a single space first, and the result is clipped to
+/// [`NOTIFICATION_SUBTITLE_MAX_CHARS`] with an ellipsis rather than cut in the
+/// middle of a sentence. An empty or missing title yields the host name alone:
+/// a dangling "host · " separator reads like a rendering bug.
+fn notification_subtitle(host: &str, title: Option<&str>) -> String {
+    let raw = match title.map(str::trim).filter(|title| !title.is_empty()) {
+        Some(title) => format!("{host} · {title}"),
+        None => host.to_string(),
+    };
+    // CJK titles are not word-separated; there is no separator to preserve.
+    // One space per run is all a banner needs.
+    let mut flat = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for character in raw.chars() {
+        if character.is_whitespace() || character.is_control() {
+            pending_space = !flat.is_empty();
+            continue;
+        }
+        if pending_space {
+            flat.push(' ');
+            pending_space = false;
+        }
+        flat.push(character);
+    }
+    // `char_indices` gives the byte offset of the first character past the
+    // cap, which is what slicing a UTF-8 string needs.
+    match flat.char_indices().nth(NOTIFICATION_SUBTITLE_MAX_CHARS) {
+        Some((end, _)) => {
+            let mut clipped: String = flat[..end].chars().collect();
+            clipped.pop();
+            clipped.push('…');
+            clipped
+        }
+        None => flat,
+    }
+}
+
 fn push_registration_body(device_id: &str, payload: &Value, token: &str) -> Value {
     let mut body = json!({
         "deviceId": device_id,
@@ -5345,5 +5424,35 @@ mod tests {
             ),
             Some("https://dshmizar.shirazu-nagisa.com/r/ROOM".to_string())
         );
+    }
+
+    /// The lock-screen line must name the computer even when the session has
+    /// no title: the bug this fixes was banners that could have come from any
+    /// machine, and "Mac mini · " would merely look broken.
+    #[test]
+    fn a_notification_subtitle_names_the_host_and_flattens_the_session_title() {
+        assert_eq!(
+            notification_subtitle("Mac mini", Some(" Refactor the parser ")),
+            "Mac mini · Refactor the parser"
+        );
+        assert_eq!(notification_subtitle("Mac mini", None), "Mac mini");
+        assert_eq!(notification_subtitle("Mac mini", Some("  ")), "Mac mini");
+        // Newlines and tabs are free text from an engine, not something an APNs
+        // subtitle can draw; they become one space.
+        assert_eq!(
+            notification_subtitle("Mac mini", Some("line one\n\tline two")),
+            "Mac mini · line one line two"
+        );
+    }
+
+    #[test]
+    fn a_notification_subtitle_stops_at_120_characters_without_splitting_one() {
+        let title = "审".repeat(500);
+        let subtitle = notification_subtitle("主机", Some(&title));
+        assert_eq!(subtitle.chars().count(), 120);
+        assert!(subtitle.starts_with("主机 · 审"));
+        assert!(subtitle.ends_with('…'));
+        // No newline survived the cap either.
+        assert!(!subtitle.contains('\n'));
     }
 }
