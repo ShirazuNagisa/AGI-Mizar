@@ -15,3 +15,6 @@ crates/agi-app/resources/
 
 # Ad-hoc CARGO_TARGET_DIR used for a one-off gate; never commit it.
 target-*/
+
+# Session build cache (cargo target lives here).
+.devcache/

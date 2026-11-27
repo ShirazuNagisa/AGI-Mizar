@@ -1,0 +1,24 @@
+[package]
+name = "agi-computer-use"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "In-process Computer Use broker control plane for AGI Mizar"
+publish = false
+
+[[bin]]
+name = "agi-cua-bridge"
+path = "src/bin/agi-cua-bridge.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-std"] }
+uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"

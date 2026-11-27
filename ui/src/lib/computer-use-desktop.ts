@@ -1,0 +1,235 @@
+/**
+ * Desktop-shell access for DSH Computer Use enrollment.
+ *
+ * This is deliberately separate from the kernel API: enrollment writes are a
+ * host-side decision and must never be exposed through the agent HTTP surface.
+ */
+import { shellAvailable } from '../shell'
+import { desktopPlatform } from '../platform'
+
+export interface ComputerUseDshStatus {
+  available: boolean
+  profile: string | null
+  enrolled: boolean
+  running: boolean
+  detail: string
+}
+
+export type ComputerUsePhase =
+  | 'unavailable'
+  | 'needs_permissions'
+  | 'ready'
+  | 'awaiting_approval'
+  | 'running'
+  | 'paused'
+  | 'takeover'
+  | 'recovering'
+  | 'stopped'
+  | 'failed'
+
+export interface ComputerUseControlStatus {
+  available: boolean
+  enrolled: boolean
+  running: boolean
+  detail: string
+  executionAvailable: boolean
+  unavailableReason: string | null
+}
+
+export interface ComputerUseClientSessionKey {
+  clientId: string
+  sessionId: string
+}
+
+export interface ComputerUseClientSession {
+  key: ComputerUseClientSessionKey
+  registeredEpoch: number
+}
+
+export interface ComputerUseApprovalSummary {
+  approvalId: string
+  clientId: string
+  sessionId: string
+  tool: string
+  appBundleId: string | null
+  windowId: string | null
+  actionDigest: string
+  createdAtUnixMs: number
+  expiresAtUnixMs: number
+}
+
+export interface ComputerUseAuditRecord {
+  timestampUnixMs: number
+  kind: string
+  clientId: string | null
+  sessionId: string | null
+  appBundleId: string | null
+  windowId: string | null
+  tool: string | null
+  result: string
+  errorCode: string | null
+  actionDigest: string | null
+  protocolFingerprint: string | null
+}
+
+export interface ComputerUseAuditTail {
+  persistent: boolean
+  records: ComputerUseAuditRecord[]
+  error: string | null
+}
+
+export interface ComputerUseBrokerSnapshot {
+  state: ComputerUsePhase
+  stateEpoch: number
+  snapshotId: string | null
+  sessions: ComputerUseClientSession[]
+  approvalCount: number
+  approvals: ComputerUseApprovalSummary[]
+  controlOwner: ComputerUseClientSessionKey | null
+  inputLease: ComputerUseClientSessionKey | null
+  activeFrames: number
+}
+
+export interface ComputerUseControlView {
+  profile: string | null
+  status: ComputerUseControlStatus
+  phase: ComputerUsePhase | null
+  snapshot: ComputerUseBrokerSnapshot | null
+  sessions: ComputerUseClientSession[]
+  pendingApprovals: ComputerUseApprovalSummary[]
+  auditTail: ComputerUseAuditTail | null
+  auditError: string | null
+}
+
+export interface ComputerUseControlAck {
+  accepted: boolean
+  phase: ComputerUsePhase
+  stateEpoch: number
+  approvalId: string | null
+}
+
+export interface ComputerUseControlActionResponse {
+  ack: ComputerUseControlAck
+  view: ComputerUseControlView
+}
+
+type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>
+
+function bridge(): Invoke | null {
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+    .__TAURI_INTERNALS__
+  const invoke = internals?.invoke
+  return typeof invoke === 'function' ? (invoke as Invoke) : null
+}
+
+async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const invoke = bridge()
+  if (invoke === null) throw new Error('仅桌面窗口可用')
+  return (await invoke(command, args)) as T
+}
+
+export function computerUseDshDesktopAvailable(): boolean {
+  return desktopPlatform() === 'macos' && shellAvailable()
+}
+
+/** Read-only status for one profile, or the host's default profile. */
+export function computerUseDshStatus(profile: string | null): Promise<ComputerUseDshStatus> {
+  return call<ComputerUseDshStatus>('computer_use_dsh_status', { profile })
+}
+
+/** Write the managed DSH entry. The host must still confirm and enforce gating. */
+export function computerUseDshConfigure(
+  profile: string,
+  enabled: boolean,
+): Promise<ComputerUseDshStatus> {
+  return call<ComputerUseDshStatus>('computer_use_dsh_configure', { profile, enabled })
+}
+
+/** Whether the host will stop asking for sessions it already approved. */
+export interface ComputerUseSessionApproval {
+  enabled: boolean
+}
+
+/**
+ * Read the "stop asking within this session" switch.
+ *
+ * The host is the only writer, and the answered state is the stored
+ * preference: the memory-only set of approved sessions is never exposed.
+ */
+export function computerUseSessionApprovalGet(): Promise<ComputerUseSessionApproval> {
+  return call<ComputerUseSessionApproval>('computer_use_session_approval_get')
+}
+
+/**
+ * Turn the switch on or off. The host rejects turning it on while computer use
+ * itself is off, and turning it off clears the in-memory approvals at once.
+ */
+export function computerUseSessionApprovalSet(
+  enabled: boolean,
+): Promise<ComputerUseSessionApproval> {
+  return call<ComputerUseSessionApproval>('computer_use_session_approval_set', { enabled })
+}
+
+/** Read the broker-owned snapshot and its metadata-only audit tail. */
+export function computerUseControlSnapshot(
+  profile: string,
+  auditLimit?: number,
+): Promise<ComputerUseControlView> {
+  return call<ComputerUseControlView>('computer_use_control_snapshot', {
+    profile,
+    auditLimit,
+  })
+}
+
+function controlAction(
+  command:
+    | 'computer_use_control_pause'
+    | 'computer_use_control_resume'
+    | 'computer_use_control_takeover'
+    | 'computer_use_control_stop',
+  profile: string,
+  reason?: string,
+): Promise<ComputerUseControlActionResponse> {
+  return call<ComputerUseControlActionResponse>(command, {
+    profile,
+    reason,
+  })
+}
+
+export function computerUseControlPause(
+  profile: string,
+  reason?: string,
+): Promise<ComputerUseControlActionResponse> {
+  return controlAction('computer_use_control_pause', profile, reason)
+}
+
+export function computerUseControlResume(
+  profile: string,
+  reason?: string,
+): Promise<ComputerUseControlActionResponse> {
+  return controlAction('computer_use_control_resume', profile, reason)
+}
+
+export function computerUseControlTakeover(
+  profile: string,
+  reason?: string,
+): Promise<ComputerUseControlActionResponse> {
+  return controlAction('computer_use_control_takeover', profile, reason)
+}
+
+export function computerUseControlStop(
+  profile: string,
+  reason?: string,
+): Promise<ComputerUseControlActionResponse> {
+  return controlAction('computer_use_control_stop', profile, reason)
+}
+
+export function computerUseControlAuditTail(
+  profile: string,
+  limit?: number,
+): Promise<ComputerUseAuditTail> {
+  return call<ComputerUseAuditTail>('computer_use_control_audit_tail', {
+    profile,
+    limit,
+  })
+}

@@ -54,3 +54,73 @@ commands.allow = ["tray_panel_resize"]
 identifier = "allow-tray-panel-open-settings"
 description = "Hide the tray page and show the window on its settings."
 commands.allow = ["tray_panel_open_settings"]
+
+[[permission]]
+identifier = "allow-computer-use-dsh-status"
+description = "Read the selected DSH profile's Computer Use enrollment status."
+commands.allow = ["computer_use_dsh_status"]
+
+[[permission]]
+identifier = "allow-computer-use-dsh-configure"
+description = "Enable or disable the managed Computer Use entry for an explicitly selected DSH profile; the Rust command enforces the exact kernel origin and native confirmation."
+commands.allow = ["computer_use_dsh_configure"]
+
+[[permission]]
+identifier = "allow-computer-use-session-approval-get"
+description = "Read whether a session approved once in this broker run skips the per-call confirmation."
+commands.allow = ["computer_use_session_approval_get"]
+
+[[permission]]
+identifier = "allow-computer-use-session-approval-set"
+description = "Turn the per-session approval shortcut on or off; the Rust command requires the exact kernel origin and an enabled Computer Use tool, and discards the in-memory approvals when turned off."
+commands.allow = ["computer_use_session_approval_set"]
+
+[[permission]]
+identifier = "allow-computer-use-control-snapshot"
+description = "Read the active DSH-owned Computer Use broker snapshot, host status, pending approvals, and audit tail."
+commands.allow = ["computer_use_control_snapshot"]
+
+[[permission]]
+identifier = "allow-computer-use-control-pause"
+description = "Pause the active DSH-owned Computer Use broker after exact origin, profile, and ownership checks."
+commands.allow = ["computer_use_control_pause"]
+
+[[permission]]
+identifier = "allow-computer-use-control-resume"
+description = "Resume the active DSH-owned Computer Use broker after exact origin, profile, and ownership checks."
+commands.allow = ["computer_use_control_resume"]
+
+[[permission]]
+identifier = "allow-computer-use-control-takeover"
+description = "Take local control from the active DSH Computer Use client after exact origin, profile, and ownership checks."
+commands.allow = ["computer_use_control_takeover"]
+
+[[permission]]
+identifier = "allow-computer-use-control-stop"
+description = "Stop the active DSH-owned Computer Use broker after exact origin, profile, and ownership checks."
+commands.allow = ["computer_use_control_stop"]
+
+[[permission]]
+identifier = "allow-computer-use-control-audit-tail"
+description = "Read metadata-only audit records from the active DSH-owned Computer Use broker."
+commands.allow = ["computer_use_control_audit_tail"]
+
+[[permission]]
+identifier = "allow-computer-use-hud-show"
+description = "Show the always-on-top Computer Use indicator window."
+commands.allow = ["computer_use_hud_show"]
+
+[[permission]]
+identifier = "allow-computer-use-hud-hide"
+description = "Hide the Computer Use indicator window; the page keeps running."
+commands.allow = ["computer_use_hud_hide"]
+
+[[permission]]
+identifier = "allow-computer-use-hud-toggle"
+description = "Show or hide the Computer Use indicator window."
+commands.allow = ["computer_use_hud_toggle"]
+
+[[permission]]
+identifier = "allow-computer-use-hud-snapshot"
+description = "Read the active DSH-owned Computer Use broker snapshot for the indicator window; the command delegates to the main-window snapshot after its own caller check."
+commands.allow = ["computer_use_hud_snapshot"]

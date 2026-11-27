@@ -1,0 +1,992 @@
+{
+  "goldenVectors": {
+    "appState": {
+      "app": {
+        "bundleId": "com.apple.TextEdit",
+        "name": "TextEdit",
+        "pid": 123
+      },
+      "elements": {
+        "changed": 3,
+        "count": 25
+      },
+      "screenshot": {
+        "height": 1200,
+        "present": true,
+        "scale": 2,
+        "width": 1600
+      },
+      "snapshotId": "snapshot-7",
+      "stateEpoch": 7,
+      "window": {
+        "frame": {
+          "height": 600,
+          "width": 800,
+          "x": 20,
+          "y": 30
+        },
+        "id": 42,
+        "isOnScreen": true,
+        "pid": 123,
+        "scale": 2,
+        "title": "Untitled"
+      }
+    },
+    "brokerSnapshot": {
+      "activeFrames": 0,
+      "approvalCount": 1,
+      "approvals": [
+        {
+          "actionDigest": "sha256:action",
+          "appBundleId": "com.apple.TextEdit",
+          "approvalId": "approval-1",
+          "clientId": "client-1",
+          "createdAtUnixMs": 1730000000000,
+          "expiresAtUnixMs": 1730000030000,
+          "sessionId": "session-1",
+          "tool": "click",
+          "windowId": "42"
+        }
+      ],
+      "controlOwner": {
+        "clientId": "client-1",
+        "sessionId": "session-1"
+      },
+      "inputLease": null,
+      "sessions": [
+        {
+          "key": {
+            "clientId": "client-1",
+            "sessionId": "session-1"
+          },
+          "registeredEpoch": 2
+        }
+      ],
+      "snapshotId": "snapshot-swift-42",
+      "state": "ready",
+      "stateEpoch": 2
+    },
+    "capabilityNormalization": {
+      "bridgeInput": [
+        " CANCEL ",
+        "Original-Result",
+        "cancel"
+      ],
+      "bridgeMissing": [
+        "original-result"
+      ],
+      "bridgeMissingInput": [
+        "cancel"
+      ],
+      "bridgeNormalized": [
+        "cancel",
+        "original-result"
+      ],
+      "sidecarInput": [
+        " Approved-Window-Binding ",
+        "STDIO-MCP",
+        "approved-window-binding"
+      ],
+      "sidecarMissing": [
+        "stdio-mcp"
+      ],
+      "sidecarMissingInput": [
+        "approved-window-binding"
+      ],
+      "sidecarNormalized": [
+        "approved-window-binding",
+        "stdio-mcp"
+      ],
+      "targets": [
+        "ax.diff.v1",
+        "input.serial.v1",
+        "screenshot.jpeg.v1",
+        "secure.redaction.v1",
+        "turn.boundary.v1"
+      ],
+      "targetsAdvertised": false
+    },
+    "contractErrors": {
+      "missingFingerprint": {
+        "expected": {
+          "kind": "MissingFingerprint"
+        },
+        "input": {
+          "capabilities": [
+            "cancel",
+            "original-result"
+          ],
+          "protocolFingerprint": null
+        }
+      },
+      "wrongFingerprint": {
+        "expected": {
+          "actual": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "expected": "sha256:09e73ebfb8a31103c5c2b0f9595d86229f189b3b5920f5ff58af13916814690a",
+          "kind": "FingerprintMismatch"
+        },
+        "input": {
+          "capabilities": [
+            "cancel",
+            "original-result"
+          ],
+          "protocolFingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      }
+    },
+    "fingerprint": "sha256:09e73ebfb8a31103c5c2b0f9595d86229f189b3b5920f5ff58af13916814690a",
+    "frame": {
+      "data": [
+        137,
+        80,
+        78,
+        71
+      ],
+      "encoding": "png",
+      "height": 1200,
+      "scale": 2,
+      "width": 1600
+    },
+    "snapshotKinds": [
+      "appState",
+      "frame",
+      "brokerSnapshot"
+    ],
+    "toolOrdering": [
+      "list_apps",
+      "get_app_state",
+      "click",
+      "perform_secondary_action",
+      "set_value",
+      "select_text",
+      "scroll",
+      "drag",
+      "press_key",
+      "type_text",
+      "paste"
+    ]
+  },
+  "protocolFingerprint": "sha256:09e73ebfb8a31103c5c2b0f9595d86229f189b3b5920f5ff58af13916814690a",
+  "schema": {
+    "agentTools": [
+      {
+        "arguments": {
+          "additionalProperties": false,
+          "properties": {
+            "includeInstalled": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "required": []
+        },
+        "name": "list_apps",
+        "requiresApproval": false
+      },
+      {
+        "arguments": {
+          "additionalProperties": false,
+          "properties": {
+            "appBundleId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "disableDiff": {
+              "default": false,
+              "type": "boolean"
+            },
+            "includeScreenshot": {
+              "default": true,
+              "type": "boolean"
+            },
+            "maxDepth": {
+              "default": 40,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "maxNodes": {
+              "default": 3000,
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "query": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "windowId": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "appBundleId",
+            "windowId"
+          ]
+        },
+        "name": "get_app_state",
+        "requiresApproval": true,
+        "resultFields": [
+          "screenshot",
+          "elements.changed"
+        ]
+      },
+      {
+        "arguments": {
+          "additionalProperties": false,
+          "properties": {
+            "appBundleId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "clickCount": {
+              "default": 1,
+              "maximum": 3,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "elementIndex": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "key": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "mouseButton": {
+              "default": "left",
+              "enum": [
+                "left",
+                "right",
+                "middle"
+              ],
+              "type": "string"
+            },
+            "snapshotId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "stateEpoch": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "windowId": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "appBundleId",
+            "windowId",
+            "stateEpoch",
+            "snapshotId"
+          ]
+        },
+        "name": "click",
+        "requiresApproval": true
+      },
+      {
+        "arguments": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "appBundleId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "elementIndex": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "snapshotId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "stateEpoch": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "windowId": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "appBundleId",
+            "windowId",
+            "stateEpoch",
+            "snapshotId",
+            "elementIndex",
+            "action"
+          ]
+        },
+        "name": "perform_secondary_action",
+        "requiresApproval": true
+      },
+      {
+        "arguments": {
+          "additionalProperties": false,
+          "properties": {
+            "appBundleId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "elementIndex": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "snapshotId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "stateEpoch": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "value": {
+              "type": "string"
+            },
+            "windowId": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "appBundleId",
+            "windowId",
+            "stateEpoch",
+            "snapshotId",
+            "elementIndex",
+            "value"
+          ]
+        },
+        "name": "set_value",
+        "requiresApproval": true
+      },
+      {
+        "arguments": {
+          "additionalProperties": false,
+          "properties": {
+            "appBundleId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "elementIndex": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "prefix": {
+              "type": "string"
+            },
+            "selection": {
+              "default": "text",
+              "enum": [
+                "text",
+                "cursor_before",
+                "cursor_after"
+              ],
+              "type": "string"
+            },
+            "snapshotId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "stateEpoch": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "suffix": {
+              "type": "string"
+            },
+            "text": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "windowId": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "appBundleId",
+            "windowId",
+            "stateEpoch",
+            "snapshotId",
+            "elementIndex",
+            "text"
+          ]
+        },
+        "name": "select_text",
+        "requiresApproval": true
+      },
+      {
+        "arguments": {
+          "additionalProperties": false,
+          "properties": {
+            "appBundleId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "direction": {
+              "enum": [
+                "up",
+                "down",
+                "left",
+                "right"
+              ],
+              "type": "string"
+            },
+            "elementIndex": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pages": {
+              "default": 1,
+              "exclusiveMinimum": 0,
+              "maximum": 100,
+              "type": "number"
+            },
+            "snapshotId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "stateEpoch": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "windowId": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "appBundleId",
+            "windowId",
+            "stateEpoch",
+            "snapshotId",
+            "elementIndex",
+            "direction"
+          ]
+        },
+        "name": "scroll",
+        "requiresApproval": true
+      },
+      {
+        "arguments": {
+          "additionalProperties": false,
+          "properties": {
+            "appBundleId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "fromX": {
+              "type": "number"
+            },
+            "fromY": {
+              "type": "number"
+            },
+            "key": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "snapshotId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "stateEpoch": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "toX": {
+              "type": "number"
+            },
+            "toY": {
+              "type": "number"
+            },
+            "windowId": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "appBundleId",
+            "windowId",
+            "stateEpoch",
+            "snapshotId",
+            "fromX",
+            "fromY",
+            "toX",
+            "toY"
+          ]
+        },
+        "name": "drag",
+        "requiresApproval": true
+      },
+      {
+        "arguments": {
+          "additionalProperties": false,
+          "properties": {
+            "appBundleId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "key": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "snapshotId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "stateEpoch": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "windowId": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "appBundleId",
+            "windowId",
+            "stateEpoch",
+            "snapshotId",
+            "key"
+          ]
+        },
+        "name": "press_key",
+        "requiresApproval": true
+      },
+      {
+        "arguments": {
+          "additionalProperties": false,
+          "properties": {
+            "appBundleId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "snapshotId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "stateEpoch": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "windowId": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "appBundleId",
+            "windowId",
+            "stateEpoch",
+            "snapshotId",
+            "text"
+          ]
+        },
+        "name": "type_text",
+        "requiresApproval": true
+      },
+      {
+        "arguments": {
+          "additionalProperties": false,
+          "properties": {
+            "appBundleId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "elementIndex": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "format": {
+              "default": "text",
+              "enum": [
+                "text",
+                "markdown",
+                "html"
+              ],
+              "type": "string"
+            },
+            "restoreClipboard": {
+              "default": true,
+              "type": "boolean"
+            },
+            "snapshotId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "stateEpoch": {
+              "minimum": 1,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "windowId": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "appBundleId",
+            "windowId",
+            "stateEpoch",
+            "snapshotId",
+            "text"
+          ]
+        },
+        "name": "paste",
+        "requiresApproval": true
+      }
+    ],
+    "bridge": {
+      "commands": [
+        {
+          "fields": [
+            "type",
+            "clientId",
+            "sessionId",
+            "protocolFingerprint",
+            "capabilities"
+          ],
+          "name": "initializeClient"
+        },
+        {
+          "fields": [
+            "type"
+          ],
+          "name": "listTools"
+        },
+        {
+          "fields": [
+            "type",
+            "clientId",
+            "sessionId",
+            "tool",
+            "arguments"
+          ],
+          "name": "callTool"
+        },
+        {
+          "fields": [
+            "type",
+            "requestId"
+          ],
+          "name": "cancelCall"
+        },
+        {
+          "fields": [
+            "type"
+          ],
+          "name": "getSnapshot"
+        },
+        {
+          "fields": [
+            "type",
+            "clientId",
+            "sessionId",
+            "approvalId",
+            "decision"
+          ],
+          "name": "resolveApproval"
+        },
+        {
+          "fields": [
+            "type",
+            "reason"
+          ],
+          "name": "pause"
+        },
+        {
+          "fields": [
+            "type",
+            "clientId",
+            "sessionId"
+          ],
+          "name": "resume"
+        },
+        {
+          "fields": [
+            "type",
+            "reason"
+          ],
+          "name": "takeover"
+        },
+        {
+          "fields": [
+            "type",
+            "reason"
+          ],
+          "name": "stop"
+        }
+      ],
+      "events": [
+        "statusChanged",
+        "approvalRequested",
+        "toolProgress",
+        "toolCompleted",
+        "frame"
+      ],
+      "request": {
+        "requestId": "non-empty-string",
+        "required": [
+          "requestId",
+          "command"
+        ]
+      },
+      "results": [
+        "ack",
+        "initialized",
+        "tools",
+        "toolResult",
+        "snapshot",
+        "approvalRequired",
+        "stateChanged"
+      ]
+    },
+    "capabilities": {
+      "bridgeRequired": [
+        "cancel",
+        "original-result"
+      ],
+      "sidecarRequired": [
+        "approved-window-binding",
+        "stdio-mcp"
+      ],
+      "targets": [
+        {
+          "advertised": false,
+          "name": "ax.diff.v1"
+        },
+        {
+          "advertised": false,
+          "name": "input.serial.v1"
+        },
+        {
+          "advertised": false,
+          "name": "screenshot.jpeg.v1"
+        },
+        {
+          "advertised": false,
+          "name": "secure.redaction.v1"
+        },
+        {
+          "advertised": false,
+          "name": "turn.boundary.v1"
+        }
+      ]
+    },
+    "contract": "agi-cua",
+    "controlStates": [
+      "unavailable",
+      "needs_permissions",
+      "ready",
+      "awaiting_approval",
+      "running",
+      "paused",
+      "takeover",
+      "recovering",
+      "stopped",
+      "failed"
+    ],
+    "errorCodes": [
+      "STATE_REQUIRED",
+      "STALE_ELEMENT",
+      "APP_DENIED",
+      "APPROVAL_DENIED",
+      "BUSY",
+      "WINDOW_GONE",
+      "PERMISSION_MISSING",
+      "SIDECAR_UNAVAILABLE",
+      "PROTOCOL_MISMATCH"
+    ],
+    "frame": {
+      "bodyEncoding": "utf-8-json",
+      "emptyBodyAllowed": false,
+      "headerBytes": 4,
+      "headerEndianness": "big",
+      "lengthPrefixIncludes": "body-only",
+      "maxBodyBytes": 16777216
+    },
+    "sidecarEvents": {
+      "controlsAllowed": false,
+      "eventFields": [
+        "eventId",
+        "event"
+      ],
+      "eventKinds": {
+        "frame": [
+          "width",
+          "height",
+          "scale",
+          "encoding",
+          "data"
+        ],
+        "toolProgress": [
+          "tool",
+          "message",
+          "percent"
+        ]
+      },
+      "helloFields": [
+        "instanceId",
+        "pid",
+        "protocolFingerprint"
+      ],
+      "progressId": "cua-progress:<stdioRequestId>:<begin|end>:<sequence>",
+      "transport": "unix-length-prefixed-json"
+    },
+    "sidecarStdio": {
+      "approvedWindowBinding": {
+        "getAppStateFields": [
+          "app",
+          "window_id"
+        ],
+        "requiredToolFields": [
+          "app",
+          "window_id",
+          "state_epoch",
+          "snapshot_id"
+        ]
+      },
+      "handshakeMethods": [
+        "initialize",
+        "notifications/initialized",
+        "tools/list"
+      ],
+      "initializeMetadata": [
+        "protocolFingerprint",
+        "capabilities"
+      ],
+      "resultFields": [
+        "content",
+        "structuredContent",
+        "isError"
+      ],
+      "toolArgumentNaming": "snake_case",
+      "transport": "mcp-json-lines"
+    },
+    "taggedSnapshots": {
+      "appState": {
+        "fields": {
+          "app": {
+            "bundleId": "string",
+            "name": "string",
+            "pid": "integer"
+          },
+          "elements": {
+            "changed": "integer",
+            "count": "integer"
+          },
+          "screenshot": {
+            "height": "integer|null",
+            "present": "boolean",
+            "scale": "number|null",
+            "width": "integer|null"
+          },
+          "snapshotId": "string",
+          "stateEpoch": "integer",
+          "window": {
+            "frame": {
+              "height": "number",
+              "width": "number",
+              "x": "number",
+              "y": "number"
+            },
+            "id": "integer|null",
+            "isOnScreen": "boolean",
+            "pid": "integer",
+            "scale": "number",
+            "title": "string|null"
+          }
+        },
+        "kind": "appState",
+        "requiredFields": [
+          "app",
+          "window",
+          "stateEpoch",
+          "snapshotId",
+          "screenshot",
+          "elements"
+        ]
+      },
+      "brokerSnapshot": {
+        "fields": {
+          "activeFrames": "integer",
+          "approvalCount": "integer",
+          "approvals": "array",
+          "audit": "object",
+          "controlOwner": "object|null",
+          "inputLease": "object|null",
+          "sessions": "array",
+          "snapshotId": "string|null",
+          "state": "controlState",
+          "stateEpoch": "integer"
+        },
+        "kind": "brokerSnapshot",
+        "requiredFields": [
+          "state",
+          "stateEpoch",
+          "snapshotId",
+          "sessions",
+          "approvalCount",
+          "approvals",
+          "audit",
+          "controlOwner",
+          "inputLease",
+          "activeFrames"
+        ]
+      },
+      "frame": {
+        "fields": {
+          "data": "integer-array",
+          "encoding": "string",
+          "height": "integer",
+          "scale": "number",
+          "width": "integer"
+        },
+        "kind": "frame",
+        "requiredFields": [
+          "width",
+          "height",
+          "scale",
+          "encoding",
+          "data"
+        ]
+      },
+      "kindField": "kind",
+      "kinds": [
+        "appState",
+        "frame",
+        "brokerSnapshot"
+      ]
+    }
+  }
+}

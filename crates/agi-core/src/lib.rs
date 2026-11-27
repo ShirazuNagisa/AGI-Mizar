@@ -25,6 +25,14 @@
 #![allow(clippy::items_after_test_module)]
 
 pub mod account;
+#[cfg(target_os = "macos")]
+pub mod computer_use;
+#[cfg(target_os = "macos")]
+pub mod computer_use_enrollment;
+#[cfg(target_os = "macos")]
+mod computer_use_events;
+#[cfg(target_os = "macos")]
+mod computer_use_peer;
 pub mod dataset;
 pub mod dependencies;
 pub mod developer;
@@ -607,6 +615,21 @@ pub struct Core {
     /// A background check landing during a one-click update would otherwise
     /// overwrite the view with the version that is half installed.
     plugin_lock: tokio::sync::Mutex<()>,
+    /// The desktop-only Computer Use broker, fully closed until a trusted
+    /// desktop adapter starts it.
+    #[cfg(target_os = "macos")]
+    computer_use: computer_use::ComputerUseHost,
+    /// The desktop shell's enable/disable path, registered once at startup.
+    ///
+    /// `agi-core` owns the transaction and the fail-closed rule; the shell owns
+    /// TCC prompting, the broker's DSH enrollment, and the one-time native
+    /// confirmation. Headless builds leave these empty and the switch degrades
+    /// to the dependency check.
+    computer_use_setup: RwLock<Option<tools::ComputerUseSetupHook>>,
+    computer_use_teardown: RwLock<Option<tools::ComputerUseTeardownHook>>,
+    computer_use_confirm: RwLock<Option<tools::ComputerUseConfirmHook>>,
+    /// Why the last enable attempt fell back to off, shown on the toolbox row.
+    computer_use_last_error: RwLock<Option<String>>,
 }
 
 /// How long a desktop may sit with no phone attached before the judge is let go.
@@ -670,6 +693,12 @@ impl Core {
             dataset: dataset::Dataset::default(),
             dsh_plugin: RwLock::new(plugin::initial_view()),
             plugin_lock: tokio::sync::Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            computer_use: computer_use::ComputerUseHost::new(),
+            computer_use_setup: RwLock::new(None),
+            computer_use_teardown: RwLock::new(None),
+            computer_use_confirm: RwLock::new(None),
+            computer_use_last_error: RwLock::new(None),
         });
         // Agent interconnect's local half: the DSH this kernel hosts, attached
         // as a delegation target. It resolves the engine per call, so an agent
@@ -2089,6 +2118,122 @@ impl Core {
                 )
             })
             .collect()
+    }
+
+    /// The desktop-only Computer Use host. A caller may start it, read its
+    /// snapshot, subscribe to events, and issue host controls locally.
+    #[cfg(target_os = "macos")]
+    pub fn computer_use(&self) -> &computer_use::ComputerUseHost {
+        &self.computer_use
+    }
+
+    /// Start the desktop Computer Use host only while the public toolbox switch
+    /// is on. The preference is checked under the host lifecycle lock so a
+    /// concurrent switch-off either prevents the start or revokes it before the
+    /// tool-switch command acknowledges.
+    #[cfg(target_os = "macos")]
+    pub async fn start_computer_use_host(
+        &self,
+        options: computer_use::StartOptions,
+    ) -> Result<computer_use::RuntimeInfo, computer_use::ComputerUseStartError> {
+        self.computer_use
+            .start_if(options, || self.preferences_tool_prefs().computer_use)
+            .await
+    }
+
+    /// Revoke the host this Core owns and wait for the broker to shut down.
+    /// Calling this while no host is running is a successful no-op.
+    #[cfg(target_os = "macos")]
+    pub async fn revoke_computer_use_host(
+        &self,
+        reason: &str,
+    ) -> Result<(), agi_computer_use::CuaError> {
+        self.computer_use.shutdown_with_reason(reason).await
+    }
+
+    /// Register the desktop shell's Computer Use hooks.
+    ///
+    /// Called once, after the kernel exists and before the window can reach the
+    /// toolbox. Keeping the hooks opaque is what lets `agi-core` stay UI-free:
+    /// only the shell may show the native confirmation or touch DSH profiles.
+    pub fn set_computer_use_hooks(
+        &self,
+        setup: Option<tools::ComputerUseSetupHook>,
+        teardown: Option<tools::ComputerUseTeardownHook>,
+        confirm: Option<tools::ComputerUseConfirmHook>,
+    ) {
+        *self
+            .computer_use_setup
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = setup;
+        *self
+            .computer_use_teardown
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = teardown;
+        *self
+            .computer_use_confirm
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = confirm;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn computer_use_setup_hook(&self) -> Option<tools::ComputerUseSetupHook> {
+        self.computer_use_setup
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn computer_use_teardown_hook(&self) -> Option<tools::ComputerUseTeardownHook> {
+        self.computer_use_teardown
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn computer_use_confirm_hook(&self) -> Option<tools::ComputerUseConfirmHook> {
+        self.computer_use_confirm
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_computer_use_last_error(&self, message: Option<String>) {
+        *self
+            .computer_use_last_error
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = message;
+    }
+
+    /// Why the last Computer Use enable attempt fell back to off, if any.
+    pub fn computer_use_last_error(&self) -> Option<String> {
+        self.computer_use_last_error
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Startup reconciliation: an already-enabled switch must be usable after a
+    /// restart without anyone opening the settings page.
+    ///
+    /// This runs the same fail-closed transaction as the switch (never the
+    /// native confirmation, which belongs to a person flipping the switch). It
+    /// returns immediately when the switch is off, and a failure turns the
+    /// switch off so the toolbox cannot claim "on" while nothing is prepared.
+    pub async fn reconcile_computer_use(&self) -> Result<(), String> {
+        if !self.preferences_tool_prefs().computer_use {
+            return Ok(());
+        }
+        tools::set_enabled(self, tools::COMPUTER_USE, true)
+            .await
+            .map(|_rows| ())
+            .map_err(|error| {
+                tracing::warn!("computer use startup reconciliation failed: {error}");
+                error
+            })
     }
 
     /// The model service, for the dispatch layer and the snapshot.
@@ -3746,7 +3891,33 @@ impl Core {
             }
             Command::Tools => CommandResponse::ok(tools::views(self)),
             Command::SetToolEnabled { tool, enabled } => {
-                match tools::set_enabled(self, &tool, enabled) {
+                // One native confirmation, and only on the first enable. The
+                // closure lives in the desktop shell; a headless build has none
+                // and therefore confirms nothing.
+                if tool == tools::COMPUTER_USE
+                    && enabled
+                    && tools::computer_use_available()
+                    && !self.preferences_tool_prefs().computer_use
+                {
+                    if let Some(confirm) = self.computer_use_confirm_hook() {
+                        match confirm().await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return CommandResponse::error(
+                                    "TOOL_NOT_SET",
+                                    "用户未确认启用 computer use",
+                                )
+                            }
+                            Err(error) => {
+                                return CommandResponse::error(
+                                    "TOOL_NOT_SET",
+                                    format!("原生确认失败：{error}"),
+                                )
+                            }
+                        }
+                    }
+                }
+                match tools::set_enabled(self, &tool, enabled).await {
                     Ok(rows) => CommandResponse::ok(rows),
                     Err(error) => CommandResponse::error("TOOL_NOT_SET", error),
                 }

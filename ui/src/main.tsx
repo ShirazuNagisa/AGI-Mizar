@@ -1,6 +1,7 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from './App'
+import { ComputerUseHud } from './components/computer-use/ComputerUseHud'
 import { applyPlatformFromLocation, isWindows } from './platform'
 import './styles.css'
 
@@ -55,8 +56,13 @@ function tameWebViewOnWindows(): void {
 const root = document.getElementById('root')
 if (root === null) throw new Error('the page has no root element')
 
+// The same bundle serves two windows: the main one, and the Computer Use
+// indicator the shell opens with `?hud=1` on the kernel page. The indicator is
+// a page of its own — a borderless, always-on-top card stack — so the split is
+// here rather than a branch inside the app that would have to hide the sidebar,
+// the toolbar and the onboarding.
+const hud = new URLSearchParams(window.location.search).get('hud') === '1'
+
 createRoot(root).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
+  <StrictMode>{hud ? <ComputerUseHud /> : <App />}</StrictMode>,
 )

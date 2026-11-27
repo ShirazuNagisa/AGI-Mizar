@@ -207,6 +207,90 @@
           "markdownDescription": "Read the last update answer without touching the network."
         },
         {
+          "description": "Read metadata-only audit records from the active DSH-owned Computer Use broker.",
+          "type": "string",
+          "const": "allow-computer-use-control-audit-tail",
+          "markdownDescription": "Read metadata-only audit records from the active DSH-owned Computer Use broker."
+        },
+        {
+          "description": "Pause the active DSH-owned Computer Use broker after exact origin, profile, and ownership checks.",
+          "type": "string",
+          "const": "allow-computer-use-control-pause",
+          "markdownDescription": "Pause the active DSH-owned Computer Use broker after exact origin, profile, and ownership checks."
+        },
+        {
+          "description": "Resume the active DSH-owned Computer Use broker after exact origin, profile, and ownership checks.",
+          "type": "string",
+          "const": "allow-computer-use-control-resume",
+          "markdownDescription": "Resume the active DSH-owned Computer Use broker after exact origin, profile, and ownership checks."
+        },
+        {
+          "description": "Read the active DSH-owned Computer Use broker snapshot, host status, pending approvals, and audit tail.",
+          "type": "string",
+          "const": "allow-computer-use-control-snapshot",
+          "markdownDescription": "Read the active DSH-owned Computer Use broker snapshot, host status, pending approvals, and audit tail."
+        },
+        {
+          "description": "Stop the active DSH-owned Computer Use broker after exact origin, profile, and ownership checks.",
+          "type": "string",
+          "const": "allow-computer-use-control-stop",
+          "markdownDescription": "Stop the active DSH-owned Computer Use broker after exact origin, profile, and ownership checks."
+        },
+        {
+          "description": "Take local control from the active DSH Computer Use client after exact origin, profile, and ownership checks.",
+          "type": "string",
+          "const": "allow-computer-use-control-takeover",
+          "markdownDescription": "Take local control from the active DSH Computer Use client after exact origin, profile, and ownership checks."
+        },
+        {
+          "description": "Enable or disable the managed Computer Use entry for an explicitly selected DSH profile; the Rust command enforces the exact kernel origin and native confirmation.",
+          "type": "string",
+          "const": "allow-computer-use-dsh-configure",
+          "markdownDescription": "Enable or disable the managed Computer Use entry for an explicitly selected DSH profile; the Rust command enforces the exact kernel origin and native confirmation."
+        },
+        {
+          "description": "Read the selected DSH profile's Computer Use enrollment status.",
+          "type": "string",
+          "const": "allow-computer-use-dsh-status",
+          "markdownDescription": "Read the selected DSH profile's Computer Use enrollment status."
+        },
+        {
+          "description": "Hide the Computer Use indicator window; the page keeps running.",
+          "type": "string",
+          "const": "allow-computer-use-hud-hide",
+          "markdownDescription": "Hide the Computer Use indicator window; the page keeps running."
+        },
+        {
+          "description": "Show the always-on-top Computer Use indicator window.",
+          "type": "string",
+          "const": "allow-computer-use-hud-show",
+          "markdownDescription": "Show the always-on-top Computer Use indicator window."
+        },
+        {
+          "description": "Read the active DSH-owned Computer Use broker snapshot for the indicator window; the command delegates to the main-window snapshot after its own caller check.",
+          "type": "string",
+          "const": "allow-computer-use-hud-snapshot",
+          "markdownDescription": "Read the active DSH-owned Computer Use broker snapshot for the indicator window; the command delegates to the main-window snapshot after its own caller check."
+        },
+        {
+          "description": "Show or hide the Computer Use indicator window.",
+          "type": "string",
+          "const": "allow-computer-use-hud-toggle",
+          "markdownDescription": "Show or hide the Computer Use indicator window."
+        },
+        {
+          "description": "Read whether a session approved once in this broker run skips the per-call confirmation.",
+          "type": "string",
+          "const": "allow-computer-use-session-approval-get",
+          "markdownDescription": "Read whether a session approved once in this broker run skips the per-call confirmation."
+        },
+        {
+          "description": "Turn the per-session approval shortcut on or off; the Rust command requires the exact kernel origin and an enabled Computer Use tool, and discards the in-memory approvals when turned off.",
+          "type": "string",
+          "const": "allow-computer-use-session-approval-set",
+          "markdownDescription": "Turn the per-session approval shortcut on or off; the Rust command requires the exact kernel origin and an enabled Computer Use tool, and discards the in-memory approvals when turned off."
+        },
+        {
           "description": "Toggle the login item directly.",
           "type": "string",
           "const": "allow-shell-login-item",

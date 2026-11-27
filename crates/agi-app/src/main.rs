@@ -39,6 +39,14 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod computer_use_confirmation;
+#[cfg(target_os = "macos")]
+mod computer_use_control;
+#[cfg(target_os = "macos")]
+mod computer_use_dsh;
+#[cfg(target_os = "macos")]
+mod computer_use_hud;
 mod ipc;
 mod kernel;
 mod login_item;
@@ -298,8 +306,23 @@ fn attach_kernel(
         .get_webview_window("main")
         .ok_or("the main window is gone before the kernel answered")?;
     let parsed: tauri::Url = url.parse().map_err(|error| format!("{error}"))?;
+    #[cfg(target_os = "macos")]
+    computer_use_dsh::attach_kernel(&parsed, core)?;
     window.navigate(parsed).map_err(|error| error.to_string())?;
     startup::note("window: kernel page loaded");
+
+    // The Computer Use HUD must load the same kernel origin, which is only
+    // knowable once this navigation has landed. `attach` finds it, and keeps
+    // the launch from blocking on a page that has not drawn yet.
+    #[cfg(target_os = "macos")]
+    if let Err(error) = computer_use_hud::attach(app) {
+        startup::note(&format!("hud: 悬浮指示器未创建 — {error}"));
+    }
+
+    // Register the toolbox's Computer Use lifecycle hooks and, when the switch
+    // was left on, reconcile it in the background. Never blocks this thread.
+    #[cfg(target_os = "macos")]
+    computer_use_dsh::spawn_reconcile(app, core);
 
     // The tray page: a borderless window that lives under the tray icon.
     // A native menu cannot put an icon left of a label, pin a lamp to the
@@ -409,6 +432,34 @@ fn main() {
             ipc::app_export_text,
             ipc::tray_panel_resize,
             ipc::tray_panel_open_settings,
+            #[cfg(target_os = "macos")]
+            computer_use_control::computer_use_control_snapshot,
+            #[cfg(target_os = "macos")]
+            computer_use_control::computer_use_control_pause,
+            #[cfg(target_os = "macos")]
+            computer_use_control::computer_use_control_resume,
+            #[cfg(target_os = "macos")]
+            computer_use_control::computer_use_control_takeover,
+            #[cfg(target_os = "macos")]
+            computer_use_control::computer_use_control_stop,
+            #[cfg(target_os = "macos")]
+            computer_use_control::computer_use_control_audit_tail,
+            #[cfg(target_os = "macos")]
+            computer_use_dsh::computer_use_dsh_status,
+            #[cfg(target_os = "macos")]
+            computer_use_dsh::computer_use_dsh_configure,
+            #[cfg(target_os = "macos")]
+            computer_use_dsh::computer_use_session_approval_get,
+            #[cfg(target_os = "macos")]
+            computer_use_dsh::computer_use_session_approval_set,
+            #[cfg(target_os = "macos")]
+            computer_use_hud::computer_use_hud_show,
+            #[cfg(target_os = "macos")]
+            computer_use_hud::computer_use_hud_hide,
+            #[cfg(target_os = "macos")]
+            computer_use_hud::computer_use_hud_toggle,
+            #[cfg(target_os = "macos")]
+            computer_use_hud::computer_use_hud_snapshot,
         ])
         .setup(move |app| {
             // Windows cannot draw a window without WebView2, and this build has
@@ -651,6 +702,11 @@ fn main() {
                 }
             }
             tauri::async_runtime::block_on(async {
+                #[cfg(target_os = "macos")]
+                computer_use_dsh::shutdown_on_exit().await;
+                // Best-effort: the mailbox gets one last bundle out before the
+                // tunnel goes away. A failure here is not worth delaying exit.
+                agi_mizar::stash::flush_all_on_exit().await;
                 if let Some(core) = KERNEL.get() {
                     core.models().shutdown().await;
                 }

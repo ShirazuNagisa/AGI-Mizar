@@ -1,0 +1,1215 @@
+#![cfg(target_os = "macos")]
+
+//! DSH-managed Computer Use enrollment for the desktop window.
+//!
+//! The kernel page owns the settings UI, but only this process can prove which
+//! webview is asking and can hold the broker subscription that answers approval
+//! prompts. The module therefore keeps two pieces of process-local state:
+//!
+//! - the exact loopback origin attached by [`attach_kernel`](crate::attach_kernel),
+//!   without the launch token;
+//! - the one active enrollment this app started, so disable and exit revoke the
+//!   broker before touching the DSH profile.
+//!
+//! Since the toolbox switch is the whole configuration surface, this module also
+//! registers the shell's three lifecycle hooks with [`agi_core::Core`]:
+//!
+//! - `setup` performs diagnosis, asks macOS for the two grants, starts the
+//!   broker, and writes the managed entry into the default DSH profile;
+//! - `teardown` cancels the approval subscription, stops the broker, and removes
+//!   the managed entry from every profile that still has one;
+//! - `confirm` is the single native confirmation, shown by the kernel command
+//!   only on the first enable.
+//!
+//! One optional preference, `computer_use_session_approval`, narrows the dialogs
+//! without widening anything else: after the person allows a session once, the
+//! same `(clientId, sessionId)` skips the dialog for the rest of this broker
+//! run. The approvals are memory-only and are cleared when a broker starts or
+//! stops; the local-presence gate (unlocked console, app frontmost) still runs
+//! before every automatic approval, and the broker's own approval and audit
+//! path is the only way a call is ever released.
+//!
+//! Startup reconciliation runs the same setup without the confirmation, so a
+//! machine that was left switched on is usable again after a restart.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+
+use agi_computer_use::protocol::BridgeEventKind;
+use agi_computer_use::ApprovalView;
+use agi_core::computer_use::{ComputerUseHostStatus, StartOptions};
+use agi_core::computer_use_enrollment::{
+    current_dsh_enrollment_id, disable_all_dsh_computer_use, disable_dsh_computer_use,
+    enable_dsh_computer_use, resolve_dsh_profile,
+};
+use agi_core::tools::{self, COMPUTER_USE};
+use serde::Serialize;
+use tauri::{AppHandle, WebviewWindow};
+use tokio::sync::{watch, Mutex};
+
+const MAIN_WINDOW_LABEL: &str = "main";
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseDshStatus {
+    pub available: bool,
+    pub profile: Option<String>,
+    pub enrolled: bool,
+    pub running: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KernelOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl KernelOrigin {
+    fn parse(url: &tauri::Url) -> Result<Self, String> {
+        if url.scheme() != "http"
+            || url.host_str() != Some("127.0.0.1")
+            || url.port().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err("只接受本机内核的精确 loopback origin".to_string());
+        }
+        Ok(Self {
+            scheme: url.scheme().to_string(),
+            host: "127.0.0.1".to_string(),
+            port: url.port().expect("checked above"),
+        })
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn display(&self) -> String {
+        format!("{}://{}:{}", self.scheme, self.host, self.port)
+    }
+}
+
+struct Attachment {
+    origin: KernelOrigin,
+    core: Arc<agi_core::Core>,
+}
+
+static ATTACHMENT: OnceLock<Attachment> = OnceLock::new();
+static ACTIVE: OnceLock<Mutex<Option<ActiveEnrollment>>> = OnceLock::new();
+static OWNS_BROKER: AtomicBool = AtomicBool::new(false);
+
+fn active() -> &'static Mutex<Option<ActiveEnrollment>> {
+    ACTIVE.get_or_init(|| Mutex::new(None))
+}
+
+/// The broker client and session a native confirmation was about.
+///
+/// The pair is the unit the operator said yes to: a different DSH session, or
+/// the same session under a different enrollment, asks again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionKey {
+    client_id: String,
+    session_id: String,
+}
+
+impl SessionKey {
+    fn new(client_id: &str, session_id: &str) -> Self {
+        Self {
+            client_id: client_id.to_string(),
+            session_id: session_id.to_string(),
+        }
+    }
+
+    fn of(approval: &ApprovalView) -> Self {
+        Self::new(&approval.client_id, &approval.session_id)
+    }
+}
+
+/// The sessions this broker run was already allowed to act in.
+///
+/// Deliberately memory-only: it describes one running broker, so a restart, a
+/// stopped broker, or the operator switching the setting off discards it. The
+/// preference file records only *whether* the shortcut is wanted, never which
+/// sessions were approved.
+#[derive(Debug, Default)]
+struct SessionApprovals {
+    approved: HashSet<SessionKey>,
+}
+
+impl SessionApprovals {
+    /// Forget every approval, restoring per-call confirmation immediately.
+    fn clear(&mut self) {
+        self.approved.clear();
+    }
+
+    /// Whether this call may skip the native confirmation.
+    ///
+    /// The setting is read at call time, so turning it off needs no restart and
+    /// no message to the approval task.
+    fn skips_confirmation(&self, setting_enabled: bool, key: &SessionKey) -> bool {
+        setting_enabled && self.approved.contains(key)
+    }
+
+    /// Bank the operator's explicit yes. Returns whether it was recorded.
+    ///
+    /// Refused while the setting is off, so switching it on later cannot
+    /// grandfather in a session that was confirmed call-by-call.
+    fn remember(&mut self, setting_enabled: bool, key: SessionKey) -> bool {
+        if !setting_enabled {
+            return false;
+        }
+        self.approved.insert(key)
+    }
+}
+
+static SESSION_APPROVALS: OnceLock<StdMutex<SessionApprovals>> = OnceLock::new();
+
+fn session_approvals() -> &'static StdMutex<SessionApprovals> {
+    SESSION_APPROVALS.get_or_init(|| StdMutex::new(SessionApprovals::default()))
+}
+
+/// Run `f` with the process-local approval set. The critical sections here are
+/// a hash lookup or an insert, so a plain mutex is enough and never held across
+/// an await.
+fn with_session_approvals<T>(f: impl FnOnce(&mut SessionApprovals) -> T) -> T {
+    let mut guard = session_approvals()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut guard)
+}
+
+/// Whether this call may skip the native dialog.
+///
+/// Two conditions, both required: the person approved this exact session earlier
+/// in the broker run, and somebody is still at this Mac's unlocked console with
+/// this app frontmost. An approved session alone is never enough, so a locked,
+/// unattended or backgrounded app keeps refusing exactly as it does in the
+/// call-by-call mode.
+fn resumes_without_confirmation(already_approved: bool, local_console_present: bool) -> bool {
+    already_approved && local_console_present
+}
+
+/// Register the exact kernel origin. The full URL is deliberately discarded so
+/// the launch token never enters long-lived state.
+pub(crate) fn attach_kernel(url: &tauri::Url, core: &Arc<agi_core::Core>) -> Result<(), String> {
+    let origin = KernelOrigin::parse(url)?;
+    ATTACHMENT
+        .set(Attachment {
+            origin,
+            core: Arc::clone(core),
+        })
+        .map_err(|_| "内核 origin 已注册；拒绝第二次绑定".to_string())
+}
+
+fn attachment() -> Result<&'static Attachment, String> {
+    ATTACHMENT
+        .get()
+        .ok_or_else(|| "内核尚未注册，Computer Use 控制保持关闭".to_string())
+}
+
+fn verify_webview(webview: &WebviewWindow) -> Result<&'static Attachment, String> {
+    if webview.label() != MAIN_WINDOW_LABEL {
+        return Err("只允许主窗口调用 DSH Computer Use 控制".to_string());
+    }
+    let current = webview
+        .url()
+        .map_err(|_| "无法读取主窗口当前页面，控制保持关闭".to_string())?;
+    if current.path() != "/" {
+        return Err("只允许内核主页面调用 DSH Computer Use 控制".to_string());
+    }
+    let current_origin = KernelOrigin::parse(&current)?;
+    let attachment = attachment()?;
+    if !attachment.origin.matches(&current_origin) {
+        return Err("主窗口已离开当前内核 origin，控制保持关闭".to_string());
+    }
+    Ok(attachment)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProfileSelection {
+    name: String,
+    dir: PathBuf,
+}
+
+fn explicit_profile(home: &Path, profile: &str) -> Result<ProfileSelection, String> {
+    let profile = profile.trim();
+    if profile.is_empty() {
+        return Err("请选择一个已有 DSH profile".to_string());
+    }
+    let dir = resolve_dsh_profile(home, Some(profile)).map_err(|error| error.to_string())?;
+    selection_from_dir(dir)
+}
+
+/// The default profile: `$DSH_PROFILE`, else the profile DSH is actually using
+/// (desktop when present, otherwise the most recently touched patch file).
+/// Never a hard-coded name.
+fn default_profile(home: &Path) -> Result<ProfileSelection, String> {
+    let dir = resolve_dsh_profile(home, None).map_err(|error| error.to_string())?;
+    selection_from_dir(dir)
+}
+
+fn selection_from_dir(dir: PathBuf) -> Result<ProfileSelection, String> {
+    let name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "DSH profile 目录名无效".to_string())?
+        .to_string();
+    Ok(ProfileSelection { name, dir })
+}
+
+fn status_profile(
+    home: &Path,
+    requested: Option<&str>,
+) -> (Option<ProfileSelection>, Option<String>) {
+    match requested {
+        Some(profile) => match explicit_profile(home, profile) {
+            Ok(selection) => (Some(selection), None),
+            Err(error) => (None, Some(error)),
+        },
+        None => match default_profile(home) {
+            Ok(selection) => (Some(selection), None),
+            Err(error) => (None, Some(error)),
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Readiness {
+    ready: bool,
+    detail: String,
+}
+
+/// Whether the machine can run Computer Use at all. The toolbox preference is
+/// deliberately not part of this: the switch may be off while the wizard and
+/// the DSH panel still need to explain what is missing.
+fn readiness(core: &agi_core::Core) -> Readiness {
+    match tools::check(core, COMPUTER_USE) {
+        Ok(report) if tools::computer_use_prerequisites_ready(&report) => Readiness {
+            ready: true,
+            detail: "macOS 14+、内置资源和 TCC doctor 均已就绪".to_string(),
+        },
+        Ok(report) => {
+            let issues: Vec<String> = report
+                .items
+                .iter()
+                .filter(|item| {
+                    item.status != "ok"
+                        && !matches!(
+                            item.id.as_str(),
+                            "broker" | "dsh-profile" | "dsh-enrollment" | "last-error"
+                        )
+                })
+                .map(|item| format!("{}：{}", item.label, item.detail))
+                .collect();
+            Readiness {
+                ready: false,
+                detail: if issues.is_empty() {
+                    report.summary
+                } else {
+                    format!("Computer Use 未就绪；{}", issues.join("；"))
+                },
+            }
+        }
+        Err(error) => Readiness {
+            ready: false,
+            detail: format!("Computer Use 就绪检查失败：{error}"),
+        },
+    }
+}
+
+fn host_status(attachment: &Attachment) -> ComputerUseHostStatus {
+    attachment.core.computer_use().status()
+}
+
+fn enrollment_id_for(profile: &ProfileSelection) -> Result<String, String> {
+    if let Some(id) = current_dsh_enrollment_id(&profile.dir).map_err(|error| error.to_string())? {
+        return Ok(id);
+    }
+    // random_token emits UUID material. Keep one UUID-shaped value inside the
+    // enrollment validator's limit; the profile stores this stable ID.
+    let mut id = agi_boot::random_token();
+    id.truncate(32);
+    Ok(id)
+}
+
+struct ActiveEnrollment {
+    profile: ProfileSelection,
+    enrollment_id: String,
+    shutdown: watch::Sender<bool>,
+    task: tauri::async_runtime::JoinHandle<()>,
+}
+
+impl ActiveEnrollment {
+    fn cancel(&self) {
+        let _ = self.shutdown.send(true);
+        self.task.abort();
+    }
+}
+
+async fn close_owned_host(core: &agi_core::Core, reason: &str) {
+    // The broker is going away; the approvals described it, not the machine.
+    // Clearing here (rather than after the ownership check) also covers a stop
+    // that this process did not start, which is exactly what must not be
+    // remembered.
+    with_session_approvals(SessionApprovals::clear);
+    if !OWNS_BROKER.load(Ordering::SeqCst) {
+        return;
+    }
+    let _ = core.revoke_computer_use_host(reason).await;
+    OWNS_BROKER.store(false, Ordering::SeqCst);
+}
+
+async fn revoke_host(attachment: &Attachment) {
+    close_owned_host(
+        &attachment.core,
+        "DSH Computer Use enrollment is being disabled",
+    )
+    .await;
+}
+
+async fn shutdown_after_failed_enable(
+    core: &agi_core::Core,
+    task: tauri::async_runtime::JoinHandle<()>,
+) {
+    task.abort();
+    close_owned_host(core, "DSH Computer Use enrollment failed closed").await;
+}
+
+/// Register the shell half of the toolbox switch with the kernel.
+///
+/// The closures carry the `AppHandle` because only the shell can show the
+/// native confirmation and attach the approval subscription. `agi-core` keeps
+/// them opaque, which is also why the confirmation stays inside this crate.
+pub(crate) fn spawn_reconcile(app: &AppHandle, core: &Arc<agi_core::Core>) {
+    install_lifecycle_hooks(app, core);
+
+    let core = Arc::clone(core);
+    tauri::async_runtime::spawn(async move {
+        // Never a dialog here: a launch is not a person asking to enable a
+        // tool. Failures are logged by the kernel and land in the check report.
+        if let Err(error) = core.reconcile_computer_use().await {
+            tracing::warn!("computer use startup reconciliation: {error}");
+        }
+    });
+}
+
+fn install_lifecycle_hooks(app: &AppHandle, core: &Arc<agi_core::Core>) {
+    let setup_app = app.clone();
+    let setup_core = Arc::clone(core);
+    let setup: tools::ComputerUseSetupHook = Arc::new(move || {
+        let app = setup_app.clone();
+        let core = Arc::clone(&setup_core);
+        Box::pin(async move {
+            let migration = setup_computer_use(&app, &core).await?;
+            let mut message =
+                "Computer Use 已准备：broker 正在运行，DSH 托管条目已写入".to_string();
+            if let Some(migration) = migration {
+                message.push('；');
+                message.push_str(&migration);
+            }
+            Ok(message)
+        })
+    });
+
+    let teardown_core = Arc::clone(core);
+    let teardown: tools::ComputerUseTeardownHook = Arc::new(move || {
+        let core = Arc::clone(&teardown_core);
+        Box::pin(async move { teardown_computer_use(&core).await })
+    });
+
+    let confirm_app = app.clone();
+    let confirm: tools::ComputerUseConfirmHook = Arc::new(move || {
+        let app = confirm_app.clone();
+        Box::pin(async move {
+            crate::computer_use_confirmation::confirm(
+                &app,
+                "启用 Computer Use".to_string(),
+                "将检查并请求辅助功能与屏幕录制权限，启动本机 broker，并把托管条目写入当前 DSH profile。DSH 当前模型只会在你逐次原生确认后收到获准的工具结果。"
+                    .to_string(),
+                "启用".to_string(),
+            )
+            .await
+        })
+    });
+
+    core.set_computer_use_hooks(Some(setup), Some(teardown), Some(confirm));
+}
+
+/// The zero-configuration enable path: diagnose, ask for the two TCC grants,
+/// start the broker, and write the managed entry into the default profile.
+///
+/// The return value is the user-visible migration note (if an old direct kernel
+/// entry was removed), so the toolbox can say what changing the switch did.
+async fn setup_computer_use(
+    app: &AppHandle,
+    core: &Arc<agi_core::Core>,
+) -> Result<Option<String>, String> {
+    // `ensure` re-runs the doctor and asks macOS for whatever is missing; it
+    // never installs or builds anything, and it reports what is still missing
+    // instead of pretending the tool is ready.
+    let report = tools::ensure(core, COMPUTER_USE)
+        .await
+        .map_err(|error| format!("依赖检查失败：{error}"))?;
+    if !tools::computer_use_prerequisites_ready(&report) {
+        let problems: Vec<String> = report
+            .items
+            .iter()
+            .filter(|item| {
+                item.status != "ok"
+                    && !matches!(
+                        item.id.as_str(),
+                        "broker" | "dsh-profile" | "dsh-enrollment" | "last-error"
+                    )
+            })
+            .map(|item| format!("{}：{}", item.label, item.detail))
+            .collect();
+        return Err(if problems.is_empty() {
+            report.summary
+        } else {
+            format!("Computer Use 未就绪；{}", problems.join("；"))
+        });
+    }
+
+    let home = dsh_home();
+    let selection = default_profile(&home)?;
+    activate(app, core, &selection).await
+}
+
+/// Start the broker and enroll the given profile, reusing an existing managed
+/// ID so a restart never rewrites the entry with a new one.
+///
+/// The optional return value is the enable result's migration note; `None`
+/// means nothing old had to be removed (or the enrollment was already there).
+async fn activate(
+    app: &AppHandle,
+    core: &Arc<agi_core::Core>,
+    selection: &ProfileSelection,
+) -> Result<Option<String>, String> {
+    let mut active = active().lock().await;
+
+    if let Some(current) = active.as_ref() {
+        if current.profile == *selection {
+            if core.computer_use().status().listener_running {
+                return Ok(None);
+            }
+            // The switch is on but the broker is gone: rebuild it.
+            let previous = active.take().expect("checked above");
+            previous.cancel();
+            close_owned_host(core, "DSH Computer Use broker stopped").await;
+        } else {
+            let previous = active.take().expect("checked above");
+            previous.cancel();
+            close_owned_host(core, "DSH Computer Use profile changed").await;
+            if let Err(error) = disable_dsh_computer_use(&previous.profile.dir) {
+                tracing::warn!("computer use old profile cleanup: {error}");
+            }
+        }
+    }
+
+    if core.computer_use().status().listener_running {
+        return Err("Computer Use broker 已在运行，但不由当前托管条目管理".to_string());
+    }
+
+    // A broker that is about to start has approved nothing: whatever an earlier
+    // run remembered must not make this run's first calls silent.
+    with_session_approvals(SessionApprovals::clear);
+
+    let enrollment_id = enrollment_id_for(selection)?;
+    let info = core
+        .start_computer_use_host(
+            StartOptions::default().with_enrollment_ids(vec![enrollment_id.clone()]),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    OWNS_BROKER.store(true, Ordering::SeqCst);
+    let subscription = match core.computer_use().subscribe() {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            close_owned_host(core, "DSH Computer Use broker subscription failed").await;
+            return Err(error.to_string());
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = spawn_approval_task(
+        app.clone(),
+        Arc::clone(core),
+        subscription,
+        shutdown_rx,
+        enrollment_id.clone(),
+    );
+
+    let enrollment = match enable_dsh_computer_use(
+        &selection.dir,
+        &info.bridge_executable,
+        &info.socket_path,
+        Some(&enrollment_id),
+    ) {
+        Ok(enrollment) => enrollment,
+        Err(error) => {
+            let _ = shutdown_tx.send(true);
+            shutdown_after_failed_enable(core, task).await;
+            return Err(error.to_string());
+        }
+    };
+
+    *active = Some(ActiveEnrollment {
+        profile: selection.clone(),
+        enrollment_id,
+        shutdown: shutdown_tx,
+        task,
+    });
+    Ok(enrollment.detail())
+}
+
+/// Undo everything the switch turned on. The preference is already false when
+/// this runs, so a concurrent start cannot win the race.
+///
+/// The removed legacy direct-kernel entries are deliberately not restored:
+/// that kernel is retired and its approval flow is gone, so restoring it would
+/// recreate exactly the failure enabling migrated away. The note says so, so a
+/// person reading the teardown result is not surprised by the missing entry.
+async fn teardown_computer_use(core: &agi_core::Core) -> Result<String, String> {
+    {
+        let mut active = active().lock().await;
+        if let Some(current) = active.take() {
+            current.cancel();
+        }
+        close_owned_host(core, "Computer Use toolbox switch disabled").await;
+    }
+    let removed = disable_all_dsh_computer_use(&dsh_home()).map_err(|error| error.to_string())?;
+    Ok(format!(
+        "Computer Use 已关闭；托管条目已从 {} 个 profile 移除。旧直连条目已退役，停用时不会恢复。",
+        removed.len()
+    ))
+}
+
+fn approval_message(approval: &ApprovalView) -> String {
+    let bundle = approval.app_bundle_id.as_deref().unwrap_or("未知应用");
+    let window = approval.window_id.as_deref().unwrap_or("未知窗口");
+    let digest: String = approval.action_digest.chars().take(16).collect();
+    format!(
+        "DSH 当前模型请求在 `{}` / 窗口 `{}` 使用工具 `{}`。操作摘要：`{}`。允许后，本次获准的工具结果会发送给 DSH 当前模型。",
+        bundle, window, approval.tool, digest
+    )
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(u64::MAX)
+}
+
+fn live_approval(
+    snapshot: &agi_computer_use::BrokerSnapshot,
+    approval_id: &str,
+    client_id: &str,
+) -> Option<ApprovalView> {
+    let now = now_unix_ms();
+    snapshot
+        .approvals
+        .iter()
+        .find(|approval| {
+            approval.approval_id == approval_id
+                && approval.client_id == client_id
+                && approval.expires_at_unix_ms > now
+        })
+        .cloned()
+}
+
+fn dsh_home() -> PathBuf {
+    agi_platform::dsh_home()
+}
+
+fn status_for(
+    attachment: &Attachment,
+    requested_profile: Option<&str>,
+) -> Result<ComputerUseDshStatus, String> {
+    let readiness = readiness(&attachment.core);
+    let (profile, profile_error) = status_profile(&dsh_home(), requested_profile);
+    let profile_name = profile.as_ref().map(|profile| profile.name.clone());
+    let managed_enrollment_id = match &profile {
+        Some(profile) => {
+            current_dsh_enrollment_id(&profile.dir).map_err(|error| error.to_string())?
+        }
+        None => None,
+    };
+    let enrolled = managed_enrollment_id.is_some();
+    let active_owner = active().try_lock().ok().and_then(|active| {
+        active
+            .as_ref()
+            .map(|current| (current.profile.clone(), current.enrollment_id.clone()))
+    });
+    let owns_selected = profile.as_ref().zip(active_owner.as_ref()).is_some_and(
+        |(profile, (active_profile, active_enrollment_id))| {
+            profile == active_profile
+                && managed_enrollment_id.as_deref() == Some(active_enrollment_id)
+        },
+    );
+    let running = owns_selected && host_status(attachment).listener_running;
+    let detail = if !readiness.ready {
+        readiness.detail
+    } else if let Some(error) = profile_error {
+        format!("还没有可用的 DSH profile：{error}")
+    } else if profile.is_none() {
+        "还没有可用的 DSH profile".to_string()
+    } else if running {
+        "DSH 托管条目已写入，broker 正在等待审批".to_string()
+    } else if active_owner.as_ref().is_some_and(|(active, _)| {
+        profile
+            .as_ref()
+            .is_some_and(|selected| selected.name != active.name)
+    }) {
+        "当前 broker 属于另一个 DSH profile；这里只报告所选 profile 的托管配置".to_string()
+    } else if enrolled {
+        "DSH 托管条目已存在，但 broker 未运行".to_string()
+    } else {
+        format!(
+            "可连接到所选 profile；当前内核 origin {}",
+            attachment.origin.display()
+        )
+    };
+    Ok(ComputerUseDshStatus {
+        available: readiness.ready,
+        profile: profile_name,
+        enrolled,
+        running,
+        detail,
+    })
+}
+
+#[tauri::command]
+pub async fn computer_use_dsh_status(
+    webview: WebviewWindow,
+    profile: Option<String>,
+) -> Result<ComputerUseDshStatus, String> {
+    let attachment = verify_webview(&webview)?;
+    status_for(attachment, profile.as_deref())
+}
+
+#[tauri::command]
+pub async fn computer_use_dsh_configure(
+    app: AppHandle,
+    webview: WebviewWindow,
+    profile: String,
+    enabled: bool,
+) -> Result<ComputerUseDshStatus, String> {
+    let attachment = verify_webview(&webview)?;
+    let selection = explicit_profile(&dsh_home(), &profile)?;
+
+    if !enabled {
+        // The zero-config model unifies the DSH entry with the toolbox switch:
+        // undoing the entry also turns the tool off, so the row can never say
+        // "on" while the broker is stopped. `set_enabled` runs the same
+        // teardown hook the switch itself uses.
+        agi_core::tools::set_enabled(&attachment.core, COMPUTER_USE, false).await?;
+        return status_for(attachment, Some(&selection.name));
+    }
+
+    let initial_readiness = readiness(&attachment.core);
+    if !initial_readiness.ready {
+        return Err(initial_readiness.detail);
+    }
+    if !crate::computer_use_confirmation::confirm(
+        &app,
+        "连接 DSH 到 Computer Use".to_string(),
+        format!(
+            "将把 Computer Use 托管条目写入 DSH profile `{}`。DSH 当前模型只会在你逐次原生确认后收到获准的工具结果。",
+            selection.name
+        ),
+        "连接 DSH".to_string(),
+    )
+    .await
+    .map_err(|error| format!("原生确认失败：{error}"))?
+    {
+        return Err("用户未确认连接 DSH".to_string());
+    }
+    let attachment = verify_webview(&webview)?;
+    let selection_after = explicit_profile(&dsh_home(), &profile)?;
+    if selection_after != selection {
+        return Err("原生确认后 DSH profile 已变化；请重新选择".to_string());
+    }
+    let ready_after_confirmation = readiness(&attachment.core);
+    if !ready_after_confirmation.ready {
+        return Err(ready_after_confirmation.detail);
+    }
+    if !attachment.core.preferences_tool_prefs().computer_use {
+        return Err("请先在工具箱里打开 computer use 开关，再连接 DSH".to_string());
+    }
+
+    // The explicit "connect DSH" command only needs the enrollment; the
+    // migration note (if any) is already on the toolbox row and in the log.
+    let _ = activate(&app, &attachment.core, &selection).await?;
+    status_for(attachment, Some(&selection.name))
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseSessionApproval {
+    /// The stored switch, after the write.
+    pub enabled: bool,
+}
+
+/// Read the "stop asking within this session" switch.
+#[tauri::command]
+pub async fn computer_use_session_approval_get(
+    webview: WebviewWindow,
+) -> Result<ComputerUseSessionApproval, String> {
+    let attachment = verify_webview(&webview)?;
+    Ok(ComputerUseSessionApproval {
+        enabled: tools::computer_use_session_approval(&attachment.core),
+    })
+}
+
+/// Flip the switch and make it take effect at once.
+///
+/// Turning it off is allowed even while the tool is off (so the setting is
+/// never stuck on after a disable) and clears the in-memory approvals in the
+/// same step, so the very next request asks again. Turning it on requires the
+/// tool itself to be on: the shortcut is a property of an enabled tool.
+#[tauri::command]
+pub async fn computer_use_session_approval_set(
+    webview: WebviewWindow,
+    enabled: bool,
+) -> Result<ComputerUseSessionApproval, String> {
+    let attachment = verify_webview(&webview)?;
+    if enabled && !attachment.core.preferences_tool_prefs().computer_use {
+        return Err("请先启用 computer use，再打开这个选项".to_string());
+    }
+    tools::set_computer_use_session_approval(&attachment.core, enabled);
+    if !enabled {
+        // Immediate, by construction: the approval task consults this set on
+        // every request, and it is now empty.
+        with_session_approvals(SessionApprovals::clear);
+    }
+    Ok(ComputerUseSessionApproval { enabled })
+}
+
+fn spawn_approval_task(
+    app: AppHandle,
+    core: Arc<agi_core::Core>,
+    subscription: agi_computer_use::BrokerSubscription,
+    shutdown_rx: watch::Receiver<bool>,
+    allowed_enrollment_id: String,
+) -> tauri::async_runtime::JoinHandle<()> {
+    tauri::async_runtime::spawn(async move {
+        let mut subscription = subscription;
+        let mut shutdown_rx = shutdown_rx;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => return,
+                event = subscription.recv() => {
+                    let event = match event {
+                        Ok(event) => event,
+                        Err(_) => {
+                            close_owned_host(
+                                &core,
+                                "DSH Computer Use approval subscription closed",
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                    let BridgeEventKind::ApprovalRequested { approval } = event.event else {
+                        continue;
+                    };
+                    if approval.client_id != allowed_enrollment_id {
+                        continue;
+                    }
+                    let before_snapshot = match core.computer_use().snapshot().await {
+                        Ok(Some(snapshot)) => snapshot,
+                        Ok(None) => return,
+                        Err(_) => {
+                            close_owned_host(
+                                &core,
+                                "DSH Computer Use broker snapshot failed",
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                    let Some(before_approval) = live_approval(
+                        &before_snapshot,
+                        &approval.approval_id,
+                        &allowed_enrollment_id,
+                    ) else {
+                        continue;
+                    };
+                    let title = "DSH Computer Use 请求".to_string();
+                    let message = approval_message(&before_approval);
+                    // Read the switch here, per call: turning it off must take
+                    // effect on the next request, without restarting anything.
+                    let session_approval_enabled =
+                        core.preferences_tool_prefs().computer_use_session_approval;
+                    let key = SessionKey::of(&before_approval);
+                    let already_approved = with_session_approvals(|sessions| {
+                        sessions.skips_confirmation(session_approval_enabled, &key)
+                    });
+                    // The shortcut skips the dialog, never the local-presence
+                    // gate: if nobody is at the unlocked console with this app
+                    // frontmost, fall through to the ordinary confirmation,
+                    // which refuses without showing anything. That keeps
+                    // "unattended, locked or backgrounded means deny" true in
+                    // both modes.
+                    let local_console_present = already_approved
+                        && crate::computer_use_confirmation::local_console_present(&app).await;
+                    let skip_confirmation =
+                        resumes_without_confirmation(already_approved, local_console_present);
+                    let decision = if skip_confirmation {
+                        // Same `(clientId, sessionId)` already approved by the
+                        // person during this broker run, and the console still
+                        // permits acting. The broker still runs its own control
+                        // ownership checks when it executes the call; all this
+                        // skips is the extra app-level dialog.
+                        Ok(true)
+                    } else {
+                        crate::computer_use_confirmation::confirm(
+                            &app,
+                            title,
+                            message,
+                            "允许这一次".to_string(),
+                        )
+                        .await
+                    };
+                    let after_snapshot = match core.computer_use().snapshot().await {
+                        Ok(Some(snapshot)) => snapshot,
+                        Ok(None) => return,
+                        Err(_) => {
+                            close_owned_host(
+                                &core,
+                                "DSH Computer Use broker snapshot failed after confirmation",
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                    let Some(after_approval) = live_approval(
+                        &after_snapshot,
+                        &approval.approval_id,
+                        &allowed_enrollment_id,
+                    ) else {
+                        continue;
+                    };
+                    if after_approval.tool != before_approval.tool
+                        || after_approval.action_digest != before_approval.action_digest
+                    {
+                        continue;
+                    }
+                    match decision {
+                        Ok(true) => {
+                            if core
+                                .computer_use()
+                                .approve(&approval.approval_id)
+                                .await
+                                .is_err()
+                            {
+                                let _ = core
+                                    .computer_use()
+                                    .deny(&approval.approval_id)
+                                    .await;
+                            } else if !skip_confirmation {
+                                // Only a person's yes that actually let the call
+                                // through is remembered, and only while the
+                                // setting is still on.
+                                let still_enabled =
+                                    core.preferences_tool_prefs().computer_use_session_approval;
+                                with_session_approvals(|sessions| {
+                                    sessions.remember(still_enabled, key)
+                                });
+                            }
+                        }
+                        Ok(false) | Err(_) => {
+                            let _ = core
+                                .computer_use()
+                                .deny(&approval.approval_id)
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Cancel the approval subscription and shut the broker down at process exit.
+pub(crate) async fn shutdown_on_exit() {
+    let current = match active().try_lock() {
+        Ok(mut guard) => guard.take(),
+        Err(_) => None,
+    };
+    let Some(current) = current else {
+        if let Ok(attachment) = attachment() {
+            revoke_host(attachment).await;
+        }
+        return;
+    };
+    current.cancel();
+    if let Ok(attachment) = attachment() {
+        revoke_host(attachment).await;
+    }
+    if let Err(error) = disable_all_dsh_computer_use(&dsh_home()) {
+        tracing::warn!("computer use DSH exit cleanup: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(value: &str) -> tauri::Url {
+        value.parse().unwrap()
+    }
+
+    #[test]
+    fn origin_parser_keeps_only_the_loopback_origin() {
+        let origin =
+            KernelOrigin::parse(&url("http://127.0.0.1:4312/?token=secret&theme=dark")).unwrap();
+        assert_eq!(origin.display(), "http://127.0.0.1:4312");
+        assert!(!origin.display().contains("secret"));
+    }
+
+    #[test]
+    fn origin_parser_rejects_non_kernel_pages() {
+        for value in [
+            "tauri://localhost/",
+            "https://127.0.0.1:4312/",
+            "http://localhost:4312/",
+            "http://127.0.0.1:4312.evil/",
+            "http://127.0.0.1/",
+            "http://user:pass@127.0.0.1:4312/",
+        ] {
+            let rejected = value
+                .parse::<tauri::Url>()
+                .map(|url| KernelOrigin::parse(&url).is_err())
+                .unwrap_or(true);
+            assert!(rejected, "{value} must be rejected");
+        }
+    }
+
+    #[test]
+    fn exact_origin_match_rejects_another_port() {
+        let expected = KernelOrigin::parse(&url("http://127.0.0.1:4312/")).unwrap();
+        let current = KernelOrigin::parse(&url("http://127.0.0.1:4313/")).unwrap();
+        assert!(!expected.matches(&current));
+    }
+
+    #[test]
+    fn status_serializes_with_the_tauri_contract() {
+        let status = ComputerUseDshStatus {
+            available: true,
+            profile: Some("desktop".to_string()),
+            enrolled: false,
+            running: true,
+            detail: "ready".to_string(),
+        };
+        let json = serde_json::to_value(status).unwrap();
+        assert_eq!(json["available"], true);
+        assert_eq!(json["profile"], "desktop");
+        assert_eq!(json["enrolled"], false);
+        assert_eq!(json["running"], true);
+        assert_eq!(json["detail"], "ready");
+        assert!(json.get("available").is_some());
+    }
+
+    #[test]
+    fn enable_requires_an_existing_explicit_profile() {
+        let root =
+            std::env::temp_dir().join(format!("agi-mizar-dsh-profile-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let profile = root.join("profiles/desktop");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("cordis.patch.yml"), "- insert:\n").unwrap();
+
+        assert_eq!(explicit_profile(&root, "desktop").unwrap().name, "desktop");
+        assert!(explicit_profile(&root, "missing").is_err());
+        assert!(explicit_profile(&root, " ").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The selection keeps the directory's own name; nothing here invents
+    /// "desktop". (The default-profile choice itself is covered by the
+    /// enrollment tests, which can inject a profile root without honouring this
+    /// process's `DSH_PROFILE`.)
+    #[test]
+    fn profile_selection_keeps_the_discovered_name() {
+        let root =
+            std::env::temp_dir().join(format!("agi-mizar-dsh-default-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let web = root.join("profiles/web");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("cordis.patch.yml"), "- insert:\n").unwrap();
+
+        let selection = selection_from_dir(web.clone()).unwrap();
+        assert_eq!(selection.name, "web");
+        assert_eq!(selection.dir, web);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_approval_requires_the_same_client_and_an_unexpired_deadline() {
+        let now = now_unix_ms();
+        let base = ApprovalView {
+            approval_id: "approval-1".to_string(),
+            client_id: "enrollment-a".to_string(),
+            session_id: "session-a".to_string(),
+            tool: "click".to_string(),
+            app_bundle_id: Some("com.example.app".to_string()),
+            window_id: Some("window-1".to_string()),
+            action_digest: "digest".to_string(),
+            created_at_unix_ms: now,
+            expires_at_unix_ms: now.saturating_add(1_000),
+        };
+        let snapshot = agi_computer_use::BrokerSnapshot {
+            state: agi_computer_use::ControlState::AwaitingApproval,
+            state_epoch: 1,
+            snapshot_id: None,
+            sessions: Vec::new(),
+            approval_count: 1,
+            approvals: vec![base.clone()],
+            audit: agi_computer_use::AuditSnapshot::disabled(),
+            control_owner: None,
+            input_lease: None,
+            active_frames: 0,
+        };
+
+        assert!(live_approval(&snapshot, "approval-1", "enrollment-a").is_some());
+        assert!(live_approval(&snapshot, "approval-1", "enrollment-b").is_none());
+        assert!(live_approval(&snapshot, "approval-2", "enrollment-a").is_none());
+
+        let expired = agi_computer_use::BrokerSnapshot {
+            approvals: vec![ApprovalView {
+                expires_at_unix_ms: now,
+                ..base
+            }],
+            ..snapshot
+        };
+        assert!(live_approval(&expired, "approval-1", "enrollment-a").is_none());
+    }
+
+    fn key(client: &str, session: &str) -> SessionKey {
+        SessionKey::new(client, session)
+    }
+
+    /// (a) The switch is off on a fresh install, and while it is off nothing is
+    /// ever skipped — not even a session the person approved a moment ago.
+    #[test]
+    fn the_setting_off_means_every_call_is_confirmed() {
+        let mut sessions = SessionApprovals::default();
+        let first = key("enrollment-a", "session-a");
+
+        assert!(!sessions.skips_confirmation(false, &first));
+        // A yes while the switch is off is not banked at all ...
+        assert!(!sessions.remember(false, first.clone()));
+        assert!(!sessions.skips_confirmation(false, &first));
+        // ... so switching the setting on later still asks for session-a.
+        assert!(!sessions.skips_confirmation(true, &first));
+    }
+
+    /// (b) With the switch on, the same session only asks once: the first call
+    /// prompts and the following calls resume the recorded approval.
+    #[test]
+    fn the_same_session_stops_asking_after_the_first_yes() {
+        let mut sessions = SessionApprovals::default();
+        let first = key("enrollment-a", "session-a");
+
+        assert!(
+            !sessions.skips_confirmation(true, &first),
+            "first call asks"
+        );
+        assert!(
+            sessions.remember(true, first.clone()),
+            "the yes is recorded"
+        );
+        assert!(sessions.skips_confirmation(true, &first));
+        assert!(
+            sessions.skips_confirmation(true, &first),
+            "every later call"
+        );
+    }
+
+    /// (c) Another session — or another enrollment on the same session id — is
+    /// a different approval and still prompts.
+    #[test]
+    fn another_session_still_asks() {
+        let mut sessions = SessionApprovals::default();
+        sessions.remember(true, key("enrollment-a", "session-a"));
+
+        assert!(!sessions.skips_confirmation(true, &key("enrollment-a", "session-b")));
+        assert!(!sessions.skips_confirmation(true, &key("enrollment-b", "session-a")));
+    }
+
+    /// (d) Turning the switch off restores per-call confirmation immediately,
+    /// and switching it back on starts from an empty set.
+    #[test]
+    fn turning_the_setting_off_restores_every_prompt() {
+        let mut sessions = SessionApprovals::default();
+        let first = key("enrollment-a", "session-a");
+        sessions.remember(true, first.clone());
+        assert!(sessions.skips_confirmation(true, &first));
+
+        assert!(!sessions.skips_confirmation(false, &first));
+        // What `computer_use_session_approval_set(false)` does.
+        sessions.clear();
+        assert!(!sessions.skips_confirmation(true, &first));
+    }
+
+    /// (e) The broker lifecycle owns the set: starting a run or stopping one
+    /// clears it, so nothing survives into the next run (and nothing here ever
+    /// touches disk).
+    #[test]
+    fn a_stopped_broker_forgets_every_approved_session() {
+        let mut sessions = SessionApprovals::default();
+        sessions.remember(true, key("enrollment-a", "session-a"));
+        assert!(sessions.skips_confirmation(true, &key("enrollment-a", "session-a")));
+
+        // What `close_owned_host` and `teardown_computer_use` run.
+        sessions.clear();
+        assert!(!sessions.skips_confirmation(true, &key("enrollment-a", "session-a")));
+
+        // A fresh run starts from an empty set by construction.
+        let next_run = SessionApprovals::default();
+        assert!(!next_run.skips_confirmation(true, &key("enrollment-a", "session-a")));
+    }
+
+    /// The process-wide store the approval task actually reads follows the same
+    /// two commands: remember while on, forget the moment it is switched off.
+    #[test]
+    fn the_process_wide_store_is_cleared_when_the_broker_stops() {
+        let first = key("enrollment-a", "session-a");
+        with_session_approvals(|sessions| {
+            sessions.clear();
+            assert!(sessions.remember(true, first.clone()));
+        });
+        assert!(with_session_approvals(
+            |sessions| sessions.skips_confirmation(true, &first)
+        ));
+
+        with_session_approvals(SessionApprovals::clear);
+        assert!(!with_session_approvals(
+            |sessions| sessions.skips_confirmation(true, &first)
+        ));
+    }
+
+    /// The shortcut is a conjunction: an approved session alone never skips the
+    /// native path, because the local-console gate must still pass. Someone in
+    /// another app, a locked screen or a Mac nobody is sitting at keeps refusing
+    /// exactly as it does with the setting off.
+    #[test]
+    fn an_approved_session_still_needs_the_local_console() {
+        assert!(resumes_without_confirmation(true, true));
+        assert!(
+            !resumes_without_confirmation(true, false),
+            "no unlocked console means no silent approval"
+        );
+        assert!(!resumes_without_confirmation(false, true));
+        assert!(!resumes_without_confirmation(false, false));
+    }
+}

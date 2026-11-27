@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 agi-boot = { workspace = true }
 agi-core = { workspace = true }
+agi-mizar = { workspace = true }
 agi-platform = { workspace = true }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
@@ -31,8 +32,29 @@ tracing = { workspace = true }
 chrono = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+agi-computer-use = { workspace = true }
 objc2 = { version = "0.6" }
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSAppearance", "NSImage"] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSAlert",
+    "NSApplication",
+    "NSAppearance",
+    "NSButton",
+    "NSControl",
+    "NSImage",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGSession",
+] }
 objc2-foundation = { version = "0.3", features = ["NSData", "NSString"] }
 libc = "0.2"
 

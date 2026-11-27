@@ -48,12 +48,16 @@ name = "agi-app"
 version = "0.2.1"
 dependencies = [
  "agi-boot",
+ "agi-computer-use",
  "agi-core",
+ "agi-mizar",
  "agi-platform",
  "chrono",
  "libc",
  "objc2",
  "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-foundation",
  "reqwest 0.12.28",
  "semver",
@@ -91,9 +95,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "agi-computer-use"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "agi-core"
 version = "0.2.1"
 dependencies = [
+ "agi-computer-use",
  "agi-engine",
  "agi-engine-claude",
  "agi-engine-dsh",
@@ -106,12 +124,15 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "core-foundation-sys",
  "ed25519-dalek",
  "futures-util",
+ "libc",
  "rand 0.8.8",
  "regex",
  "reqwest 0.12.28",
  "rust-embed",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha2 0.10.9",

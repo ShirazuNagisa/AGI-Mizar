@@ -66,6 +66,41 @@ jobs:
             exit 1
           fi
 
+      # Nested resources have to be signed before Tauri seals the outer .app.
+      # Import the same Developer ID certificate here so both staged computer-use
+      # sidecars can be signed with hardened runtime and a timestamp first.
+      - name: Import the Apple signing certificate for nested resources
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cert="$RUNNER_TEMP/agi-mizar-apple-signing.p12"
+          keychain="$RUNNER_TEMP/agi-mizar-apple-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$cert"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$cert" \
+            -k "$keychain" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12
+          security list-keychain -d user -s "$keychain" \
+            $(security list-keychain -d user | tr -d '"')
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$keychain_password" "$keychain" >/dev/null
+          identity="$(security find-identity -v -p codesigning "$keychain" \
+            | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' \
+            | head -1)"
+          if [[ -z "$identity" ]]; then
+            echo "::error::the imported certificate contains no Developer ID Application identity"
+            exit 1
+          fi
+          echo "CUA_CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "signing identity: $identity"
+
       # The hook shim ships beside the app: the installer writes its absolute
       # path into ~/.claude/settings.json, so it has to exist in the bundle.
       # The app bundle is universal, so the shim is lipo'd from both slices — an
@@ -83,6 +118,46 @@ jobs:
             target/x86_64-apple-darwin/release/agi-mizar-hook
           chmod +x crates/agi-app/resources/agi-mizar-hook
 
+      # The Swift cua-mcp and Rust agi-cua-bridge are part of the signed app
+      # bundle. Both must be universal before the outer app is packed.
+      - name: Stage the universal computer-use sidecars
+        run: scripts/package-macos-sidecars.sh --universal
+
+      - name: Sign the staged computer-use sidecars
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ env.CUA_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          verify_runtime_timestamp() {
+            local path="$1"
+            local details
+            local timestamp
+            details="$(codesign --display --verbose=4 "$path" 2>&1)"
+            if ! grep -Eq 'flags=0x[[:xdigit:]]+\([^)]*runtime' <<<"$details"; then
+              printf '%s\n' "$details" >&2
+              echo "::error::$path is not signed with the hardened runtime flag"
+              return 1
+            fi
+            timestamp="$(grep -m1 -E '^[[:space:]]*Timestamp=' <<<"$details" || true)"
+            if [[ -z "$timestamp" || "$timestamp" == *"=none" || "$timestamp" == *"not set" ]]; then
+              printf '%s\n' "$details" >&2
+              echo "::error::$path has no secure timestamp"
+              return 1
+            fi
+          }
+          for sidecar in \
+            crates/agi-app/resources/cua-mcp \
+            crates/agi-app/resources/agi-cua-bridge
+          do
+            for arch in arm64 x86_64; do
+              lipo -verify_arch "$arch" "$sidecar"
+            done
+            codesign --force --options runtime --timestamp \
+              --sign "$APPLE_SIGNING_IDENTITY" "$sidecar"
+            codesign --verify --strict --verbose=2 "$sidecar"
+            verify_runtime_timestamp "$sidecar"
+          done
+
       # The model runtime the app ships. scripts/fetch-llama.sh supports macOS:
       # it downloads the pinned arm64 and x64 archives, lipos them into one
       # universal resources/bin and ad-hoc signs the Mach-O files. Without this
@@ -91,9 +166,10 @@ jobs:
       #
       # Caveat: package.sh re-signs every dylib and the runner with the Developer
       # ID after the bundler runs (the bundler does not sign Resources/), and
-      # tauri-action has no hook for that. The files here stay ad-hoc signed, so
-      # a *notarized* macOS release must sign them before the app is packed —
-      # see docs/release.md.
+      # tauri-action has no hook for those files. cua-mcp and agi-cua-bridge are
+      # signed above before the outer app is packed; llama-server / agi-remote
+      # still need the same treatment before claiming this workflow produces a
+      # fully notarized bundle.
       - name: Fetch the pinned llama.cpp runtime
         run: ./scripts/fetch-llama.sh
 
@@ -139,7 +215,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_SIGNING_IDENTITY: ${{ env.CUA_CODESIGN_IDENTITY }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "AGI Mizar ${{ github.ref_name }}"
@@ -151,9 +227,77 @@ jobs:
           # below merges both jobs' signatures into one document. The .sig
           # files are still produced (and uploaded as release assets).
           uploadUpdaterJson: false
-          # Both resources are staged above, so naming resources/bin is safe
-          # here (it is what makes this bundle run the model).
-          args: --target universal-apple-darwin --config '{"bundle":{"resources":{"resources/agi-mizar-hook":"agi-mizar-hook","resources/bin":"bin"}}}'
+          # All resources are staged above. cua-mcp and agi-cua-bridge stay at
+          # the fixed Contents/Resources paths the production host expects.
+          args: --target universal-apple-darwin --config '{"bundle":{"resources":{"resources/agi-mizar-hook":"agi-mizar-hook","resources/cua-mcp":"cua-mcp","resources/agi-cua-bridge":"agi-cua-bridge","resources/bin":"bin"}}}'
+
+      - name: Verify the universal signed app bundle
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ env.CUA_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          app="target/universal-apple-darwin/release/bundle/macos/AGI Mizar.app"
+          if [[ ! -d "$app" ]]; then
+            echo "::error::tauri-action did not produce $app"
+            exit 1
+          fi
+
+          executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          main="$app/Contents/MacOS/$executable"
+          cua_mcp="$app/Contents/Resources/cua-mcp"
+          cua_bridge="$app/Contents/Resources/agi-cua-bridge"
+
+          for binary in "$main" "$cua_mcp" "$cua_bridge"; do
+            [[ -x "$binary" ]] || {
+              echo "::error::missing executable $binary"
+              exit 1
+            }
+            for arch in arm64 x86_64; do
+              lipo -verify_arch "$arch" "$binary"
+            done
+          done
+
+          verify_runtime_timestamp() {
+            local path="$1"
+            local details
+            local timestamp
+            codesign --verify --strict --verbose=2 "$path"
+            details="$(codesign --display --verbose=4 "$path" 2>&1)"
+            if ! grep -Eq 'flags=0x[[:xdigit:]]+\([^)]*runtime' <<<"$details"; then
+              printf '%s\n' "$details" >&2
+              echo "::error::$path is not signed with the hardened runtime flag"
+              return 1
+            fi
+            timestamp="$(grep -m1 -E '^[[:space:]]*Timestamp=' <<<"$details" || true)"
+            if [[ -z "$timestamp" || "$timestamp" == *"=none" || "$timestamp" == *"not set" ]]; then
+              printf '%s\n' "$details" >&2
+              echo "::error::$path has no secure timestamp"
+              return 1
+            fi
+          }
+
+          verify_runtime_timestamp "$main"
+          verify_runtime_timestamp "$cua_mcp"
+          verify_runtime_timestamp "$cua_bridge"
+
+          codesign --verify --deep --strict --verbose=2 "$app"
+          outer_details="$(codesign --display --verbose=4 "$app" 2>&1)"
+          if ! grep -q '^Authority=Developer ID Application:' <<<"$outer_details"; then
+            printf '%s\n' "$outer_details" >&2
+            echo "::error::$app is not signed by a Developer ID Application certificate"
+            exit 1
+          fi
+          if ! grep -Eq 'flags=0x[[:xdigit:]]+\([^)]*runtime' <<<"$outer_details"; then
+            printf '%s\n' "$outer_details" >&2
+            echo "::error::$app is not signed with the hardened runtime flag"
+            exit 1
+          fi
+          timestamp="$(grep -m1 -E '^[[:space:]]*Timestamp=' <<<"$outer_details" || true)"
+          if [[ -z "$timestamp" || "$timestamp" == *"=none" || "$timestamp" == *"not set" ]]; then
+            printf '%s\n' "$outer_details" >&2
+            echo "::error::$app has no secure timestamp"
+            exit 1
+          fi
 
       # The .sig file is what the merged latest.json embeds; keep it (and a
       # small manifest naming the platform keys and the asset it belongs to)

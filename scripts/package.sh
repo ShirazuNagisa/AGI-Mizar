@@ -19,6 +19,57 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+arch_list() {
+  local path="$1"
+  lipo -archs "$path" 2>/dev/null \
+    | tr ' ' '\n' \
+    | sed '/^$/d' \
+    | LC_ALL=C sort \
+    | tr '\n' ' '
+}
+
+verify_bundle_sidecar_arch() {
+  local app_archs="$1"
+  local sidecar="$2"
+  local sidecar_archs
+
+  if [[ ! -x "$sidecar" ]]; then
+    echo "error: the bundle is missing executable $sidecar" >&2
+    return 1
+  fi
+  sidecar_archs="$(arch_list "$sidecar")" || {
+    echo "error: cannot read architectures from $sidecar" >&2
+    return 1
+  }
+  if [[ "$sidecar_archs" != "$app_archs" ]]; then
+    echo "error: $sidecar has architectures '$sidecar_archs', but the app binary has '$app_archs'" >&2
+    return 1
+  fi
+}
+
+verify_codesign_metadata() {
+  local path="$1"
+  local details
+  local timestamp
+
+  details="$(codesign --display --verbose=4 "$path" 2>&1)" || {
+    printf '%s\n' "$details" >&2
+    echo "error: cannot read code signature details from $path" >&2
+    return 1
+  }
+  if ! grep -Eq 'flags=0x[[:xdigit:]]+\([^)]*runtime' <<<"$details"; then
+    printf '%s\n' "$details" >&2
+    echo "error: $path is not signed with the hardened runtime flag" >&2
+    return 1
+  fi
+  timestamp="$(grep -m1 -E '^[[:space:]]*Timestamp=' <<<"$details" || true)"
+  if [[ -z "$timestamp" || "$timestamp" == *"=none" || "$timestamp" == *"not set" ]]; then
+    printf '%s\n' "$details" >&2
+    echo "error: $path has no secure timestamp" >&2
+    return 1
+  fi
+}
+
 if ! cargo tauri --version >/dev/null 2>&1; then
   cat >&2 <<'MISSING'
 cargo-tauri is not installed.
@@ -65,6 +116,14 @@ if [[ "${1:-}" == "--universal" ]]; then
   TARGET_ARGS=(--target universal-apple-darwin)
 fi
 
+# cua-mcp and agi-cua-bridge use the same architecture as the app bundle:
+# host-only locally, arm64 + x86_64 for a universal package.
+if [[ "${1:-}" == "--universal" ]]; then
+  scripts/package-macos-sidecars.sh --universal
+else
+  scripts/package-macos-sidecars.sh
+fi
+
 # Signing and notarization, when the machine can do them.
 #
 # Tauri's bundler signs and notarizes on its own when these are set. Checking
@@ -96,7 +155,7 @@ fi
 
 set +e
 cargo tauri build ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} \
-  --config "{\"bundle\":{\"createUpdaterArtifacts\":${UPDATER_ARTIFACTS},\"resources\":{\"resources/agi-mizar-hook\":\"agi-mizar-hook\",\"resources/bin\":\"bin\"}}}"
+  --config "{\"bundle\":{\"createUpdaterArtifacts\":${UPDATER_ARTIFACTS},\"resources\":{\"resources/agi-mizar-hook\":\"agi-mizar-hook\",\"resources/cua-mcp\":\"cua-mcp\",\"resources/agi-cua-bridge\":\"agi-cua-bridge\",\"resources/bin\":\"bin\"}}}"
 BUNDLE_STATUS=$?
 set -e
 
@@ -115,16 +174,45 @@ fi
 if [[ "$BUNDLE_STATUS" -ne 0 ]]; then
   echo "warning: tauri exited $BUNDLE_STATUS after producing the app bundle; continuing without updater artifacts" >&2
 fi
-if [[ -d "$APP_DIR/Contents/Resources/bin" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-  find "$APP_DIR/Contents/Resources/bin" -type f -name '*.dylib' -print0 \
-    | xargs -0 -I{} codesign --force --options runtime --timestamp \
-        --sign "$APPLE_SIGNING_IDENTITY" {}
-  codesign --force --options runtime --timestamp \
-    --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR/Contents/Resources/bin/llama-server"
-  codesign --force --options runtime --timestamp \
-    --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR/Contents/Resources/bin/agi-remote"
+
+APP_EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_DIR/Contents/Info.plist")"
+APP_MAIN_BINARY="$APP_DIR/Contents/MacOS/$APP_EXECUTABLE"
+if [[ ! -x "$APP_MAIN_BINARY" ]]; then
+  echo "error: the bundle is missing its main executable at $APP_MAIN_BINARY" >&2
+  exit 1
+fi
+APP_ARCHS="$(arch_list "$APP_MAIN_BINARY")" || {
+  echo "error: cannot read architectures from the app executable $APP_MAIN_BINARY" >&2
+  exit 1
+}
+
+CUA_MCP_BUNDLED="$APP_DIR/Contents/Resources/cua-mcp"
+CUA_BRIDGE_BUNDLED="$APP_DIR/Contents/Resources/agi-cua-bridge"
+verify_bundle_sidecar_arch "$APP_ARCHS" "$CUA_MCP_BUNDLED"
+verify_bundle_sidecar_arch "$APP_ARCHS" "$CUA_BRIDGE_BUNDLED"
+echo "sidecars: cua-mcp and agi-cua-bridge match app architectures: $APP_ARCHS"
+
+if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+  for sidecar in "$CUA_MCP_BUNDLED" "$CUA_BRIDGE_BUNDLED"; do
+    codesign --force --options runtime --timestamp \
+      --sign "$APPLE_SIGNING_IDENTITY" "$sidecar"
+    codesign --verify --strict --verbose=2 "$sidecar"
+    verify_codesign_metadata "$sidecar"
+  done
+
+  if [[ -d "$APP_DIR/Contents/Resources/bin" ]]; then
+    find "$APP_DIR/Contents/Resources/bin" -type f -name '*.dylib' -print0 \
+      | xargs -0 -I{} codesign --force --options runtime --timestamp \
+          --sign "$APPLE_SIGNING_IDENTITY" {}
+    codesign --force --options runtime --timestamp \
+      --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR/Contents/Resources/bin/llama-server"
+    codesign --force --options runtime --timestamp \
+      --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR/Contents/Resources/bin/agi-remote"
+  fi
   codesign --force --options runtime --timestamp \
     --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR"
+  codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+  verify_codesign_metadata "$APP_DIR"
 fi
 
 # The bundler notarizes the .app, but the disk image around it is ours to
