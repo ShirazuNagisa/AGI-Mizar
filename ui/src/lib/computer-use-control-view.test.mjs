@@ -49,7 +49,7 @@ test('control gate requires profile, running broker, and matching ownership', ()
         status: {
           ...view().status,
           executionAvailable: false,
-          unavailableReason: 'real target validation is incomplete',
+          unavailableReason: 'the broker is not running',
         },
       }),
       'desktop',

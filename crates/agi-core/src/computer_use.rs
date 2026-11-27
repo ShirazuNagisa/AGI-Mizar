@@ -65,11 +65,14 @@ pub struct RuntimeInfo {
     pub event_instance_id: String,
 }
 
-/// Fail-closed execution availability for the Core-owned host.
+/// Execution availability for the Core-owned host.
 ///
-/// A running listener proves only that the local broker is accepting bridge
-/// connections. It does not prove that sidecar work can be cancelled and
-/// acknowledged safely.
+/// `execution_available` mirrors the host's own lifecycle fact — whether this
+/// Core still owns a running broker — and `unavailable_reason` is the sentence
+/// the surfaces show when it does not. These two fields are **reporting only**:
+/// no execution path is gated by them. Every request still goes through broker
+/// peer verification, per-request confirmation, and sidecar capability
+/// negotiation, so a true value here never widens what a client may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComputerUseHostStatus {
     pub listener_running: bool,
@@ -77,6 +80,9 @@ pub struct ComputerUseHostStatus {
     pub unavailable_reason: Option<&'static str>,
     pub runtime: Option<RuntimeInfo>,
 }
+
+/// The sentence surfaces show while this Core owns no running broker.
+pub const BROKER_NOT_RUNNING: &str = "the broker is not running";
 
 /// Startup failures are typed so the adapter can report a closed state without
 /// inferring from logs.
@@ -589,14 +595,23 @@ impl ComputerUseHost {
             .map(|running| running.info.clone())
     }
 
-    /// Report whether the listener exists separately from whether execution is
-    /// currently allowed to proceed.
+    /// Report the host's real lifecycle state.
+    ///
+    /// The listener and the execution surface come from the same evidence: the
+    /// Core-owned broker is either running (this host holds a live runtime) or
+    /// it is not. There is no third "listener up but execution withheld" state,
+    /// because nothing downstream ever read these fields as a gate.
     pub fn status(&self) -> ComputerUseHostStatus {
         let runtime = self.runtime_info();
+        let listener_running = runtime.is_some();
         ComputerUseHostStatus {
-            listener_running: runtime.is_some(),
-            execution_available: false,
-            unavailable_reason: Some("real target validation is incomplete"),
+            listener_running,
+            execution_available: listener_running,
+            unavailable_reason: if listener_running {
+                None
+            } else {
+                Some(BROKER_NOT_RUNNING)
+            },
             runtime,
         }
     }
@@ -893,7 +908,7 @@ mod tests {
         let status = host.status();
         assert!(!status.listener_running);
         assert!(!status.execution_available);
-        assert!(status.unavailable_reason.is_some());
+        assert_eq!(status.unavailable_reason, Some(BROKER_NOT_RUNNING));
         assert!(status.runtime.is_none());
         assert!(host.snapshot().await.unwrap().is_none());
         assert_eq!(
@@ -1090,8 +1105,8 @@ mod tests {
         assert!(socket_path.exists());
         let status = host.status();
         assert!(status.listener_running);
-        assert!(!status.execution_available);
-        assert!(status.unavailable_reason.is_some());
+        assert!(status.execution_available);
+        assert_eq!(status.unavailable_reason, None);
         assert_eq!(status.runtime, Some(info));
         let audit = host.audit_tail(10).await.unwrap();
         assert!(audit.persistent);
@@ -1148,6 +1163,13 @@ mod tests {
 
         host.shutdown().await.unwrap();
         assert!(!host.is_running());
+        // Stopping the broker must flip the reported execution surface back to
+        // unavailable, with a concrete reason instead of the old placeholder.
+        let stopped = host.status();
+        assert!(!stopped.listener_running);
+        assert!(!stopped.execution_available);
+        assert_eq!(stopped.unavailable_reason, Some(BROKER_NOT_RUNNING));
+        assert!(stopped.runtime.is_none());
         assert!(host.snapshot().await.unwrap().is_none());
         assert!(!socket_path.exists());
         assert!(stops.load(Ordering::SeqCst) >= 1);

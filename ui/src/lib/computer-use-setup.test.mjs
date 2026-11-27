@@ -162,13 +162,13 @@ test('readiness is fail-closed on available, executionAvailable, and unknown sta
     status: {
       ...noExecution.control.status,
       executionAvailable: false,
-      unavailableReason: 'real target validation is incomplete',
+      unavailableReason: 'the broker is not running',
     },
   }
   const noExecutionReadiness = setupReadiness(noExecution)
   assert.equal(noExecutionReadiness.ready, false)
   assert.equal(noExecutionReadiness.stage, 'partial')
-  assert.ok(noExecutionReadiness.missing.includes('real target validation is incomplete'))
+  assert.ok(noExecutionReadiness.missing.includes('the broker is not running'))
 
   const controlFailure = setupReadiness(signals({ controlError: '读取执行控制状态失败' }))
   assert.equal(controlFailure.ready, false)
