@@ -32,6 +32,12 @@ use agi_mizar::pairing::PairingCode;
 use agi_mizar::{DeviceStore, MizarServer, RelayClient};
 use agi_protocol::engine::EngineId;
 
+/// The implicit developer mode's relay reader, re-exported where the tunnel
+/// decision lives. The implementation sits in `agi-core` so the mailbox
+/// (`agi-mizar`, which must not depend on boot) can ask the same question with
+/// the same rules.
+pub use agi_core::developer::{developer_relay, DEVELOPER_RELAY_ENV};
+
 /// What the caller wants.
 #[derive(Debug, Clone, Default)]
 pub struct BootConfig {
@@ -473,10 +479,20 @@ pub async fn boot(config: BootConfig) -> anyhow::Result<Booted> {
     // Which relay this install dials. The decision belongs here, after the
     // preference file has been read: a stored self-hosted origin replaces the
     // caller's default, and `AGI_RELAY_URL` is the escape hatch for a local
-    // relay in tests and development and wins over both.
+    // relay in tests and development and wins over both. The implicit developer
+    // mode sits above all three; it is resolved once so a re-dial on a
+    // preference change cannot disagree with the first dial.
+    let developer = developer_relay(
+        &agi_platform::data_dir(),
+        std::env::var(DEVELOPER_RELAY_ENV).ok().as_deref(),
+    );
+    if developer.is_some() {
+        tracing::info!("developer relay enabled");
+    }
     let requested_relay = config.relay_url.clone();
     let explicit_relay = std::env::var("AGI_RELAY_URL").ok();
     let effective_relay = effective_relay_url(
+        developer.as_deref(),
         &core.server_prefs(),
         explicit_relay.as_deref(),
         requested_relay.as_deref(),
@@ -538,9 +554,11 @@ pub async fn boot(config: BootConfig) -> anyhow::Result<Booted> {
         let mut changes = core.subscribe_server_prefs();
         let core_for_changes = Arc::clone(&core);
         let tunnels = Arc::clone(&tunnels);
+        let developer_for_changes = developer.clone();
         tokio::spawn(async move {
             while changes.recv().await.is_ok() {
                 let next = effective_relay_url(
+                    developer_for_changes.as_deref(),
                     &core_for_changes.server_prefs(),
                     explicit_relay.as_deref(),
                     requested_relay.as_deref(),
@@ -794,13 +812,17 @@ fn legacy_relay_url(base: &str) -> Option<&'static str> {
 
 /// Which relay this launch should dial.
 ///
-/// The order is the contract: an explicit `AGI_RELAY_URL` wins (tests and a
-/// developer's local relay), then the stored self-hosted origin, then whatever
-/// the caller asked for in official mode. A self-hosted choice with no usable
-/// origin returns `None` rather than falling back to the official service: the
-/// operator asked not to talk to it, and dialling it anyway would leak the
-/// tunnel to a party they did not choose.
+/// The order is the contract: the implicit developer mode wins over everything,
+/// because the person who created the marker file is testing the experimental
+/// relay and a stored preference or an inherited `AGI_RELAY_URL` from their shell
+/// must not quietly take the tunnel somewhere else. After that an explicit
+/// `AGI_RELAY_URL` wins (tests and a developer's local relay), then the stored
+/// self-hosted origin, then whatever the caller asked for in official mode. A
+/// self-hosted choice with no usable origin returns `None` rather than falling
+/// back to the official service: the operator asked not to talk to it, and
+/// dialling it anyway would leak the tunnel to a party they did not choose.
 fn effective_relay_url(
+    developer: Option<&str>,
     server: &ServerPrefs,
     explicit: Option<&str>,
     requested: Option<&str>,
@@ -809,6 +831,9 @@ fn effective_relay_url(
         let trimmed = value.trim().trim_end_matches('/');
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     };
+    if let Some(developer) = developer.and_then(clean) {
+        return Some(developer);
+    }
     if let Some(explicit) = explicit.and_then(clean) {
         return Some(explicit);
     }
@@ -1134,12 +1159,12 @@ mod tests {
     #[test]
     fn the_official_default_is_kept_when_the_stored_choice_is_official() {
         assert_eq!(
-            effective_relay_url(&ServerPrefs::default(), None, Some(OFFICIAL)),
+            effective_relay_url(None, &ServerPrefs::default(), None, Some(OFFICIAL)),
             Some(OFFICIAL.to_string())
         );
         // The daemon's "no tunnel" request is still no tunnel.
         assert_eq!(
-            effective_relay_url(&ServerPrefs::default(), None, None),
+            effective_relay_url(None, &ServerPrefs::default(), None, None),
             None
         );
     }
@@ -1148,6 +1173,7 @@ mod tests {
     fn a_stored_self_hosted_origin_replaces_the_official_default() {
         assert_eq!(
             effective_relay_url(
+                None,
                 &self_hosted("https://relay.example.com/"),
                 None,
                 Some(OFFICIAL)
@@ -1156,6 +1182,7 @@ mod tests {
         );
         assert_eq!(
             effective_relay_url(
+                None,
                 &self_hosted("https://relay.example.com:8443"),
                 None,
                 Some(OFFICIAL)
@@ -1168,8 +1195,48 @@ mod tests {
     fn an_explicit_relay_url_wins_over_the_stored_choice() {
         assert_eq!(
             effective_relay_url(
+                None,
                 &self_hosted("https://relay.example.com"),
                 Some("http://127.0.0.1:9000/"),
+                Some(OFFICIAL)
+            ),
+            Some("http://127.0.0.1:9000".to_string())
+        );
+    }
+
+    #[test]
+    fn a_developer_relay_wins_over_an_explicit_url_and_a_stored_origin() {
+        // The marker is the operator saying "use the lab relay". A shell that
+        // still exports `AGI_RELAY_URL`, or a stored self-hosted origin, must not
+        // take the tunnel back — that is the whole point of an override above the
+        // ladder.
+        assert_eq!(
+            effective_relay_url(
+                Some("https://dshmizar-1.shirazu-nagisa.com/lab/"),
+                &self_hosted("https://relay.example.com"),
+                Some("http://127.0.0.1:9000"),
+                Some(OFFICIAL)
+            ),
+            Some("https://dshmizar-1.shirazu-nagisa.com/lab".to_string())
+        );
+        assert_eq!(
+            effective_relay_url(
+                Some("https://dshmizar-1.shirazu-nagisa.com/lab"),
+                &ServerPrefs::default(),
+                None,
+                None
+            ),
+            Some("https://dshmizar-1.shirazu-nagisa.com/lab".to_string())
+        );
+    }
+
+    #[test]
+    fn without_a_developer_relay_the_ladder_is_unchanged() {
+        assert_eq!(
+            effective_relay_url(
+                None,
+                &ServerPrefs::default(),
+                Some("http://127.0.0.1:9000"),
                 Some(OFFICIAL)
             ),
             Some("http://127.0.0.1:9000".to_string())
@@ -1182,7 +1249,7 @@ mod tests {
         // the official service instead would hand the tunnel to a party the
         // operator explicitly moved away from.
         assert_eq!(
-            effective_relay_url(&self_hosted("   "), None, Some(OFFICIAL)),
+            effective_relay_url(None, &self_hosted("   "), None, Some(OFFICIAL)),
             None
         );
     }

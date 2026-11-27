@@ -27,6 +27,7 @@
 pub mod account;
 pub mod dataset;
 pub mod dependencies;
+pub mod developer;
 pub mod endpoint;
 pub mod local_agent;
 pub mod models;
