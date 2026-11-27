@@ -56,6 +56,16 @@ pub struct Device {
     /// SHA-256 of the token, hex. Never the token.
     #[serde(rename = "tokenHash")]
     pub token_hash: String,
+    /// The offline-stash credential the relay compares on pull.
+    ///
+    /// Derived from the same token hash (see `stash::derive_cred`), so it is a
+    /// second lock for the mailbox, not a second secret: the relay only ever
+    /// stores this value, and it cannot be turned back into a device token.
+    /// Written when a phone says it speaks `stash.v1` in its hello; absent for
+    /// every phone that never did, which is what keeps the host from PUTting
+    /// anything for a client that cannot read it.
+    #[serde(rename = "stashCred", default, skip_serializing_if = "Option::is_none")]
+    pub stash_cred: Option<String>,
     #[serde(rename = "createdAt")]
     pub created_at: i64,
     #[serde(rename = "lastSeenAt", default)]
@@ -89,10 +99,18 @@ struct FileContents {
     push_registrations: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+/// Called with the device id when a revocable device is revoked.
+///
+/// The roster knows the device; only the server knows the tunnel. This seam
+/// lets a revocation reach `DELETE /stash/v1/device` without teaching the
+/// roster about relays.
+pub(crate) type RevokeHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// The roster.
 pub struct DeviceStore {
     path: PathBuf,
     state: Mutex<FileContents>,
+    revoke_hook: Mutex<Option<RevokeHook>>,
 }
 
 /// A token handed out once, at pairing time.
@@ -127,6 +145,7 @@ impl DeviceStore {
         let store = Arc::new(Self {
             path,
             state: Mutex::new(state),
+            revoke_hook: Mutex::new(None),
         });
         // Written immediately so a host id exists before the first phone asks.
         store.save()?;
@@ -172,6 +191,7 @@ impl DeviceStore {
             hardware: None,
             locale: None,
             token_hash: hash_token(&token),
+            stash_cred: None,
             created_at: crate::pairing::now_ms(),
             last_seen_at: 0,
             revoked_at: None,
@@ -215,21 +235,68 @@ impl DeviceStore {
 
     /// Revoke one device. Returns whether it was live.
     pub fn revoke(&self, id: &str) -> io::Result<bool> {
-        let revoked = {
+        let (revoked, had_stash) = {
             let mut state = self.state();
             match state.devices.iter_mut().find(|device| device.id == id) {
                 Some(device) if device.is_live() => {
                     device.revoked_at = Some(crate::pairing::now_ms());
-                    true
+                    // The mailbox credential goes with the token: a revoked
+                    // device must not be able to pull, and the host must stop
+                    // deriving the content key for this token hash.
+                    let had_stash = device.stash_cred.take().is_some();
+                    (true, had_stash)
                 }
-                _ => false,
+                _ => (false, false),
             }
         };
         if revoked {
             self.state().push_registrations.remove(id);
             self.save()?;
+            if had_stash {
+                self.notify_revoked(id);
+            }
         }
         Ok(revoked)
+    }
+
+    /// Install the callback that tells the relay to drop a device's mailbox.
+    pub(crate) fn set_revoke_hook(&self, hook: Option<RevokeHook>) {
+        *self
+            .revoke_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    fn notify_revoked(&self, id: &str) {
+        let hook = self
+            .revoke_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(id);
+        }
+    }
+
+    /// Remember (or clear) the offline-stash credential a hello asked for.
+    ///
+    /// Returns whether the file changed, so a reconnect that repeats the same
+    /// value does not rewrite the roster.
+    pub fn set_stash_cred(&self, id: &str, cred: Option<String>) -> io::Result<bool> {
+        let changed = {
+            let mut state = self.state();
+            match state.devices.iter_mut().find(|device| device.id == id) {
+                Some(device) if device.stash_cred != cred => {
+                    device.stash_cred = cred;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
     }
 
     /// Remember the hardware a phone reported in its hello.

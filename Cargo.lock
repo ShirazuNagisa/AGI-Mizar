@@ -250,6 +250,7 @@ dependencies = [
  "agi-core",
  "agi-engine",
  "agi-lan",
+ "agi-layout",
  "agi-platform",
  "agi-protocol",
  "anyhow",

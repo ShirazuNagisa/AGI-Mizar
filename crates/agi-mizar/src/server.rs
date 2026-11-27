@@ -121,6 +121,12 @@ pub struct MizarServer {
     /// Where the peer ownership map is kept, once boot points us at it.
     peer_sessions_path: Mutex<Option<std::path::PathBuf>>,
     activity_clocks: Mutex<std::collections::HashMap<String, (u32, i64)>>,
+    /// The offline mailbox's sending half, once the listener starts.
+    ///
+    /// Created in `bind` rather than `new` because it needs this server (for the
+    /// tunnel) and the core's state subscription, both of which only exist after
+    /// the listener is about to serve.
+    stash: Mutex<Option<Arc<crate::stash::StashManager>>>,
 }
 
 /// Where the direct path listens, and the name a phone dials it by.
@@ -154,6 +160,10 @@ impl LiveSocket {
         // anything out there will read a verdict, and it is what buys the judge
         // its lease -- see `Core::phone_attached`.
         server.core.phone_attached();
+        // Reconnecting stops the mailbox immediately: a phone that is back gets
+        // everything from `session.stream`, and a stale bundle would only be a
+        // second, older copy.
+        server.stash_attached(&device);
         Self { server, device }
     }
 }
@@ -161,16 +171,28 @@ impl LiveSocket {
 impl Drop for LiveSocket {
     fn drop(&mut self) {
         self.server.core.phone_detached();
-        let mut live = self
-            .server
-            .live
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match live.get_mut(&self.device) {
-            Some(count) if *count > 1 => *count -= 1,
-            _ => {
-                live.remove(&self.device);
+        let last = {
+            let mut live = self
+                .server
+                .live
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match live.get_mut(&self.device) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                _ => {
+                    live.remove(&self.device);
+                    true
+                }
             }
+        };
+        // This is a synchronous `Drop`, so the signal must be a channel send
+        // (never an await or a spawn): the manager task owns the network and the
+        // debounce clock.
+        if last {
+            self.server.stash_detached(&self.device);
         }
     }
 }
@@ -434,6 +456,7 @@ impl MizarServer {
             peer_sessions: Mutex::new(std::collections::HashMap::new()),
             peer_sessions_path: Mutex::new(None),
             activity_clocks: Mutex::new(std::collections::HashMap::new()),
+            stash: Mutex::new(None),
         })
     }
 
@@ -935,6 +958,24 @@ impl MizarServer {
     /// `port` of `0` asks the OS for a free one; the default is the protocol's
     /// 19392, which is where a paired phone will look first.
     pub async fn bind(self: &Arc<Self>, port: u16) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        // The mailbox starts with the listener. A retry on a busy port calls
+        // `bind` again; that must not spawn a second manager.
+        if self.stash().is_none() {
+            let stash = crate::stash::StashManager::start(self);
+            *self
+                .stash
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(stash);
+            // A revocation clears the device's mailbox on the relay. The roster
+            // cannot reach the tunnel, so the hook is installed here, once.
+            let weak = Arc::downgrade(self);
+            self.store
+                .set_revoke_hook(Some(Arc::new(move |device_id: &str| {
+                    if let Some(server) = weak.upgrade() {
+                        server.stash_revoked(device_id);
+                    }
+                })));
+        }
         let router = Router::new()
             .route(&format!("{HTTP_PREFIX}/hello"), get(hello))
             .route(&format!("{HTTP_PREFIX}/pair"), post(pair))
@@ -1152,7 +1193,7 @@ impl MizarServer {
     /// `None` means "all three", which is what every phone did before choosing
     /// was possible; an unscoped connection is not an error, it is the older
     /// contract, and this file keeps honouring it.
-    fn connection_scope(
+    pub(crate) fn connection_scope(
         device: &crate::store::Device,
         hello: Option<&Hello>,
     ) -> Option<agi_protocol::engine::EngineId> {
@@ -3125,6 +3166,115 @@ impl MizarServer {
         }
     }
 
+    /// The relay's origin and room, when a tunnel and a room are known.
+    pub(crate) fn relay_place(&self) -> Option<(String, String)> {
+        let guard = self
+            .relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let relay = guard.as_ref()?;
+        let room = relay.current_room().filter(|room| !room.is_empty())?;
+        Some((relay.base().to_string(), room))
+    }
+
+    /// The kernel, for the mailbox's journal snapshot.
+    pub(crate) fn core(&self) -> &Arc<Core> {
+        &self.core
+    }
+
+    /// The roster snapshot the mailbox reads.
+    pub(crate) fn roster(&self) -> Vec<Device> {
+        self.store.devices()
+    }
+
+    /// This computer's stable id, for the bundle's `hostId`.
+    pub(crate) fn host_id(&self) -> String {
+        self.store.host_id()
+    }
+
+    /// Whether this device may see one session's journal.
+    ///
+    /// The mailbox must not hand a scoped phone another agent's conversation,
+    /// and a peer token must not carry sessions it did not create. This is the
+    /// same rule `session.stream` applies, reused rather than restated.
+    pub(crate) fn session_visible_to(&self, device: &Device, session: &SessionKey) -> bool {
+        Self::in_scope(Self::connection_scope(device, None), session)
+            && self.peer_owns(device, session)
+    }
+
+    /// Tell the mailbox a phone is back.
+    pub(crate) fn stash_attached(&self, device_id: &str) {
+        if let Some(stash) = self.stash() {
+            stash.attached(device_id);
+        }
+    }
+
+    /// Tell the mailbox a device's last socket closed.
+    pub(crate) fn stash_detached(&self, device_id: &str) {
+        if let Some(stash) = self.stash() {
+            stash.detached(device_id);
+        }
+    }
+
+    /// A revoked device's mailbox is dropped from the relay.
+    pub(crate) fn stash_revoked(&self, device_id: &str) {
+        if let Some(stash) = self.stash() {
+            stash.revoke_device(device_id.to_string());
+        }
+    }
+
+    fn stash(&self) -> Option<Arc<crate::stash::StashManager>> {
+        self.stash
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Send one request to the relay with this tunnel's credential.
+    ///
+    /// Same origin and Bearer as [`Self::relay_post`], but the caller owns the
+    /// method, headers and raw body: the mailbox PUT carries ciphertext, not
+    /// JSON, and needs the status code so 404/405 can be told apart from a
+    /// transient failure. A non-2xx answer is returned rather than turned into
+    /// an error for that reason.
+    pub(crate) async fn relay_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        headers: &[(&str, String)],
+        body: Option<Vec<u8>>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let (base, token) = {
+            let guard = self
+                .relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(relay) = guard.as_ref() else {
+                return Err("this host has no tunnel".to_string());
+            };
+            let Some(base) = relay.phone_base_url() else {
+                return Err("this host has no relay room".to_string());
+            };
+            (base, relay.token().to_string())
+        };
+        let url = format!("{}{path}", base.trim_end_matches('/'));
+        let mut request = self.http.request(method, url).bearer_auth(token);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        if let Some(body) = body {
+            request = request.body(body);
+        }
+        let response = request.send().await.map_err(|error| error.to_string())?;
+        let status = response.status().as_u16();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| error.to_string())?
+            .to_vec();
+        Ok((status, body))
+    }
+
     /// POST to the relay's API with this tunnel's credential.
     ///
     /// The credential is read out of the lock before the await: holding a
@@ -3484,7 +3634,7 @@ impl MizarServer {
     ///
     /// Phones keep the old engine-scope rule; a peer is additionally confined to
     /// the sessions it created.
-    fn peer_owns(&self, device: &crate::store::Device, key: &SessionKey) -> bool {
+    pub(crate) fn peer_owns(&self, device: &crate::store::Device, key: &SessionKey) -> bool {
         let Some(peer) = Self::peer_key(device) else {
             return true;
         };
@@ -4335,6 +4485,26 @@ async fn serve_peer(server: Arc<MizarServer>, peer: String, connection: Peer) {
         return;
     };
 
+    // The offline mailbox is opt-in from the phone's side. A phone that names
+    // `stash.v1` gets a pull credential derived from the token it just proved;
+    // a phone that does not gets none, so the host never PUTs a bundle that
+    // client could not read. The token itself is still in scope here and is
+    // never written down -- only this digest is.
+    if hello
+        .capabilities
+        .iter()
+        .any(|capability| capability == crate::stash::CAPABILITY)
+    {
+        if let Some((_, room)) = server.relay_place() {
+            let cred = crate::stash::derive_cred(&crate::store::hash_token(&hello.token), &room);
+            if let Err(error) = server.store.set_stash_cred(&device.id, Some(cred)) {
+                tracing::warn!("mizar: could not record the stash credential: {error}");
+            }
+        }
+    } else if let Err(error) = server.store.set_stash_cred(&device.id, None) {
+        tracing::warn!("mizar: could not clear the stash credential: {error}");
+    }
+
     if peer_device_id(&device).is_some_and(|id| server.core.peer_is_blocked(&id)) {
         tracing::warn!("mizar: {peer} is blocked on this computer");
         let _ = send(
@@ -4881,6 +5051,39 @@ fn attach_turn_usage(records: &mut [Value], totals: &std::collections::HashMap<u
     }
 }
 
+/// The provider the host can actually reach for `model`.
+///
+/// A phone may send a provider id that is no longer registered (the account
+/// catalog moved) or the session row's own guess. When the named provider does
+/// not offer the model, the catalog's default route is preferred, then any
+/// provider that lists the model. `None` means "keep what was asked for", so an
+/// unknown model still reaches the engine's own NO_ADAPTER answer.
+fn resolved_provider(
+    catalog: &agi_protocol::catalog::ModelCatalog,
+    provider: &str,
+    model: &str,
+) -> Option<String> {
+    let offers = |id: &str| {
+        catalog
+            .providers
+            .iter()
+            .any(|group| group.id == id && group.models.iter().any(|option| option.id == model))
+    };
+    if offers(provider) {
+        return None;
+    }
+    if let Some(default) = catalog.default.as_ref() {
+        if default.model == model && offers(&default.provider) {
+            return Some(default.provider.clone());
+        }
+    }
+    catalog
+        .providers
+        .iter()
+        .find(|group| group.models.iter().any(|option| option.id == model))
+        .map(|group| group.id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5143,37 +5346,4 @@ mod tests {
             Some("https://dshmizar.shirazu-nagisa.com/r/ROOM".to_string())
         );
     }
-}
-
-/// The provider the host can actually reach for `model`.
-///
-/// A phone may send a provider id that is no longer registered (the account
-/// catalog moved) or the session row's own guess. When the named provider does
-/// not offer the model, the catalog's default route is preferred, then any
-/// provider that lists the model. `None` means "keep what was asked for", so an
-/// unknown model still reaches the engine's own NO_ADAPTER answer.
-fn resolved_provider(
-    catalog: &agi_protocol::catalog::ModelCatalog,
-    provider: &str,
-    model: &str,
-) -> Option<String> {
-    let offers = |id: &str| {
-        catalog
-            .providers
-            .iter()
-            .any(|group| group.id == id && group.models.iter().any(|option| option.id == model))
-    };
-    if offers(provider) {
-        return None;
-    }
-    if let Some(default) = catalog.default.as_ref() {
-        if default.model == model && offers(&default.provider) {
-            return Some(default.provider.clone());
-        }
-    }
-    catalog
-        .providers
-        .iter()
-        .find(|group| group.models.iter().any(|option| option.id == model))
-        .map(|group| group.id.clone())
 }

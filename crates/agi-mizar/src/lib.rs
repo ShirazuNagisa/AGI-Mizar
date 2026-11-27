@@ -39,6 +39,7 @@ pub mod pairing;
 pub mod relay;
 pub mod server;
 pub mod skills;
+pub mod stash;
 pub mod store;
 pub mod uploads;
 

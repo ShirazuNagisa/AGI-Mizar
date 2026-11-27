@@ -28,6 +28,20 @@ struct Received {
     body: Value,
 }
 
+/// The requests that reached one path.
+///
+/// The activity loop reconciles once at startup, and its empty card can land
+/// before a test's own push. Assertions should name the path they mean rather
+/// than trusting arrival order.
+fn requests_to(seen: &Arc<Mutex<Vec<Received>>>, path: &str) -> Vec<Received> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.path == path)
+        .cloned()
+        .collect()
+}
+
 /// A relay that records what it is told and answers `{"ok":true}`.
 async fn fake_relay() -> (String, Arc<Mutex<Vec<Received>>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -179,8 +193,16 @@ async fn an_approval_rides_on_the_card_with_the_id_an_answer_will_name() {
 
     server.publish_card_for_tests(&card).await;
 
-    let requests = seen.lock().unwrap().clone();
-    let body = &requests[0].body;
+    let requests = requests_to(&seen, "/push/v1/activity");
+    let body = requests
+        .iter()
+        .find(|request| {
+            request.body["approvals"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        })
+        .map(|request| &request.body)
+        .expect("the card with the approval");
     assert_eq!(body["approvals"][0]["requestId"], "request-1");
     assert_eq!(body["approvals"][0]["tool"], "Bash");
     assert_eq!(body["approvals"][0]["detail"], "rm -rf build");
@@ -199,7 +221,7 @@ async fn a_finished_turn_ends_the_card_and_says_which_session() {
         .publish_turn_end_for_tests(&key, "Refactor the parser", true)
         .await;
 
-    let requests = seen.lock().unwrap().clone();
+    let requests = requests_to(&seen, "/push/v1/notify");
     assert_eq!(requests[0].path, "/push/v1/notify");
     let body = &requests[0].body;
     assert_eq!(body["kind"], "turn_end");
@@ -227,7 +249,7 @@ async fn a_finished_turn_does_not_exclude_a_foreground_device_from_the_end_push(
     server
         .publish_turn_end_for_tests(&key, "Refactor the parser", true)
         .await;
-    let requests = seen.lock().unwrap().clone();
+    let requests = requests_to(&seen, "/push/v1/notify");
     let body = &requests[0].body;
     assert_eq!(body["endLiveActivity"], true);
     assert!(body["exceptDeviceIds"]
@@ -297,7 +319,7 @@ async fn a_question_push_names_the_session_and_the_text_to_draw() {
 
     server.notify_interaction_for_tests(&question_batch()).await;
 
-    let requests = seen.lock().unwrap().clone();
+    let requests = requests_to(&seen, "/push/v1/notify");
     let body = &requests[0].body;
     // The phone's delegate classifies by `kind`, opens by `sessionId`, and shows
     // `title`/`body` as they are: the copy itself is written on this side.

@@ -277,12 +277,27 @@ impl ClientFrame {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         };
+        let list = |name: &str| {
+            self.root
+                .get(name)
+                .or_else(|| self.payload.get(name))
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         Some(Hello {
             token: field("token")?,
             app_version: field("appVersion"),
             device_model: field("deviceModel"),
             engine: field("engine"),
             account_id: field("accountId"),
+            capabilities: list("capabilities"),
         })
     }
 }
@@ -334,6 +349,12 @@ pub struct Hello {
     /// pairing code nor the device token can answer -- a phone signed in to one
     /// account reaching a computer signed in to another.
     pub account_id: Option<String>,
+    /// Features the phone understands, by name.
+    ///
+    /// Absent from every phone built before the field existed, which is the
+    /// point: the host writes an offline mailbox only for a phone that has said
+    /// `stash.v1`, so an old client sees no extra traffic at all.
+    pub capabilities: Vec<String>,
 }
 
 /// Rebuild the DSH event shape the phone decodes from one shared record.

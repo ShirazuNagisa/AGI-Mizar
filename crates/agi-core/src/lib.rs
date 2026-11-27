@@ -2064,6 +2064,33 @@ impl Core {
         })
     }
 
+    /// Every session this host has a state machine for, with its journal.
+    ///
+    /// One lock for the whole map rather than a `stream_of` call per session:
+    /// the offline mailbox assembles a bundle from all of them, and a session
+    /// that starts mid-assembly must not appear twice or change shape between
+    /// two lookups.
+    pub fn stream_snapshot(&self) -> Vec<(SessionKey, StreamReplay)> {
+        let Ok(map) = self.states.lock() else {
+            return Vec::new();
+        };
+        map.iter()
+            .map(|(session, machine)| {
+                (
+                    session.clone(),
+                    StreamReplay {
+                        turn: machine.turn(),
+                        state: machine.state(),
+                        interval: machine.interval(),
+                        text_seq: machine.text_seq(),
+                        entries: machine.journal().to_vec(),
+                        truncated: machine.truncated(),
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// The model service, for the dispatch layer and the snapshot.
     pub fn models(&self) -> &Arc<ModelService> {
         &self.model_service
