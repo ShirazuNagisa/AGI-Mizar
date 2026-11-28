@@ -518,6 +518,27 @@ jobs:
           [System.IO.File]::AppendAllText($env:GITHUB_ENV, "SIGNING_CONFIG=$path`n")
           Write-Host "using pre-installed code-signing certificate $env:CERT_THUMBPRINT"
 
+      # The Windows leg dies inside tauri-action with a one-line annotation, and
+      # its log needs a signed-in browser. Compiling the same crate here first
+      # means a rustc error is repeated as `::error::` annotations, which the
+      # check-run API serves anonymously. It never fails the job: tauri-action
+      # remains the thing that decides.
+      - name: Compile for Windows so a build error is readable
+        shell: bash
+        run: |
+          set +e
+          cargo build --release -p agi-app 2>&1 | tee "$RUNNER_TEMP/app.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error::cargo build -p agi-app failed with exit $status; tail:"
+            tail -n 40 "$RUNNER_TEMP/app.log" | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
+          else
+            echo "cargo build -p agi-app succeeded on Windows"
+          fi
+          exit 0
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
