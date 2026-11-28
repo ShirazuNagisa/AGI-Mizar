@@ -38,11 +38,25 @@ for arg in "$@"; do
   esac
 done
 
+# `lipo -verify_arch <arch> <file>` is not accepted by every toolchain: on
+# Xcode 26.6 the file is read as another architecture and the command fails with
+# "unknown architecture specification flag", which is how the 0.2.2 release job
+# died. `-archs` has meant the same thing for the whole history of the tool.
+lipo_has_arch() {
+  local path="$1"
+  local arch="$2"
+  local archs
+  archs="$(lipo -archs "$path" 2>/dev/null)" || return 1
+  case " $archs " in
+    *" $arch "*) return 0 ;;
+  esac
+  return 1
+}
+
 verify_universal() {
   local path="$1"
   [[ -x "$path" ]] || return 1
-  lipo -verify_arch arm64 "$path" >/dev/null 2>&1 &&
-    lipo -verify_arch x86_64 "$path" >/dev/null 2>&1
+  lipo_has_arch "$path" arm64 && lipo_has_arch "$path" x86_64
 }
 
 product_archs() {
@@ -203,10 +217,10 @@ build_universal_fallback() {
   lipo -create -output "$out/cua-mcp" "$mcp_arm64" "$mcp_x86_64"
   lipo -create -output "$out/cua" "$cua_arm64" "$cua_x86_64"
   chmod +x "$out/cua-mcp" "$out/cua"
-  lipo -verify_arch arm64 "$out/cua-mcp"
-  lipo -verify_arch x86_64 "$out/cua-mcp"
-  lipo -verify_arch arm64 "$out/cua"
-  lipo -verify_arch x86_64 "$out/cua"
+  lipo_has_arch "$out/cua-mcp" arm64
+  lipo_has_arch "$out/cua-mcp" x86_64
+  lipo_has_arch "$out/cua" arm64
+  lipo_has_arch "$out/cua" x86_64
   CUA_MCP="$out/cua-mcp"
   CUA="$out/cua"
 }
@@ -219,10 +233,10 @@ build_universal() {
     cp "$CUA_MCP" "$out/cua-mcp"
     cp "$CUA" "$out/cua"
     chmod +x "$out/cua-mcp" "$out/cua"
-    lipo -verify_arch arm64 "$out/cua-mcp"
-    lipo -verify_arch x86_64 "$out/cua-mcp"
-    lipo -verify_arch arm64 "$out/cua"
-    lipo -verify_arch x86_64 "$out/cua"
+    lipo_has_arch "$out/cua-mcp" arm64
+    lipo_has_arch "$out/cua-mcp" x86_64
+    lipo_has_arch "$out/cua" arm64
+    lipo_has_arch "$out/cua" x86_64
     CUA_MCP="$out/cua-mcp"
     CUA="$out/cua"
   else

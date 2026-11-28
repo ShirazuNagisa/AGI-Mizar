@@ -74,7 +74,13 @@ verify_universal_arch() {
     return 1
   }
   for arch in arm64 x86_64; do
-    lipo -verify_arch "$arch" "$path" >/dev/null
+    case " $(lipo -archs "$path" 2>/dev/null) " in
+      *" $arch "*) ;;
+      *)
+        echo "error: $path has no $arch slice" >&2
+        return 1
+        ;;
+    esac
   done
 }
 
