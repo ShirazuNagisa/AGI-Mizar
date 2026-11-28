@@ -165,8 +165,15 @@ jobs:
             crates/agi-app/resources/cua-mcp \
             crates/agi-app/resources/agi-cua-bridge
           do
+            sidecar_archs="$(lipo -archs "$sidecar")"
             for arch in arm64 x86_64; do
-              lipo -verify_arch "$arch" "$sidecar"
+              case " $sidecar_archs " in
+                *" $arch "*) ;;
+                *)
+                  echo "::error::$sidecar has no $arch slice (has: $sidecar_archs)"
+                  exit 1
+                  ;;
+              esac
             done
             codesign --force --options runtime --timestamp \
               --sign "$APPLE_SIGNING_IDENTITY" "$sidecar"
@@ -268,8 +275,15 @@ jobs:
               echo "::error::missing executable $binary"
               exit 1
             }
+            binary_archs="$(lipo -archs "$binary")"
             for arch in arm64 x86_64; do
-              lipo -verify_arch "$arch" "$binary"
+              case " $binary_archs " in
+                *" $arch "*) ;;
+                *)
+                  echo "::error::$binary has no $arch slice (has: $binary_archs)"
+                  exit 1
+                  ;;
+              esac
             done
           done
 

@@ -22,10 +22,20 @@ case "$MODE" in
     ./scripts/build.sh --universal
     CUA_MCP="build/universal/cua-mcp"
     CUA="build/universal/cua"
-    lipo -verify_arch arm64 "$CUA_MCP"
-    lipo -verify_arch x86_64 "$CUA_MCP"
-    lipo -verify_arch arm64 "$CUA"
-    lipo -verify_arch x86_64 "$CUA"
+    # `lipo -verify_arch <arch> <file>` is not accepted by every toolchain; see
+    # scripts/build.sh.
+    for binary in "$CUA_MCP" "$CUA"; do
+      archs="$(lipo -archs "$binary")"
+      for arch in arm64 x86_64; do
+        case " $archs " in
+          *" $arch "*) ;;
+          *)
+            echo "error: $binary has no $arch slice (has: $archs)" >&2
+            exit 1
+            ;;
+        esac
+      done
+    done
     ;;
   *)
     echo "usage: scripts/build-smoke.sh [--universal]" >&2
