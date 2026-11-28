@@ -63,7 +63,7 @@ export function DshPluginUpdateDialog({
     <div
       className={cn(
         'fixed inset-0 z-50 flex items-center justify-center px-6',
-        oled ? 'bg-bg' : 'bg-black/40',
+        oled ? 'bg-background' : 'bg-black/40',
       )}
       role="presentation"
       onClick={() => {
@@ -74,37 +74,37 @@ export function DshPluginUpdateDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="dsh-plugin-update-title"
-        className="mz-border w-full max-w-[440px] bg-bg p-5"
+        className="mz-border w-full max-w-[440px] bg-background p-5"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="text-[12px] tracking-[1px] text-muted">DSH 插件更新</div>
+        <div className="text-[12px] tracking-[1px] text-muted-foreground">DSH 插件更新</div>
         <h2 id="dsh-plugin-update-title" className="mt-1 text-[24px] leading-8">
           {installing ? '安装 dsh-mizar 插件' : 'dsh-mizar 有新版本'}
         </h2>
-        <p className="mt-2 text-[12px] leading-5 text-muted">
+        <p className="mt-2 text-[12px] leading-5 text-muted-foreground">
           本机 {installed} · npm 最新 {plugin.latest}。{installing ? '安装' : '更新'}会通过 DSH
           自己的插件命令完成；完成后需要重启 DeepSeek Harness 才会加载新版本。
         </p>
         {canUpdate ? null : (
-          <p className="mt-2 bg-ink px-2 py-1.5 text-[12px] leading-5 text-bg">
+          <p className="mt-2 bg-primary px-2 py-1.5 text-[12px] leading-5 text-primary-foreground">
             没有找到 dsh 命令行，无法一键安装。请确认 DeepSeek Harness 已安装，或按 DSH
             页面上的命令手动安装。
           </p>
         )}
         {done === null ? null : (
-          <p className="mt-3 bg-ink px-2 py-1.5 text-[12px] leading-5 text-bg">
+          <p className="mt-3 bg-primary px-2 py-1.5 text-[12px] leading-5 text-primary-foreground">
             已{installing ? '安装' : '更新'}到 {done}，重启 DeepSeek Harness 后生效。
           </p>
         )}
         {error === null ? null : (
-          <p className="mt-3 bg-ink px-2 py-1.5 text-[12px] leading-5 text-bg">{error}</p>
+          <p className="mt-3 bg-primary px-2 py-1.5 text-[12px] leading-5 text-primary-foreground">{error}</p>
         )}
         <div className="mt-4 flex justify-end gap-2">
           <Button size="sm" variant="ghost" onClick={onDismiss} disabled={busy}>
             {done === null ? '稍后' : '关闭'}
           </Button>
           {done === null && canUpdate ? (
-            <Button size="sm" variant="primary" onClick={() => void update()} disabled={busy}>
+            <Button size="sm" variant="default" onClick={() => void update()} disabled={busy}>
               {busy ? <Spinner /> : null}
               {busy ? (installing ? '正在安装…' : '正在更新…') : installing ? '现在安装' : '现在更新'}
             </Button>

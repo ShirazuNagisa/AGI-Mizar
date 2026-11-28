@@ -65,14 +65,14 @@ export function LoginPage({
         >
           {account === null ? (
             <form onSubmit={submit}>
-              <h2 className="text-[24px] font-semibold text-fg">登录后使用远程连接</h2>
-              <p className="mt-2 text-[12px] leading-6 text-muted">
+              <h2 className="text-[24px] font-semibold text-foreground">登录后使用远程连接</h2>
+              <p className="mt-2 text-[12px] leading-6 text-muted-foreground">
                 手机端需要与这台电脑登录同一个账户，才能看到它的设备并连上它。
                 未登录时，本地功能照常可用，只是不能远程访问。
               </p>
 
               <div className="mt-6 flex flex-col gap-2">
-                <label className="text-[12px] text-muted" htmlFor="account-identifier">
+                <label className="text-[12px] text-muted-foreground" htmlFor="account-identifier">
                   邮箱或用户名
                 </label>
                 <input
@@ -82,9 +82,9 @@ export function LoginPage({
                   autoComplete="username"
                   autoCapitalize="off"
                   spellCheck={false}
-                  className="h-9 mz-border bg-transparent px-3 text-[12px] text-fg outline-none"
+                  className="h-9 mz-border bg-transparent px-3 text-[12px] text-foreground outline-none"
                 />
-                <label className="mt-2 text-[12px] text-muted" htmlFor="account-password">
+                <label className="mt-2 text-[12px] text-muted-foreground" htmlFor="account-password">
                   密码
                 </label>
                 <input
@@ -93,22 +93,22 @@ export function LoginPage({
                   value={password}
                   onChange={(event) => setPassword(event.target.value)}
                   autoComplete="current-password"
-                  className="h-9 mz-border bg-transparent px-3 text-[12px] text-fg outline-none"
+                  className="h-9 mz-border bg-transparent px-3 text-[12px] text-foreground outline-none"
                 />
               </div>
 
               {error === null ? null : (
-                <p className="mt-3 bg-ink px-2 py-1 text-[12px] leading-5 text-bg">{error}</p>
+                <p className="mt-3 bg-primary px-2 py-1 text-[12px] leading-5 text-primary-foreground">{error}</p>
               )}
 
-              <p className="mt-3 text-[12px] text-muted">
+              <p className="mt-3 text-[12px] text-muted-foreground">
                 服务器连接：{serverConnected ? '已连接' : '未连接'}
               </p>
 
               <Button
                 className="mt-5"
                 type="submit"
-                variant="primary"
+                variant="default"
                 size="lg"
                 disabled={busy || identifier.trim() === '' || password === ''}
               >
@@ -116,10 +116,10 @@ export function LoginPage({
                 登录
               </Button>
 
-              <div className="my-5 flex items-center gap-3 text-[12px] text-muted">
-                <span className="h-px flex-1 bg-ink" />
+              <div className="my-5 flex items-center gap-3 text-[12px] text-muted-foreground">
+                <span className="h-px flex-1 bg-primary" />
                 或
-                <span className="h-px flex-1 bg-ink" />
+                <span className="h-px flex-1 bg-primary" />
               </div>
 
               <div className="flex flex-col gap-2">
@@ -152,7 +152,7 @@ export function LoginPage({
 
               {codeStarted !== null ? (
                 <div className="mt-4 mz-border p-4">
-                  <p className="text-[12px] leading-5 text-muted">
+                  <p className="text-[12px] leading-5 text-muted-foreground">
                     浏览器里完成 {codeStarted === 'apple' ? 'Apple' : 'GitHub'} 授权后，页面会给出一个
                     <code>MZ-XXXX-XXXX</code> 代码，粘贴到这里完成登录。
                   </p>
@@ -162,10 +162,10 @@ export function LoginPage({
                       onChange={(event) => setHandoff(event.target.value.toUpperCase())}
                       placeholder="MZ-XXXX-XXXX"
                       spellCheck={false}
-                      className="h-9 flex-1 mz-border bg-transparent px-3 text-[12px] tracking-wider text-fg outline-none"
+                      className="h-9 flex-1 mz-border bg-transparent px-3 text-[12px] tracking-wider text-foreground outline-none"
                     />
                     <Button
-                      variant="primary"
+                      variant="default"
                       disabled={busy || handoff.trim().length < 5}
                       onClick={() =>
                         void (codeStarted === 'apple' && onAppleExchange !== undefined
@@ -181,7 +181,7 @@ export function LoginPage({
             </form>
           ) : (
             <section>
-              <p className="text-[12px] text-muted">已登录</p>
+              <p className="text-[12px] text-muted-foreground">已登录</p>
               <div className="mt-3 flex flex-col divide-y divide-ink mz-border">
                 <Row label="账户" value={account.username} />
                 <Row label="邮箱" value={account.email ?? '—'} />
@@ -194,7 +194,7 @@ export function LoginPage({
                   }
                 />
               </div>
-              <p className="mt-3 text-[12px] leading-5 text-muted">
+              <p className="mt-3 text-[12px] leading-5 text-muted-foreground">
                 这台电脑已作为设备登录；同一账户下的设备见「设置 → 设备」。
               </p>
               <Button
@@ -221,8 +221,8 @@ function date(at: number): string {
 function Row({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center justify-between gap-6 px-4 py-3 text-[12px]">
-      <span className="shrink-0 text-muted">{label}</span>
-      <span className="selectable truncate text-fg">{value}</span>
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span className="selectable truncate text-foreground">{value}</span>
     </div>
   )
 }

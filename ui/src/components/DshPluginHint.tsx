@@ -50,14 +50,14 @@ export function DshPluginHint({
 
   return (
     <div className={cn('mz-border p-3', className)}>
-      <p className="text-[12px] leading-5 text-muted">
+      <p className="text-[12px] leading-5 text-muted-foreground">
         DSH 需要在 agent 中安装 dsh-mizar 插件（≥ {DSH_PLUGIN_VERSION}）。
       </p>
       <div className="mt-2 flex flex-wrap items-center gap-2">
         {kernel === undefined ? null : (
           <Button
             size="sm"
-            variant="primary"
+            variant="default"
             onClick={() => void install()}
             disabled={installing}
           >
@@ -70,14 +70,14 @@ export function DshPluginHint({
           {copied === 'done' ? '已复制' : '复制安装命令'}
         </Button>
         {copied === 'failed' ? (
-          <span className="bg-ink px-1.5 text-[12px] text-bg">复制失败，请手动选中下面的命令</span>
+          <span className="bg-primary px-1.5 text-[12px] text-primary-foreground">复制失败，请手动选中下面的命令</span>
         ) : null}
       </div>
-      <code className="selectable mt-2 block break-all mz-border px-2.5 py-1.5 text-[12px] leading-5 text-fg">
+      <code className="selectable mt-2 block break-all mz-border px-2.5 py-1.5 text-[12px] leading-5 text-foreground">
         {DSH_PLUGIN_COMMAND}
       </code>
       {result === null ? null : (
-        <p className="mt-2 text-[12px] leading-5 text-fg" aria-live="polite">
+        <p className="mt-2 text-[12px] leading-5 text-foreground" aria-live="polite">
           {result}
         </p>
       )}

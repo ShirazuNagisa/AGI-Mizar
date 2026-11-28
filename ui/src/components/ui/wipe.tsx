@@ -31,11 +31,11 @@ interface LayerProps {
 export function WipeLayers({ tone = 'fill', contentClassName, children }: LayerProps) {
   return (
     <>
-      <span aria-hidden className={cn('wipe-layer', tone === 'fill' ? 'bg-ink' : 'bg-bg')} />
+      <span aria-hidden className={cn('wipe-layer', tone === 'fill' ? 'bg-primary' : 'bg-background')} />
       <span className={cn('wipe-content', contentClassName)}>{children}</span>
       <span
         aria-hidden
-        className={cn('wipe-overlay', contentClassName, tone === 'fill' ? 'text-bg' : 'text-ink')}
+        className={cn('wipe-overlay', contentClassName, tone === 'fill' ? 'text-primary-foreground' : 'text-primary')}
       >
         {children}
       </span>
@@ -70,7 +70,7 @@ export function WipeButton({
     return (
       <button
         type={type}
-        className={cn('rounded-lg outline-none transition-colors hover:bg-surface-2', className)}
+        className={cn('rounded-lg outline-none transition-colors hover:bg-muted', className)}
         {...props}
       >
         <span className={cn('flex items-center', contentClassName)}>{children}</span>

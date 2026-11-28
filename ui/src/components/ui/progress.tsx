@@ -1,43 +1,30 @@
-import { cn } from '../../lib/utils'
-import { useIsOled } from '../../lib/oled'
+"use client"
 
-interface ProgressProps {
- /** 0–100; values outside the range are clamped. */
- value: number
- label: string
- className?: string
-}
+import * as React from "react"
+import { cn } from "@/lib/utils"
+import { Progress as ProgressPrimitive } from "radix-ui"
 
-/**
- * One bar, no library.
- *
- * Models are a gigabyte, so the number is what tells the truth; the bar is the
- * shape of it. `aria-valuenow` carries the same number for anything that is not
- * looking at pixels.
- *
- * 1-bit: an outlined trough with a solid fill. Width is the only thing that
- * animates — colour transitions would invent intermediate shades.
- */
-export function Progress({ value, label, className }: ProgressProps) {
- const oled = useIsOled()
- const percent = Math.max(0, Math.min(100, Math.round(value)))
- return (
-    <div
-      role="progressbar"
-      aria-label={label}
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={percent}
+function Progress({
+  className,
+  value,
+  ...props
+}: React.ComponentProps<typeof ProgressPrimitive.Root>) {
+  return (
+    <ProgressPrimitive.Root
+      data-slot="progress"
       className={cn(
-        'h-2 w-full overflow-hidden',
-        oled ? 'mz-border' : 'rounded-full bg-surface-2',
-        className,
+        "relative h-2 w-full overflow-hidden rounded-full bg-primary/20",
+        className
       )}
+      {...props}
     >
-      <div
-        className={cn('h-full transition-[width] duration-150', oled ? 'bg-ink' : 'rounded-full bg-accent')}
-        style={{ width: `${percent}%` }}
+      <ProgressPrimitive.Indicator
+        data-slot="progress-indicator"
+        className="h-full w-full flex-1 bg-primary transition-transform duration-(--duration-snappy) ease-(--ease-snappy)"
+        style={{ transform: `translateX(-${100 - (value || 0)}%)` }}
       />
-    </div>
- )
+    </ProgressPrimitive.Root>
+  )
 }
+
+export { Progress }

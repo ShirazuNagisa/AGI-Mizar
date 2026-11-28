@@ -32,10 +32,10 @@ function Lamp({ state, label }: { state: 'on' | 'off' | 'absent'; label?: string
     // the dot stays visible instead of becoming a white spot on white.
     const tone =
       state === 'on'
-        ? 'bg-fg'
+        ? 'bg-foreground'
         : state === 'off'
-          ? 'border border-fg bg-transparent'
-          : 'border border-fg/40 bg-transparent'
+          ? 'border border-foreground bg-transparent'
+          : 'border border-foreground/40 bg-transparent'
     return <span role="img" aria-label={label} title={label} className={cn('size-2 shrink-0 rounded-full', tone)} />
   }
   if (state === 'on') {
@@ -122,8 +122,8 @@ export function Sidebar({
   return (
     <aside
       className={cn(
-        'flex h-full w-[240px] shrink-0 flex-col border-r bg-bg',
-        oled ? 'border-ink' : 'border-border',
+        'flex h-full w-[240px] shrink-0 flex-col border-r bg-background',
+        oled ? 'border-primary' : 'border-border',
       )}
     >
       {/* The window draws its own chrome: the first row is the drag strip. On
@@ -157,7 +157,7 @@ export function Sidebar({
           <span
             className={cn(
               'shrink-0 text-[10px] leading-none tracking-[0.5px]',
-              serverConnected ? 'text-fg' : 'text-muted',
+              serverConnected ? 'text-foreground' : 'text-muted-foreground',
             )}
           >
             {serverConnected ? '已连接' : '未连接'}
@@ -182,7 +182,7 @@ export function Sidebar({
             <WipeButton
               key={tab.id}
               onClick={() => onNavigate({ kind: 'agent', tab: tab.id })}
-              className={cn('flex h-9 items-center text-left', active && 'bg-ink text-bg')}
+              className={cn('flex h-9 items-center text-left', active && 'bg-primary text-primary-foreground')}
               contentClassName={ROW_LABEL}
             >
               <AgentMark tab={tab} />
@@ -191,7 +191,7 @@ export function Sidebar({
                 <span
                   className={cn(
                     'shrink-0 text-[9px] leading-none',
-                    active ? 'text-bg/70' : 'text-muted',
+                    active ? 'text-primary-foreground/70' : 'text-muted-foreground',
                   )}
                 >
                   （实验性）
@@ -210,7 +210,7 @@ export function Sidebar({
           onClick={() => onNavigate({ kind: 'toolbox' })}
           className={cn(
             'flex h-9 items-center text-left text-[12px]',
-            inToolbox(page) && 'bg-ink text-bg',
+            inToolbox(page) && 'bg-primary text-primary-foreground',
           )}
           contentClassName={ROW_LABEL}
         >
@@ -222,7 +222,7 @@ export function Sidebar({
           onClick={() => onNavigate({ kind: 'settings' })}
           className={cn(
             'flex h-9 items-center text-left text-[12px]',
-            page.kind === 'settings' && 'bg-ink text-bg',
+            page.kind === 'settings' && 'bg-primary text-primary-foreground',
           )}
           contentClassName={ROW_LABEL}
         >
@@ -235,7 +235,7 @@ export function Sidebar({
         <WipeButton
           onClick={() => void rerunGuide()}
           disabled={rerunning}
-          className="flex h-8 items-center text-left text-[11px] text-muted"
+          className="flex h-8 items-center text-left text-[11px] text-muted-foreground"
           contentClassName={cn(ROW_LABEL, 'gap-2')}
         >
           <span className="flex-1">{rerunning ? '正在重新进入…' : '重新运行新手引导'}</span>

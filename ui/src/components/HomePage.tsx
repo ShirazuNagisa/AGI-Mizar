@@ -48,7 +48,7 @@ export function HomePage({ overview, loading, error }: HomePageProps) {
               className={cn(
                 'flex h-7 items-stretch mz-border text-[12px]',
                 index === 0 ? '' : '-ml-px',
-                range === entry.id && 'bg-ink text-bg',
+                range === entry.id && 'bg-primary text-primary-foreground',
               )}
               contentClassName="flex items-center justify-center px-2.5"
             >
@@ -68,7 +68,7 @@ export function HomePage({ overview, loading, error }: HomePageProps) {
                 className={cn(
                   'flex h-7 items-stretch mz-border text-[12px]',
                   index === 0 ? '' : '-ml-px',
-                  tab === entry.id && 'bg-ink text-bg',
+                  tab === entry.id && 'bg-primary text-primary-foreground',
                 )}
                 contentClassName="flex items-center justify-center px-3"
               >
@@ -131,7 +131,7 @@ function Metric({
         className={cn(
           'mt-1 truncate text-[24px] leading-8 tabular',
           text && 'tracking-[-0.5px]',
-          loading && value === '—' && 'text-muted',
+          loading && value === '—' && 'text-muted-foreground',
         )}
       >
         {value}
@@ -215,11 +215,11 @@ function heatClass(level: number, oled: boolean): string {
     // The classic window has shades to spend: the same four steps in the accent
     // colour, on a quiet empty cell.
     return (
-      ['bg-surface-2', 'bg-accent/20', 'bg-accent/45', 'bg-accent/70', 'bg-accent'][level] ??
-      'bg-surface-2'
+      ['bg-muted', 'bg-primary/20', 'bg-primary/45', 'bg-primary/70', 'bg-primary'][level] ??
+      'bg-muted'
     )
   }
-  return ['dither-dot', 'dither-25', 'dither-50', 'dither-75', 'bg-ink'][level] ?? 'dither-dot'
+  return ['dither-dot', 'dither-25', 'dither-50', 'dither-75', 'bg-primary'][level] ?? 'dither-dot'
 }
 
 /** Models, ranked by how much of the conversation they carried. */
@@ -259,7 +259,7 @@ function ModelTable({
             </span>
             <span className="h-2 mz-border">
               <span
-                className="block h-full bg-ink"
+                className="block h-full bg-primary"
                 style={{ width: `${Math.max(2, (model.messages / top) * 100)}%` }}
               />
             </span>

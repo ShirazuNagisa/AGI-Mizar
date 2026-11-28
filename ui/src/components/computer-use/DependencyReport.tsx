@@ -52,14 +52,14 @@ export function DependencyReport({
 
   if (error !== null) {
     return (
-      <p className="border border-border px-2.5 py-1.5 text-[12px] leading-5 text-fg" role="alert">
+      <p className="border border-border px-2.5 py-1.5 text-[12px] leading-5 text-foreground" role="alert">
         依赖检查没有完成：{error}
       </p>
     )
   }
   if (report === null) {
     return (
-      <p className="text-[12px] leading-5 text-muted" role="status" aria-live="polite">
+      <p className="text-[12px] leading-5 text-muted-foreground" role="status" aria-live="polite">
         {checking ? '正在读取组件和权限状态…' : '还没有检查结果。'}
       </p>
     )
@@ -79,9 +79,9 @@ export function DependencyReport({
             </span>
             <span className="flex min-w-0 flex-col gap-0.5">
               <span className="text-[12px]">{item.label}</span>
-              <span className="break-words text-[11px] leading-4 text-muted">{item.detail}</span>
+              <span className="break-words text-[11px] leading-4 text-muted-foreground">{item.detail}</span>
               {item.fix === null ? null : (
-                <span className="text-[11px] leading-4 text-muted">修复：{item.fix}</span>
+                <span className="text-[11px] leading-4 text-muted-foreground">修复：{item.fix}</span>
               )}
             </span>
           </li>
@@ -97,7 +97,7 @@ export function DependencyReport({
         </ul>
       )}
       {report.hint === null ? null : (
-        <p className="text-[11px] leading-5 text-muted">{report.hint}</p>
+        <p className="text-[11px] leading-5 text-muted-foreground">{report.hint}</p>
       )}
       {needsPane.length === 0 ? null : (
         <div className="flex flex-wrap gap-2">

@@ -33,7 +33,7 @@ function ownerLabel(value: { clientId: string; sessionId: string } | null): stri
 function KeyValue({ label, value }: { label: string; value: string }) {
   return (
     <>
-      <dt className="text-muted">{label}</dt>
+      <dt className="text-muted-foreground">{label}</dt>
       <dd className="min-w-0 break-all">{value}</dd>
     </>
   )
@@ -167,7 +167,7 @@ export function ComputerUseControlPanel({
                   ? `Broker ${phaseLabel(view.phase)}`
                   : 'Broker 未运行'}
             </p>
-            <p className="mt-1 break-words text-[11px] leading-5 text-muted">
+            <p className="mt-1 break-words text-[11px] leading-5 text-muted-foreground">
               {failure ?? view?.status.detail ?? '选择并读取 DSH profile 后显示控制状态。'}
             </p>
           </div>
@@ -183,7 +183,7 @@ export function ComputerUseControlPanel({
         </div>
 
         {unavailable === null ? null : (
-          <p className="border border-border px-2.5 py-1.5 text-[11px] leading-5 text-fg">
+          <p className="border border-border px-2.5 py-1.5 text-[11px] leading-5 text-foreground">
             {unavailable}
           </p>
         )}
@@ -245,9 +245,9 @@ export function ComputerUseControlPanel({
         </div>
 
         <section className="mz-divide-t pt-3">
-          <h3 className="text-[11px] text-muted">Client / Session</h3>
+          <h3 className="text-[11px] text-muted-foreground">Client / Session</h3>
           {sessions.length === 0 ? (
-            <p className="mt-1 text-[11px] leading-5 text-muted">
+            <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
               {view === null ? '尚未读取' : 'broker 当前没有已注册会话'}
             </p>
           ) : (
@@ -258,7 +258,7 @@ export function ComputerUseControlPanel({
                   className="mz-divide-t flex flex-wrap justify-between gap-x-3 gap-y-0.5 py-1.5 font-mono text-[11px]"
                 >
                   <span className="min-w-0 break-all">{session.key.clientId}</span>
-                  <span className="min-w-0 break-all text-muted">{session.key.sessionId}</span>
+                  <span className="min-w-0 break-all text-muted-foreground">{session.key.sessionId}</span>
                 </li>
               ))}
             </ul>
@@ -267,13 +267,13 @@ export function ComputerUseControlPanel({
 
         <section className="mz-divide-t pt-3">
           <div className="flex items-center justify-between gap-3">
-            <h3 className="text-[11px] text-muted">待审批摘要</h3>
-            <span className="text-[11px] text-muted">
+            <h3 className="text-[11px] text-muted-foreground">待审批摘要</h3>
+            <span className="text-[11px] text-muted-foreground">
               {view?.snapshot?.approvalCount ?? 0} 项
             </span>
           </div>
           {pending.length === 0 ? (
-            <p className="mt-1 text-[11px] leading-5 text-muted">
+            <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
               {view === null ? '尚未读取' : 'broker 当前没有待审批请求'}
             </p>
           ) : (
@@ -292,8 +292,8 @@ export function ComputerUseControlPanel({
 
         <section className="mz-divide-t pt-3">
           <div className="flex items-center justify-between gap-3">
-            <h3 className="text-[11px] text-muted">审计尾部</h3>
-            <span className="text-[11px] text-muted">
+            <h3 className="text-[11px] text-muted-foreground">审计尾部</h3>
+            <span className="text-[11px] text-muted-foreground">
               {view?.auditTail?.persistent ? '持久化' : '未启用'}
             </span>
           </div>
@@ -303,7 +303,7 @@ export function ComputerUseControlPanel({
             </p>
           )}
           {audit.length === 0 ? (
-            <p className="mt-1 text-[11px] leading-5 text-muted">
+            <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
               {view === null ? '尚未读取' : '没有可显示的审计记录'}
             </p>
           ) : (
@@ -314,7 +314,7 @@ export function ComputerUseControlPanel({
                   className="mz-divide-t flex flex-wrap justify-between gap-x-3 gap-y-0.5 py-1.5 text-[11px] leading-5"
                 >
                   <span className="min-w-0 break-words">{auditSummary(record)}</span>
-                  <span className="shrink-0 font-mono text-muted">
+                  <span className="shrink-0 font-mono text-muted-foreground">
                     {timestampLabel(record.timestampUnixMs)}
                   </span>
                 </li>
@@ -322,14 +322,14 @@ export function ComputerUseControlPanel({
             </ol>
           )}
           {audit.length > VISIBLE_AUDIT_ROWS ? (
-            <p className="mt-1 text-[11px] text-muted">
+            <p className="mt-1 text-[11px] text-muted-foreground">
               另有 {audit.length - VISIBLE_AUDIT_ROWS} 条返回但未展开
             </p>
           ) : null}
         </section>
 
         {error === null ? null : (
-          <p className="bg-ink px-3 py-1.5 text-[12px] leading-5 text-bg" role="alert">
+          <p className="bg-primary px-3 py-1.5 text-[12px] leading-5 text-primary-foreground" role="alert">
             {error}
           </p>
         )}

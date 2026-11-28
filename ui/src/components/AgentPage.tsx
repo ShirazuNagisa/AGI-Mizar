@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type {
   Balance,
   DependencyReport,
@@ -17,7 +17,9 @@ import { Toolbar } from './Toolbar'
 import { DshPluginHint } from './DshPluginHint'
 import { ENGINE_MARKS, Spinner } from '../icons'
 import { cn, failureMessage } from '../lib/utils'
+import { computerUseDshDesktopAvailable } from '../lib/computer-use-desktop'
 import { isWindows } from '../platform'
+import { ComputerUsePipHost } from './computer-use/ComputerUsePip'
 
 interface AgentPageProps {
   tab: AgentTab
@@ -161,16 +163,16 @@ export function AgentPage({ tab, status, kernel, plugin, sessions, onReconnect }
         />
         <div className="flex flex-1 items-center justify-center overflow-y-auto px-8 py-10">
           <div className="w-full max-w-[440px] text-center">
-            <Mark size={26} className="mx-auto text-muted" />
+            <Mark size={26} className="mx-auto text-muted-foreground" />
             {installed ? (
               <>
-                <h2 className="mt-4 text-[12px] font-semibold text-fg">尚未配置该 Agent</h2>
-                <p className="mt-2 text-[12px] leading-5 text-muted">
+                <h2 className="mt-4 text-[12px] font-semibold text-foreground">尚未配置该 Agent</h2>
+                <p className="mt-2 text-[12px] leading-5 text-muted-foreground">
                   {name} 已经装在这台电脑上，但还没有在这里启用。启用后它的会话才会出现在左侧。
                 </p>
                 <div className="mt-5 flex items-center justify-center gap-2">
                   <Button
-                    variant="primary"
+                    variant="default"
                     onClick={() => void configure()}
                     disabled={busy}
                   >
@@ -187,7 +189,7 @@ export function AgentPage({ tab, status, kernel, plugin, sessions, onReconnect }
                   </Button>
                 </div>
                 {depsNote === null ? null : (
-                  <p className="mt-3 text-[12px] leading-5 text-muted">{depsNote}</p>
+                  <p className="mt-3 text-[12px] leading-5 text-muted-foreground">{depsNote}</p>
                 )}
                 {engine === 'dsh' ? (
                   <DshPluginHint className="mt-4 text-left" kernel={kernel} />
@@ -195,16 +197,16 @@ export function AgentPage({ tab, status, kernel, plugin, sessions, onReconnect }
               </>
             ) : (
               <>
-                <h2 className="mt-4 text-[12px] font-semibold text-fg">本机未检测到该 Agent</h2>
-                <p className="mt-2 text-[12px] leading-5 text-muted">
+                <h2 className="mt-4 text-[12px] font-semibold text-foreground">本机未检测到该 Agent</h2>
+                <p className="mt-2 text-[12px] leading-5 text-muted-foreground">
                   {ENGINE_INSTALL_HINTS[engine]}
                 </p>
-                <p className="mt-1 text-[12px] leading-5 text-muted">
+                <p className="mt-1 text-[12px] leading-5 text-muted-foreground">
                   装好后回到这里点「重新检测」，不用重启应用。
                 </p>
                 <Button
                   className="mt-5"
-                  variant="primary"
+                  variant="default"
                   onClick={() => void rescan()}
                   disabled={busy}
                 >
@@ -214,7 +216,7 @@ export function AgentPage({ tab, status, kernel, plugin, sessions, onReconnect }
               </>
             )}
             {note === null ? null : (
-              <p className="mt-3 text-[12px] leading-5 text-muted">{note}</p>
+              <p className="mt-3 text-[12px] leading-5 text-muted-foreground">{note}</p>
             )}
           </div>
         </div>
@@ -226,12 +228,12 @@ export function AgentPage({ tab, status, kernel, plugin, sessions, onReconnect }
     <div className="flex h-full min-w-0 flex-1 flex-col">
       <Toolbar title={name} badge={<StatusLamp engaged={engaged} installed={installed} />}>
         {engine === 'dsh' ? (
-          <Button size="sm" onClick={() => void run('已重新检查连接')} disabled={busy}>
+          <Button size="sm" onClick={() => void run('已重新检查连接')} disabled={busy} variant="outline">
             {busy ? <Spinner /> : null}
             重新连接
           </Button>
         ) : (
-          <Button size="sm" onClick={() => void rescan()} disabled={busy}>
+          <Button size="sm" onClick={() => void rescan()} disabled={busy} variant="outline">
             {busy ? <Spinner /> : null}
             重新检测
           </Button>
@@ -240,7 +242,7 @@ export function AgentPage({ tab, status, kernel, plugin, sessions, onReconnect }
 
       <div className="flex-1 overflow-y-auto">
         <div className="mx-auto w-full max-w-[720px] px-8 py-6">
-          {note === null ? null : <p className="mb-4 text-[12px] text-muted">{note}</p>}
+          {note === null ? null : <p className="mb-4 text-[12px] text-muted-foreground">{note}</p>}
 
           <DependencySection
             kernel={kernel}
@@ -257,7 +259,7 @@ export function AgentPage({ tab, status, kernel, plugin, sessions, onReconnect }
           {engine === 'dsh' ? (
             <section>
               <h2 className="flex items-center gap-2 text-[12px] tracking-[1px]">
-                <span className="h-0.5 w-3 shrink-0 bg-ink" aria-hidden />
+                <span className="h-0.5 w-3 shrink-0 bg-primary" aria-hidden />
                 账户余额
               </h2>
               <div className="mt-2 mz-border px-4 py-3">
@@ -266,7 +268,7 @@ export function AgentPage({ tab, status, kernel, plugin, sessions, onReconnect }
             </section>
           ) : (
             <section>
-              <p className="text-[12px] leading-6 text-muted">
+              <p className="text-[12px] leading-6 text-muted-foreground">
                 {surface === 'gui'
                   ? guiSurfaceCopy(name)
                   : `${name} 在本机以命令行工具运行，模型与权限由它自己的配置文件管理。上方的「连接依赖」会检查它是否仍可用；装好或修好后可以点「重新检测」。`}
@@ -362,10 +364,10 @@ function RecentSessions({
   return (
     <section className="mb-6">
       <h2 className="flex items-center gap-2 text-[12px] tracking-[1px]">
-        <span className="h-0.5 w-3 shrink-0 bg-ink" aria-hidden />
+        <span className="h-0.5 w-3 shrink-0 bg-primary" aria-hidden />
         最近会话
         {tab.surface === null ? null : (
-          <span className="border border-fg/30 px-1.5 py-0.5 text-[9px] font-normal tracking-normal text-muted">
+          <span className="border border-foreground/30 px-1.5 py-0.5 text-[9px] font-normal tracking-normal text-muted-foreground">
             {tab.surface === 'gui' ? 'GUI' : 'CLI'}
           </span>
         )}
@@ -386,28 +388,28 @@ function RecentSessions({
                 <span
                   className={cn(
                     'mt-[7px] size-2 shrink-0',
-                    session.running ? 'bg-fg' : 'border border-fg/50',
+                    session.running ? 'bg-foreground' : 'border border-foreground/50',
                   )}
                   aria-hidden
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
-                    <span className="min-w-0 truncate text-fg">
+                    <span className="min-w-0 truncate text-foreground">
                       {session.title?.trim() || '未命名会话'}
                     </span>
                     {source === null ? null : (
-                      <span className="shrink-0 border border-fg/30 px-1.5 py-0.5 text-[10px] leading-none text-muted">
+                      <span className="shrink-0 border border-foreground/30 px-1.5 py-0.5 text-[10px] leading-none text-muted-foreground">
                         {source}
                       </span>
                     )}
                     {readOnly ? (
-                      <span className="shrink-0 text-[10px] text-muted">只读</span>
+                      <span className="shrink-0 text-[10px] text-muted-foreground">只读</span>
                     ) : (
                       <>
                         {engine === 'codex' ? (
                           <button
                             type="button"
-                            className="ml-auto shrink-0 text-[10px] text-muted underline-offset-2 hover:text-fg hover:underline"
+                            className="ml-auto shrink-0 text-[10px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
                             disabled={forking !== null}
                             onClick={() => void fork(session)}
                           >
@@ -417,7 +419,7 @@ function RecentSessions({
                         <button
                           type="button"
                           className={cn(
-                            'shrink-0 text-[10px] text-muted underline-offset-2 hover:text-fg hover:underline',
+                            'shrink-0 text-[10px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline',
                             engine === 'codex' ? '' : 'ml-auto',
                           )}
                           onClick={() => {
@@ -431,7 +433,7 @@ function RecentSessions({
                       </>
                     )}
                   </div>
-                  <div className="mt-0.5 flex min-w-0 items-center gap-2 text-[10px] text-muted">
+                  <div className="mt-0.5 flex min-w-0 items-center gap-2 text-[10px] text-muted-foreground">
                     {cwd === null ? null : <span className="truncate">{cwd}</span>}
                     {session.model === null ? null : (
                       <span className="truncate">{session.model}</span>
@@ -454,23 +456,22 @@ function RecentSessions({
                       if (event.key === 'Escape') setOpen(null)
                     }}
                     placeholder={session.running ? '追加消息…' : '发消息…'}
-                    className="min-w-0 flex-1 border border-fg/20 bg-transparent px-2 py-1 text-[12px] text-fg outline-none focus:border-fg/50"
+                    className="min-w-0 flex-1 border border-foreground/20 bg-transparent px-2 py-1 text-[12px] text-foreground outline-none focus:border-foreground/50"
                   />
                   <Button
                     type="button"
                     size="sm"
                     disabled={sending || draft.trim() === ''}
-                    onClick={() => void send(session)}
-                  >
+                    onClick={() => void send(session)} variant="outline">
                     {sending ? '发送中' : '发送'}
                   </Button>
                 </div>
               ) : null}
               {forkNote !== null && forking === null ? (
-                <p className="mt-1 text-[10px] leading-5 text-muted">{forkNote}</p>
+                <p className="mt-1 text-[10px] leading-5 text-muted-foreground">{forkNote}</p>
               ) : null}
               {error !== null && open === session.key ? (
-                <p className="mt-1 text-[10px] leading-5 text-muted">{error}</p>
+                <p className="mt-1 text-[10px] leading-5 text-muted-foreground">{error}</p>
               ) : null}
             </div>
           )
@@ -528,29 +529,29 @@ function SessionMessages({ kernel, session }: { kernel: Kernel; session: string 
   }, [kernel, session])
 
   if (error !== null) {
-    return <p className="mt-2 text-[10px] leading-5 text-muted">{error}</p>
+    return <p className="mt-2 text-[10px] leading-5 text-muted-foreground">{error}</p>
   }
   if (rows === null) {
-    return <p className="mt-2 text-[10px] leading-5 text-muted">读取中…</p>
+    return <p className="mt-2 text-[10px] leading-5 text-muted-foreground">读取中…</p>
   }
   const visible = rows
     .filter((row) => row.text !== null && row.text.trim() !== '')
     .slice(-20)
   if (visible.length === 0) {
-    return <p className="mt-2 text-[10px] leading-5 text-muted">还没有可显示的消息。</p>
+    return <p className="mt-2 text-[10px] leading-5 text-muted-foreground">还没有可显示的消息。</p>
   }
   return (
-    <div className="mt-2 max-h-56 overflow-y-auto border border-fg/10 px-2 py-1.5">
+    <div className="mt-2 max-h-56 overflow-y-auto border border-foreground/10 px-2 py-1.5">
       {visible.map((row) => (
         <div key={row.seq} className="py-1 text-[11px] leading-5">
-          <span className="mr-2 shrink-0 text-[9px] uppercase tracking-[1px] text-muted">
+          <span className="mr-2 shrink-0 text-[9px] uppercase tracking-[1px] text-muted-foreground">
             {row.kind === 'user_message'
               ? '你'
               : row.kind === 'assistant_message'
                 ? 'Agent'
                 : '记录'}
           </span>
-          <span className="whitespace-pre-wrap text-fg/90">{row.text}</span>
+          <span className="whitespace-pre-wrap text-foreground/90">{row.text}</span>
         </div>
       ))}
     </div>
@@ -631,10 +632,10 @@ function DependencySection({
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           <h2 className="flex items-center gap-2 text-[12px] tracking-[1px]">
-            <span className="h-0.5 w-3 shrink-0 bg-ink" aria-hidden />
+            <span className="h-0.5 w-3 shrink-0 bg-primary" aria-hidden />
             连接依赖
           </h2>
-          <p className="mt-1 text-[12px] leading-5 text-muted">
+          <p className="mt-1 text-[12px] leading-5 text-muted-foreground">
             一键检查缺失或过旧的依赖，并自动安装、更新或重新连接。
           </p>
         </div>
@@ -652,14 +653,14 @@ function DependencySection({
 
       <div className="mt-2 mz-border">
         {report === null ? (
-          <p className="px-4 py-3 text-[12px] text-muted">
+          <p className="px-4 py-3 text-[12px] text-muted-foreground">
             {error ?? '正在读取依赖…'}
           </p>
         ) : (
           <>
             <div className="flex items-center gap-2 px-4 py-2.5">
-              <span className={cn('size-2 shrink-0', report.ok ? 'bg-ink' : 'mz-border')} />
-              <span className="text-[12px] text-fg">{report.summary}</span>
+              <span className={cn('size-2 shrink-0', report.ok ? 'bg-primary' : 'mz-border')} />
+              <span className="text-[12px] text-foreground">{report.summary}</span>
             </div>
             <div className="mz-divide-t flex flex-col gap-1.5 px-4 py-2.5">
               {report.items.map((item) => (
@@ -668,39 +669,39 @@ function DependencySection({
                     className={cn(
                       'mt-[7px] size-2 shrink-0',
                       item.status === 'ok'
-                        ? 'bg-ink'
+                        ? 'bg-primary'
                         : item.status === 'outdated'
-                          ? 'bg-ink dither-50'
+                          ? 'bg-primary dither-50'
                           : 'mz-border',
                     )}
                     aria-hidden
                   />
                   <span className="min-w-0">
-                    <span className="text-fg">{item.label}</span>
-                    <span className="text-muted"> · {item.detail}</span>
+                    <span className="text-foreground">{item.label}</span>
+                    <span className="text-muted-foreground"> · {item.detail}</span>
                     {item.fix === null || item.status === 'ok' ? null : (
-                      <span className="text-muted">（会：{item.fix}）</span>
+                      <span className="text-muted-foreground">（会：{item.fix}）</span>
                     )}
                   </span>
                 </div>
               ))}
             </div>
             {report.changed.length === 0 ? null : (
-              <div className="mz-divide-t flex flex-col gap-1 bg-ink px-4 py-2 text-[12px] leading-5 text-bg">
+              <div className="mz-divide-t flex flex-col gap-1 bg-primary px-4 py-2 text-[12px] leading-5 text-primary-foreground">
                 {report.changed.map((line) => (
                   <p key={line}>{line}</p>
                 ))}
               </div>
             )}
             {report.error === null ? null : (
-              <p className="mz-divide-t bg-ink px-4 py-2 text-[12px] leading-5 text-bg">
+              <p className="mz-divide-t bg-primary px-4 py-2 text-[12px] leading-5 text-primary-foreground">
                 {report.error}
               </p>
             )}
           </>
         )}
         {report !== null && error !== null ? (
-          <p className="mz-divide-t bg-ink px-4 py-2 text-[12px] leading-5 text-bg">{error}</p>
+          <p className="mz-divide-t bg-primary px-4 py-2 text-[12px] leading-5 text-primary-foreground">{error}</p>
         ) : null}
       </div>
     </section>
@@ -756,23 +757,23 @@ function PluginSection({ kernel, plugin }: { kernel: Kernel; plugin: DshPluginVi
   return (
     <section className="mb-6">
       <h2 className="flex items-center gap-2 text-[12px] tracking-[1px]">
-        <span className="h-0.5 w-3 shrink-0 bg-ink" aria-hidden />
+        <span className="h-0.5 w-3 shrink-0 bg-primary" aria-hidden />
         插件更新
       </h2>
       <div className="mt-2 mz-border">
         <div className="flex items-start justify-between gap-4 px-4 py-3">
           <div className="min-w-0">
-            <div className="text-[12px] text-fg">dsh-mizar</div>
-            <p className="mt-0.5 text-[12px] leading-5 text-muted">{line}</p>
+            <div className="text-[12px] text-foreground">dsh-mizar</div>
+            <p className="mt-0.5 text-[12px] leading-5 text-muted-foreground">{line}</p>
             {note === null ? null : (
-              <p className="mt-1 text-[12px] leading-5 text-fg">{note}</p>
+              <p className="mt-1 text-[12px] leading-5 text-foreground">{note}</p>
             )}
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {canUpdate ? (
               <Button
                 size="sm"
-                variant="primary"
+                variant="default"
                 onClick={() => void update()}
                 disabled={busy !== null}
               >
@@ -812,11 +813,11 @@ function pluginLine(view: DshPluginView | null): string {
 
 function StatusLamp({ engaged, installed }: { engaged: boolean; installed: boolean }) {
   return (
-    <span className="flex items-center gap-1.5 text-[12px] text-muted">
+    <span className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
       <span
         className={cn(
           'size-2',
-          engaged ? 'bg-fg' : installed ? 'border border-fg' : 'border border-fg/40',
+          engaged ? 'bg-foreground' : installed ? 'border border-foreground' : 'border border-foreground/40',
         )}
       />
       {engaged ? '已连接' : installed ? '未连接' : '未安装'}
@@ -826,22 +827,22 @@ function StatusLamp({ engaged, installed }: { engaged: boolean; installed: boole
 
 function BalanceRows({ balance, connected }: { balance: Balance | null; connected: boolean }) {
   if (!connected) {
-    return <p className="text-[12px] text-muted">连接后读取</p>
+    return <p className="text-[12px] text-muted-foreground">连接后读取</p>
   }
   if (balance === null) {
-    return <p className="text-[12px] text-muted">正在读取…</p>
+    return <p className="text-[12px] text-muted-foreground">正在读取…</p>
   }
   switch (balance.status) {
     case 'ready':
       return (
         <div className="flex flex-col gap-2">
           {balance.wallets.length === 0 ? (
-            <p className="text-[12px] text-muted">余额为空</p>
+            <p className="text-[12px] text-muted-foreground">余额为空</p>
           ) : (
             balance.wallets.map((wallet) => (
               <div key={wallet.currency} className="flex items-baseline justify-between">
-                <span className="text-[12px] text-muted">{wallet.currency}</span>
-                <span className="text-[24px] font-semibold text-fg tabular">
+                <span className="text-[12px] text-muted-foreground">{wallet.currency}</span>
+                <span className="text-[24px] font-semibold text-foreground tabular">
                   {formatAmount(wallet.amount)}
                 </span>
               </div>
@@ -850,10 +851,10 @@ function BalanceRows({ balance, connected }: { balance: Balance | null; connecte
         </div>
       )
     case 'signed_out':
-      return <p className="text-[12px] text-muted">需要先在 DSH 中登录账户</p>
+      return <p className="text-[12px] text-muted-foreground">需要先在 DSH 中登录账户</p>
     case 'unsupported':
-      return <p className="text-[12px] text-muted">DSH 没有提供余额</p>
+      return <p className="text-[12px] text-muted-foreground">DSH 没有提供余额</p>
     default:
-      return <p className="text-[12px] text-muted">余额暂时读不到</p>
+      return <p className="text-[12px] text-muted-foreground">余额暂时读不到</p>
   }
 }

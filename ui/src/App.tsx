@@ -612,7 +612,7 @@ export function App() {
 
   return (
     <OledScope oled={theme === 'oled'}>
-    <div className="flex h-full w-full overflow-hidden bg-bg text-fg">
+    <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
       <WindowControls />
       <WindowResizeHandles />
       <Sidebar
@@ -631,7 +631,7 @@ export function App() {
           // page-drawn caption. Reserving the same 144px as the toolbar keeps a
           // long error string out from behind the three buttons.
           <div
-            className={`border-b border-ink bg-surface px-6 py-1.5 text-[12px] text-muted${isWindows() ? ' pr-[144px]' : ''}`}
+            className={`border-b border-primary bg-card px-6 py-1.5 text-[12px] text-muted-foreground${isWindows() ? ' pr-[144px]' : ''}`}
           >
             {banner}
           </div>
@@ -686,7 +686,7 @@ export function App() {
               // A stale link (the tool was removed from this build): send the
               // window back rather than drawing an empty page.
               return (
-                <div className="flex h-full flex-1 items-center justify-center text-[12px] text-muted">
+                <div className="flex h-full flex-1 items-center justify-center text-[12px] text-muted-foreground">
                   这个工具不在当前版本里。
                 </div>
               )

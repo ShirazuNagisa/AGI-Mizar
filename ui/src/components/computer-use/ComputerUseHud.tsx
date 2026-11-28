@@ -52,7 +52,7 @@ function ThumbnailPlaceholder() {
   return (
     <div
       aria-hidden="true"
-      className="flex size-12 shrink-0 items-center justify-center rounded-md border border-dashed border-border bg-surface-2 text-muted"
+      className="flex size-12 shrink-0 items-center justify-center rounded-md border border-dashed border-border bg-muted text-muted-foreground"
     >
       <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.4">
         <rect x="2.5" y="3.5" width="13" height="11" rx="1" />
@@ -162,16 +162,16 @@ export function ComputerUseHud() {
 
   return (
     <div
-      className="flex h-full w-full flex-col gap-1.5 p-2 text-fg"
+      className="flex h-full w-full flex-col gap-1.5 p-2 text-foreground"
       data-tauri-drag-region="deep"
     >
       <header
-        className="flex shrink-0 items-center justify-between gap-2 rounded-lg border border-border bg-surface px-2.5 py-1.5"
+        className="flex shrink-0 items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5"
         data-tauri-drag-region="deep"
       >
         <div className="flex min-w-0 flex-col">
           <span className="truncate text-[11px] font-semibold leading-4">Computer Use</span>
-          <span className="truncate text-[10px] leading-3 text-muted" title={error ?? undefined}>
+          <span className="truncate text-[10px] leading-3 text-muted-foreground" title={error ?? undefined}>
             {statusLine}
           </span>
         </div>
@@ -182,7 +182,7 @@ export function ComputerUseHud() {
           data-tauri-drag-region="false"
           onMouseDown={(event) => event.preventDefault()}
           onClick={hide}
-          className="flex size-5 shrink-0 items-center justify-center rounded-md text-muted hover:bg-surface-2 hover:text-fg"
+          className="flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
         >
           <CloseIcon />
         </button>
@@ -205,7 +205,7 @@ export function ComputerUseHud() {
             <article
               key={card.id}
               data-tauri-drag-region="deep"
-              className="flex items-start gap-2 rounded-lg border border-border bg-surface p-1.5"
+              className="flex items-start gap-2 rounded-lg border border-border bg-card p-1.5"
             >
               {card.thumbnail === null ? (
                 <ThumbnailPlaceholder />
@@ -223,7 +223,7 @@ export function ComputerUseHud() {
               )}
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                 <span className="truncate text-[11px] font-medium leading-4">{card.appName}</span>
-                <span className="truncate text-[10px] leading-3 text-muted" title={card.windowTitle}>
+                <span className="truncate text-[10px] leading-3 text-muted-foreground" title={card.windowTitle}>
                   {card.windowTitle}
                 </span>
                 <div className="mt-0.5 flex items-center justify-between gap-2">
@@ -231,13 +231,13 @@ export function ComputerUseHud() {
                     className={cn(
                       'shrink-0 rounded px-1 py-0.5 text-[9px] leading-3',
                       card.phase === '等待审批'
-                        ? 'bg-accent text-on-accent'
-                        : 'bg-surface-2 text-muted',
+                        ? 'bg-primary text-primary-foreground'
+                        : 'bg-muted text-muted-foreground',
                     )}
                   >
                     {card.phase}
                   </span>
-                  <span className="shrink-0 text-[9px] leading-3 text-muted tabular">
+                  <span className="shrink-0 text-[9px] leading-3 text-muted-foreground tabular">
                     {hudRelativeTime(now, card.updatedAtMs)}
                   </span>
                 </div>
@@ -246,7 +246,7 @@ export function ComputerUseHud() {
           ))}
           {folded.overflow > 0 ? (
             <div
-              className="rounded-lg border border-dashed border-border bg-surface px-2 py-1 text-center text-[10px] leading-3 text-muted"
+              className="rounded-lg border border-dashed border-border bg-card px-2 py-1 text-center text-[10px] leading-3 text-muted-foreground"
               data-tauri-drag-region="deep"
             >
               +{folded.overflow}
@@ -255,7 +255,7 @@ export function ComputerUseHud() {
         </div>
       )}
       {cards.length > 0 && notice !== null ? (
-        <p className="px-1 pt-1 text-[10px] leading-3 text-muted">{notice.title}</p>
+        <p className="px-1 pt-1 text-[10px] leading-3 text-muted-foreground">{notice.title}</p>
       ) : null}
     </div>
   )
@@ -273,13 +273,13 @@ function Notice({
   return (
     <div
       className={cn(
-        'flex flex-col gap-1 rounded-lg border bg-surface p-2',
-        tone === 'failure' ? 'border-accent' : 'border-border',
+        'flex flex-col gap-1 rounded-lg border bg-card p-2',
+        tone === 'failure' ? 'border-primary' : 'border-border',
       )}
       data-tauri-drag-region="deep"
     >
-      <span className="text-[11px] font-medium leading-4 text-fg">{title}</span>
-      <span className="selectable text-[10px] leading-4 text-muted">{detail}</span>
+      <span className="text-[11px] font-medium leading-4 text-foreground">{title}</span>
+      <span className="selectable text-[10px] leading-4 text-muted-foreground">{detail}</span>
     </div>
   )
 }

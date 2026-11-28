@@ -1,118 +1,63 @@
-import { Slot } from '@radix-ui/react-slot'
-import { cva, type VariantProps } from 'class-variance-authority'
-import type { ButtonHTMLAttributes } from 'react'
-import { cn } from '../../lib/utils'
-import { WipeLayers } from './wipe'
-import { useIsOled } from '../../lib/oled'
+import * as React from "react"
+import { cva, type VariantProps } from "class-variance-authority"
+import { cn } from "@/lib/utils"
+import { Slot } from "radix-ui"
 
-/**
- * 1-bit buttons.
- *
- * There is no shading to lean on, so a button is either filled or outlined, and
- * hover swaps the two. The swap is a sweep that arrives from the left (see the
- * `.wipe` rules in styles.css): the fill slides in and the label inverts under
- * it, so the change reads as one edge crossing the button rather than the whole
- * control blinking. Leaving runs the same transition backwards.
- *
- * Disabled is a dashed edge — the one convention that survives without a grey.
- */
-const button = cva(
-  'inline-flex select-none items-center justify-center border text-[12px] outline-none disabled:pointer-events-none disabled:border-dashed disabled:bg-transparent disabled:text-ink',
+const buttonVariants = cva(
+  "inline-flex shrink-0 items-center justify-center gap-2 rounded-md text-sm font-medium whitespace-nowrap transition-all outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {
-        primary: 'border-ink bg-ink text-bg',
-        outline: 'border-ink bg-transparent text-ink',
-        subtle: 'border-transparent bg-transparent text-ink',
-        ghost: 'border-transparent bg-transparent text-ink',
+        default: "bg-primary text-primary-foreground hover:bg-primary/90",
+        destructive:
+          "bg-destructive text-white hover:bg-destructive/90 focus-visible:ring-destructive/20 dark:bg-destructive/60 dark:focus-visible:ring-destructive/40",
+        outline:
+          "border bg-background shadow-xs hover:bg-accent hover:text-accent-foreground dark:border-input dark:bg-input/30 dark:hover:bg-input/50",
+        secondary:
+          "bg-secondary text-secondary-foreground hover:bg-secondary/80",
+        ghost:
+          "hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent/50",
+        link: "text-primary underline-offset-4 hover:underline",
       },
       size: {
-        sm: 'h-7',
-        md: 'h-8',
-        lg: 'h-9',
+        default: "h-9 px-4 py-2 has-[>svg]:px-3",
+        xs: "h-6 gap-1 rounded-md px-2 text-xs has-[>svg]:px-1.5 [&_svg:not([class*='size-'])]:size-3",
+        sm: "h-8 gap-1.5 rounded-md px-3 has-[>svg]:px-2.5",
+        lg: "h-10 rounded-md px-6 has-[>svg]:px-4",
+        icon: "size-9",
+        "icon-xs": "size-6 rounded-md [&_svg:not([class*='size-'])]:size-3",
+        "icon-sm": "size-8",
+        "icon-lg": "size-10",
       },
     },
-    defaultVariants: { variant: 'outline', size: 'md' },
-  },
-)
-
-/** The classic control: soft fills, rounded corners, no sweep. */
-const classic = cva(
-  'inline-flex select-none items-center justify-center gap-1.5 rounded-lg text-[13px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:pointer-events-none disabled:opacity-45',
-  {
-    variants: {
-      variant: {
-        primary: 'bg-accent text-on-accent hover:opacity-90',
-        outline: 'border border-border bg-transparent text-fg hover:bg-surface-2',
-        subtle: 'bg-surface-2 text-fg hover:bg-border/60',
-        ghost: 'text-fg hover:bg-surface-2',
-      },
-      size: {
-        sm: 'h-7 px-2.5',
-        md: 'h-8 px-3',
-        lg: 'h-9 px-4 text-sm',
-      },
+    defaultVariants: {
+      variant: "default",
+      size: "default",
     },
-    defaultVariants: { variant: 'outline', size: 'md' },
-  },
+  }
 )
 
-/** The label's box. The padding lives here so both copies share it exactly. */
-const label = {
-  sm: 'gap-1.5 px-2.5',
-  md: 'gap-1.5 px-3',
-  lg: 'gap-1.5 px-4',
-}
-
-export interface ButtonProps
-  extends ButtonHTMLAttributes<HTMLButtonElement>,
-    VariantProps<typeof button> {
-  asChild?: boolean
-}
-
-export function Button({
+function Button({
   className,
-  variant,
-  size,
-  asChild,
-  children,
+  variant = "default",
+  size = "default",
+  asChild = false,
   ...props
-}: ButtonProps) {
-  const oled = useIsOled()
-  if (!oled) {
-    const classes = cn(classic({ variant, size }), className)
-    if (asChild) {
-      return (
-        <Slot className={classes} {...props}>
-          {children}
-        </Slot>
-      )
-    }
-    return (
-      <button className={classes} {...props}>
-        {children}
-      </button>
-    )
-  }
-
-  // `asChild` hands the element to the caller, so there is nowhere to put the
-  // second copy of the label; that path keeps the plain colour swap.
-  if (asChild) {
-    return (
-      <Slot className={cn(button({ variant, size }), className)} {...props}>
-        {children}
-      </Slot>
-    )
-  }
+}: React.ComponentProps<"button"> &
+  VariantProps<typeof buttonVariants> & {
+    asChild?: boolean
+  }) {
+  const Comp = asChild ? Slot.Root : "button"
 
   return (
-    <button className={cn('wipe', button({ variant, size }), className)} {...props}>
-      <WipeLayers
-        tone={variant === 'primary' ? 'drain' : 'fill'}
-        contentClassName={cn('flex items-center justify-center', label[size ?? 'md'])}
-      >
-        {children}
-      </WipeLayers>
-    </button>
+    <Comp
+      data-slot="button"
+      data-variant={variant}
+      data-size={size}
+      className={cn(buttonVariants({ variant, size, className }))}
+      {...props}
+    />
   )
 }
+
+export { Button, buttonVariants }

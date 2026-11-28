@@ -59,7 +59,7 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
   const running = (snapshot?.sessions ?? []).some((session) => session.running)
 
   return (
-    <div ref={root} className="flex w-full flex-col gap-1.5 bg-surface p-1.5 text-fg">
+    <div ref={root} className="flex w-full flex-col gap-1.5 bg-card p-1.5 text-foreground">
       <div className="flex flex-col">
         {AGENT_TABS.map((tab) => {
           const status = engines.find((entry) => entry.engine === tab.engine)
@@ -70,7 +70,7 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
           const label = tab.engine === 'dsh' ? tab.name : `${tab.name}（实验性）`
           return (
             <Row key={tab.id} label={label} connected={engaged}>
-              <span className="relative inline-flex size-[15px] shrink-0 items-center justify-center text-muted">
+              <span className="relative inline-flex size-[15px] shrink-0 items-center justify-center text-muted-foreground">
                 <Mark size={15} />
                 {tab.surface === 'cli' ? (
                   <span className="absolute -bottom-1 -right-1 font-mono text-[5px] font-bold leading-none tracking-[-1px]">
@@ -95,7 +95,7 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
               label={device.name}
               connected={device.online || (running && device.liveActivity === true)}
             >
-              <PhoneMark size={15} className="shrink-0 text-muted" />
+              <PhoneMark size={15} className="shrink-0 text-muted-foreground" />
             </Row>
           ))
         )}
@@ -106,7 +106,7 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
       <button
         type="button"
         onClick={() => void import('../shell').then(({ panelOpenSettings }) => panelOpenSettings())}
-        className="flex h-7 items-center justify-center gap-2 rounded-md text-[13px] outline-none hover:bg-surface-2"
+        className="flex h-7 items-center justify-center gap-2 rounded-md text-[13px] outline-none hover:bg-muted"
       >
         <GearIcon size={14} />
         设置
@@ -114,7 +114,7 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
       <button
         type="button"
         onClick={() => void import('../shell').then(({ quitApp }) => quitApp())}
-        className="flex h-7 items-center justify-center gap-2 rounded-md text-[13px] outline-none hover:bg-surface-2"
+        className="flex h-7 items-center justify-center gap-2 rounded-md text-[13px] outline-none hover:bg-muted"
       >
         <PowerIcon size={14} />
         退出 AGI Mizar
@@ -141,7 +141,7 @@ function Row({
           aria-hidden
           className={cn(
             'size-2 shrink-0 rounded-full',
-            connected ? 'bg-fg' : 'border border-fg bg-transparent',
+            connected ? 'bg-foreground' : 'border border-foreground bg-transparent',
           )}
         />
       )}

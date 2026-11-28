@@ -7,7 +7,7 @@ import { useIsOled } from '../../lib/oled'
  *
  * There is no shadow and no radius to separate a panel from the page, so the
  * border does all the work. Every card used to spell out `border
- * border-ink` by hand; routing them through here means the next theme change
+ * border-primary` by hand; routing them through here means the next theme change
  * touches one line.
  */
 export function Panel({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
@@ -15,7 +15,7 @@ export function Panel({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
  return (
     <div
       className={cn(
-        oled ? 'mz-border' : 'rounded-xl border border-border bg-surface',
+        oled ? 'mz-border' : 'rounded-xl border border-border bg-card',
         className,
       )}
       {...props}
@@ -31,11 +31,11 @@ export function PanelGroup({
 }: HTMLAttributes<HTMLDivElement> & { title: string }) {
  const oled = useIsOled()
  return (
-    <div className={cn(oled ? 'mz-border' : 'rounded-xl border border-border bg-surface', className)}>
+    <div className={cn(oled ? 'mz-border' : 'rounded-xl border border-border bg-card', className)}>
       <div
         className={cn(
           'px-3.5 py-1.5',
-          oled ? 'mz-divide-b' : 'border-b border-border text-muted',
+          oled ? 'mz-divide-b' : 'border-b border-border text-muted-foreground',
         )}
       >
         {title}

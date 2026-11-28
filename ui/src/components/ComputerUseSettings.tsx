@@ -26,7 +26,7 @@ export function ComputerUseSettings({
 
   return (
     <div className="flex flex-col gap-6 pb-10">
-      <p className="max-w-[52ch] text-[12px] leading-5 text-muted">
+      <p className="max-w-[52ch] text-[12px] leading-5 text-muted-foreground">
         管理本机应用的电脑操作功能。下面的向导会逐步检查组件、系统权限和 DSH 接入。
       </p>
 
@@ -34,7 +34,7 @@ export function ComputerUseSettings({
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <p className="text-[12px]">启用 computer use</p>
-            <p className="mt-1 text-[11px] leading-5 text-muted">
+            <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
               {tool.available
                 ? '初次使用前，请按向导完成依赖检查、系统授权和 DSH 接入。'
                 : tool.detail}
@@ -43,7 +43,7 @@ export function ComputerUseSettings({
           <Switch
             checked={tool.enabled}
             disabled={!tool.available || busy}
-            label={`computer use${tool.enabled ? '已开启' : '已关闭'}`}
+            aria-label={`computer use${tool.enabled ? '已开启' : '已关闭'}`}
             onCheckedChange={(next) => onToggle(next)}
           />
         </div>
@@ -53,13 +53,13 @@ export function ComputerUseSettings({
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <p className="text-[12px]">本会话内不再逐次确认（同一会话首次仍需确认）</p>
-            <p className="mt-1 text-[11px] leading-5 text-muted">
+            <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
               {tool.enabled
                 ? sessionApproval.summary
                 : '先启用 computer use，才能修改这个选项。'}
             </p>
             {tool.enabled ? (
-              <p className="mt-1 text-[11px] leading-5 text-muted">
+              <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
                 只对本次运行有效：批准过的会话记在内存里，broker 重启后从逐次确认重新开始；
                 关掉开关立即恢复逐次确认。
               </p>
@@ -73,7 +73,7 @@ export function ComputerUseSettings({
           <Switch
             checked={sessionApproval.enabled}
             disabled={!sessionApproval.desktopAvailable || !sessionApproval.editable}
-            label={`本会话内不再逐次确认${sessionApproval.enabled ? '已开启' : '已关闭'}`}
+            aria-label={`本会话内不再逐次确认${sessionApproval.enabled ? '已开启' : '已关闭'}`}
             onCheckedChange={(next) => void sessionApproval.setEnabled(next)}
           />
         </div>

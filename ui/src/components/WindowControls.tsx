@@ -102,8 +102,8 @@ function WindowButton({
       onClick={onClick}
       className={
         danger
-          ? `${BUTTON} text-fg/80 hover:bg-[#c42b1c] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-fg/40`
-          : `${BUTTON} text-fg/80 hover:bg-fg/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-fg/40`
+          ? `${BUTTON} text-foreground/80 hover:bg-[#c42b1c] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-fg/40`
+          : `${BUTTON} text-foreground/80 hover:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-fg/40`
       }
     >
       {icon}

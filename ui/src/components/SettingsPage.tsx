@@ -204,16 +204,16 @@ export function SettingsPage({
 
               <Section title="连接状态">
                 <div className="flex items-center justify-between mz-border px-4 py-3">
-                  <span className="flex items-center gap-2 text-[12px] text-fg">
+                  <span className="flex items-center gap-2 text-[12px] text-foreground">
                     <span
                       className={cn(
                         'size-2',
-                        serverConnected ? 'bg-fg' : 'border border-fg',
+                        serverConnected ? 'bg-foreground' : 'border border-foreground',
                       )}
                     />
                     {serverConnected ? '已连接' : '未连接'}
                   </span>
-                  <span className="text-[12px] text-muted">
+                  <span className="text-[12px] text-muted-foreground">
                     {selfHosted
                       ? '自建服务器'
                       : account === null
@@ -228,7 +228,7 @@ export function SettingsPage({
 
           {tab === 'approval' ? (
             <Section title="审批模型">
-              <p className="text-[12px] leading-6 text-muted">
+              <p className="text-[12px] leading-6 text-muted-foreground">
                 审批模型是用于判断用户轮次是否结束的端侧模型，旨在实现更好的手机端会话查看体验。
               </p>
               <ModelSection kernel={kernel} model={model} />
@@ -238,7 +238,7 @@ export function SettingsPage({
           {tab === 'appearance' ? (
             <Section title="外观">
               <div className="flex items-center justify-between mz-border px-4 py-2.5">
-                <span className="text-[12px] text-fg">主题</span>
+                <span className="text-[12px] text-foreground">主题</span>
                 <Select
                   value={theme}
                   onValueChange={(value) => onThemeChange(value as ThemePreference)}
@@ -315,7 +315,7 @@ function SettingsTabs({
             onClick={() => onChange(option.id)}
             className={cn(
               'h-7 shrink-0 px-2.5 text-[12px] outline-none transition-colors',
-              tab === option.id ? 'bg-ink text-bg' : 'text-muted hover:text-fg',
+              tab === option.id ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:text-foreground',
             )}
           >
             {option.label}
@@ -431,8 +431,8 @@ function ServerSection({
       <div className="mz-border">
         <div className="divide-y divide-ink">
           <div className="flex items-center justify-between gap-4 px-4 py-2.5 text-[12px]">
-            <span className="shrink-0 text-muted">当前服务器</span>
-            <span className="truncate text-fg">
+            <span className="shrink-0 text-muted-foreground">当前服务器</span>
+            <span className="truncate text-foreground">
               {server.mode === 'selfHosted'
                 ? `自建 · ${server.origin === '' ? '未填写域名' : server.origin}`
                 : '官方'}
@@ -459,7 +459,7 @@ function ServerSection({
           {selfHosted ? (
             <div className="px-4 py-3">
               <div className="flex flex-col gap-2">
-                <label className="text-[12px] text-muted" htmlFor="settings-server-origin">
+                <label className="text-[12px] text-muted-foreground" htmlFor="settings-server-origin">
                   服务器域名
                 </label>
                 <input
@@ -470,9 +470,9 @@ function ServerSection({
                   autoCapitalize="off"
                   autoComplete="off"
                   spellCheck={false}
-                  className="h-9 mz-border bg-transparent px-3 font-mono text-[12px] text-fg outline-none"
+                  className="h-9 mz-border bg-transparent px-3 font-mono text-[12px] text-foreground outline-none"
                 />
-                <label className="mt-2 text-[12px] text-muted" htmlFor="settings-server-pin">
+                <label className="mt-2 text-[12px] text-muted-foreground" htmlFor="settings-server-pin">
                   服务器 PIN
                 </label>
                 <input
@@ -487,7 +487,7 @@ function ServerSection({
                   placeholder={
                     server.hasPin ? '已保存 PIN，留空保持不变' : '服务器没有 PIN 可以留空'
                   }
-                  className="h-9 mz-border bg-transparent px-3 font-mono text-[12px] tracking-wider text-fg outline-none"
+                  className="h-9 mz-border bg-transparent px-3 font-mono text-[12px] tracking-wider text-foreground outline-none"
                 />
               </div>
               <div className="mt-3 flex items-center justify-between gap-4">
@@ -502,18 +502,18 @@ function ServerSection({
                 </Button>
                 <span className="text-right text-[12px] leading-5">
                   {probing ? (
-                    <span className="flex items-center gap-1.5 text-muted">
+                    <span className="flex items-center gap-1.5 text-muted-foreground">
                       <Spinner size={12} />
                       正在验证…
                     </span>
                   ) : probeError !== null ? (
-                    <span className="bg-ink px-1.5 text-bg">{probeError}</span>
+                    <span className="bg-primary px-1.5 text-primary-foreground">{probeError}</span>
                   ) : probe === null ? (
-                    <span className="text-muted">修改域名或 PIN 后需要重新验证</span>
+                    <span className="text-muted-foreground">修改域名或 PIN 后需要重新验证</span>
                   ) : probe.ok ? (
-                    <span className="text-fg">{probeSuccessCopy(probe)}</span>
+                    <span className="text-foreground">{probeSuccessCopy(probe)}</span>
                   ) : (
-                    <span className="bg-ink px-1.5 text-bg">{probeFailureCopy(probe)}</span>
+                    <span className="bg-primary px-1.5 text-primary-foreground">{probeFailureCopy(probe)}</span>
                   )}
                 </span>
               </div>
@@ -521,7 +521,7 @@ function ServerSection({
           ) : null}
 
           <div className="flex items-start justify-between gap-4 px-4 py-2.5">
-            <span className="text-[12px] leading-5 text-muted">
+            <span className="text-[12px] leading-5 text-muted-foreground">
               {switching
                 ? '切换服务器会重新连接，Agent 互联与手机可能需要重新配对。'
                 : selfHosted
@@ -530,7 +530,7 @@ function ServerSection({
             </span>
             <Button
               size="sm"
-              variant="primary"
+              variant="default"
               className="shrink-0"
               onClick={() => void save()}
               disabled={!dirty || saving || (selfHosted && !verified)}
@@ -541,10 +541,10 @@ function ServerSection({
           </div>
         </div>
         {notice === null ? null : (
-          <p className="mz-divide-t px-4 py-1.5 text-[12px] leading-5 text-muted">{notice}</p>
+          <p className="mz-divide-t px-4 py-1.5 text-[12px] leading-5 text-muted-foreground">{notice}</p>
         )}
         {error === null ? null : (
-          <p className="mz-divide-t bg-ink px-4 py-1.5 text-[12px] leading-5 text-bg">{error}</p>
+          <p className="mz-divide-t bg-primary px-4 py-1.5 text-[12px] leading-5 text-primary-foreground">{error}</p>
         )}
       </div>
     </Section>
@@ -555,7 +555,7 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   return (
     <section className="mb-7">
       <h2 className="mb-2 flex items-center gap-2 text-[12px] tracking-[1px]">
-        <span className="h-0.5 w-3 shrink-0 bg-ink" aria-hidden />
+        <span className="h-0.5 w-3 shrink-0 bg-primary" aria-hidden />
         {title}
       </h2>
       <div className="flex flex-col gap-2">{children}</div>
@@ -566,14 +566,14 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 function Group({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <div className="mz-border">
-      <div className="mz-divide-b px-4 py-2 text-[12px] text-muted">{title}</div>
+      <div className="mz-divide-b px-4 py-2 text-[12px] text-muted-foreground">{title}</div>
       <div className="px-4 py-3">{children}</div>
     </div>
   )
 }
 
 function Empty({ children }: { children: React.ReactNode }) {
-  return <p className="text-[12px] text-muted">{children}</p>
+  return <p className="text-[12px] text-muted-foreground">{children}</p>
 }
 
 /** The devices under the account, split by the group they are drawn in. */
@@ -691,14 +691,14 @@ function DeviceRow({
     <div className="flex flex-col gap-1">
       <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-[12px] text-fg">
-            <span className={online ? 'size-2 shrink-0 bg-fg' : 'size-2 shrink-0 border border-fg'} />
+          <div className="flex items-center gap-1.5 text-[12px] text-foreground">
+            <span className={online ? 'size-2 shrink-0 bg-foreground' : 'size-2 shrink-0 border border-foreground'} />
             <span className="truncate">{device.name}</span>
             {device.current ? (
               <span className="mz-border px-1 text-[12px]">本机</span>
             ) : null}
           </div>
-          <div className="truncate text-[12px] text-muted">
+          <div className="truncate text-[12px] text-muted-foreground">
             {device.model} · 最近 {relative(device.lastSeenAt)}
           </div>
         </div>
@@ -709,15 +709,15 @@ function DeviceRow({
             disabled={busy}
             aria-label={confirming ? `确认删除 ${device.name}` : `删除 ${device.name}`}
             onClick={() => void remove()}
-            className={confirming ? 'bg-ink text-bg' : undefined}
+            className={confirming ? 'bg-primary text-primary-foreground' : undefined}
           >
             {busy ? '删除中…' : confirming ? '确认删除' : '删除'}
           </Button>
         ) : null}
       </div>
       {error === null ? null : (
-        <p className="text-[12px] leading-5 text-muted">
-          <span className="bg-ink px-1 text-bg">{error}</span>
+        <p className="text-[12px] leading-5 text-muted-foreground">
+          <span className="bg-primary px-1 text-primary-foreground">{error}</span>
         </p>
       )}
     </div>
@@ -736,8 +736,8 @@ function relative(at: number): string {
 function AboutRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center justify-between gap-4 px-4 py-2.5 text-[12px]">
-      <span className="shrink-0 text-muted">{label}</span>
-      <span className="selectable truncate text-fg">{value}</span>
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span className="selectable truncate text-foreground">{value}</span>
     </div>
   )
 }
@@ -758,10 +758,10 @@ function AboutLink({
     <button
       type="button"
       onClick={() => void kernel.send({ op: 'open_external', url })}
-      className="flex w-full items-center justify-between gap-4 px-4 py-2.5 text-left text-[12px] outline-none hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/60"
+      className="flex w-full items-center justify-between gap-4 px-4 py-2.5 text-left text-[12px] outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/60"
     >
-      <span className="shrink-0 text-muted">{label}</span>
-      <span className="selectable truncate text-fg">{value}</span>
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span className="selectable truncate text-foreground">{value}</span>
     </button>
   )
 }
@@ -776,8 +776,8 @@ const RUNTIME_LABELS: Record<ModelRuntime['state'], string> = {
 const RUNTIME_DOTS: Record<ModelRuntime['state'], string> = {
   stopped: 'mz-border',
   starting: 'mz-border dither-50',
-  ready: 'bg-ink',
-  failed: 'bg-ink',
+  ready: 'bg-primary',
+  failed: 'bg-primary',
 }
 
 /**
@@ -866,22 +866,22 @@ function ModelSection({ kernel, model }: { kernel: Kernel; model: ModelState | n
     <div className="mz-border">
       <div className="divide-y divide-ink">
         <div className="flex items-center justify-between gap-4 px-4 py-2.5 text-[12px]">
-          <span className="shrink-0 text-muted">模型</span>
-          <span className="selectable truncate text-fg">
+          <span className="shrink-0 text-muted-foreground">模型</span>
+          <span className="selectable truncate text-foreground">
             {active === null ? '未安装' : `Mizarllm ${formatModelVersion(active.version)}`}
           </span>
         </div>
 
         <div className="flex items-center justify-between gap-4 px-4 py-2.5 text-[12px]">
-          <span className="shrink-0 text-muted">运行状态</span>
-          <span className="flex items-center gap-2 text-fg">
+          <span className="shrink-0 text-muted-foreground">运行状态</span>
+          <span className="flex items-center gap-2 text-foreground">
             <span className={cn('size-2', RUNTIME_DOTS[runtime.state])} />
             {RUNTIME_LABELS[runtime.state]}
           </span>
         </div>
 
         {runtime.state === 'failed' && runtime.detail !== null ? (
-          <p className="mz-divide-t bg-ink px-4 py-1.5 text-[12px] leading-5 text-bg">{runtime.detail}</p>
+          <p className="mz-divide-t bg-primary px-4 py-1.5 text-[12px] leading-5 text-primary-foreground">{runtime.detail}</p>
         ) : null}
 
         <div className="flex items-start justify-between gap-4 px-4 py-2.5">
@@ -897,7 +897,7 @@ function ModelSection({ kernel, model }: { kernel: Kernel; model: ModelState | n
             {latest !== null && latest.newer && download === null ? (
               <Button
                 size="sm"
-                variant="primary"
+                variant="default"
                 onClick={() => void startDownload(latest.version)}
                 disabled={busy !== null}
               >
@@ -920,21 +920,21 @@ function ModelSection({ kernel, model }: { kernel: Kernel; model: ModelState | n
         {download === null ? null : (
           <div className="px-4 py-3">
             <div className="flex items-center justify-between gap-4 text-[12px]">
-              <span className="text-fg">
+              <span className="text-foreground">
                 {download.state === 'verifying'
                   ? `正在校验 ${formatModelVersion(download.version)}`
                   : download.state === 'failed'
                     ? `下载失败 ${formatModelVersion(download.version)}`
                     : `正在下载 ${formatModelVersion(download.version)}`}
               </span>
-              <span className="tabular shrink-0 text-muted">{percent}%</span>
+              <span className="tabular shrink-0 text-muted-foreground">{percent}%</span>
             </div>
             <Progress
               className="mt-2"
               value={percent}
-              label={`下载模型 ${formatModelVersion(download.version)}`}
+              aria-label={`下载模型 ${formatModelVersion(download.version)}`}
             />
-            <div className="mt-1.5 flex items-center justify-between gap-4 text-[12px] text-muted">
+            <div className="mt-1.5 flex items-center justify-between gap-4 text-[12px] text-muted-foreground">
               <span className="tabular">
                 {formatGigabytes(download.done)} / {formatGigabytes(download.total)}
               </span>
@@ -960,7 +960,7 @@ function ModelSection({ kernel, model }: { kernel: Kernel; model: ModelState | n
               )}
             </div>
             {moving.length === 0 || download.state === 'failed' ? null : (
-              <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[12px] text-muted">
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[12px] text-muted-foreground">
                 {moving.map((part) => (
                   <span key={part} className="tabular">
                     {part}
@@ -969,14 +969,14 @@ function ModelSection({ kernel, model }: { kernel: Kernel; model: ModelState | n
               </div>
             )}
             {download.error === null ? null : (
-              <p className="mt-1.5 bg-ink px-2 py-1 text-[12px] leading-5 text-bg">{download.error}</p>
+              <p className="mt-1.5 bg-primary px-2 py-1 text-[12px] leading-5 text-primary-foreground">{download.error}</p>
             )}
           </div>
         )}
 
         {previous === null ? null : (
           <div className="flex items-center justify-between gap-4 px-4 py-2.5 text-[12px]">
-            <span className="text-muted">上一版 {previous.version}</span>
+            <span className="text-muted-foreground">上一版 {previous.version}</span>
             <Button
               size="sm"
               variant="outline"
@@ -991,7 +991,7 @@ function ModelSection({ kernel, model }: { kernel: Kernel; model: ModelState | n
       </div>
 
       {error === null ? null : (
-        <p className="mz-divide-t bg-ink px-4 py-1.5 text-[12px] leading-5 text-bg">{error}</p>
+        <p className="mz-divide-t bg-primary px-4 py-1.5 text-[12px] leading-5 text-primary-foreground">{error}</p>
       )}
     </div>
   )
@@ -1011,7 +1011,7 @@ function CheckSummary({
 }) {
   if (checking) {
     return (
-      <span className="flex items-center gap-1.5 text-muted">
+      <span className="flex items-center gap-1.5 text-muted-foreground">
         <Spinner size={12} />
         检查中…
       </span>
@@ -1019,18 +1019,18 @@ function CheckSummary({
   }
   if (check === null) {
     return (
-      <span className="text-muted">
+      <span className="text-muted-foreground">
         {active === null ? '还没有安装模型。' : '可检查是否有新版本。'}
       </span>
     )
   }
-  if (check.error !== null) return <span className="bg-ink px-1 text-bg">{check.error}</span>
-  if (check.latest === null) return <span className="text-muted">没有取到最新版本。</span>
+  if (check.error !== null) return <span className="bg-primary px-1 text-primary-foreground">{check.error}</span>
+  if (check.latest === null) return <span className="text-muted-foreground">没有取到最新版本。</span>
   if (check.latest.newer) {
     return (
-      <span className="text-fg">
+      <span className="text-foreground">
         可更新到 {check.latest.version}
-        <span className="text-muted">
+        <span className="text-muted-foreground">
           {' '}
           · {formatGigabytes(check.latest.size_bytes)}
           {downloading ? ' · 正在下载' : ''}
@@ -1038,7 +1038,7 @@ function CheckSummary({
       </span>
     )
   }
-  return <span className="text-muted">已是最新（{check.latest.version}）。</span>
+  return <span className="text-muted-foreground">已是最新（{check.latest.version}）。</span>
 }
 
 /** The three switches the shell owns; each one takes effect on click. */
@@ -1123,8 +1123,8 @@ function PrivacySection({
     <div className="mz-border">
       <div className="flex items-start justify-between gap-6 px-4 py-3">
         <div className="min-w-0">
-          <div className="text-[12px] text-fg">匿名共享会话数据</div>
-          <p className="mt-0.5 text-[12px] leading-5 text-muted">
+          <div className="text-[12px] text-foreground">匿名共享会话数据</div>
+          <p className="mt-0.5 text-[12px] leading-5 text-muted-foreground">
             共享最近 12 个月的会话轮次（包括已归档的），上传前会在本机去掉账户、设备名、
             路径、邮箱和密钥。服务器不把数据与你的账户关联，不公开、不出售，只用于训练
             Mizarllm。
@@ -1132,14 +1132,14 @@ function PrivacySection({
         </div>
         <Switch
           className="mt-0.5"
-          label="匿名共享会话数据"
+          aria-label="匿名共享会话数据"
           checked={enabled}
           disabled={busy}
           onCheckedChange={(next) => void choose(next)}
         />
       </div>
       <div className="mz-divide-t flex items-center justify-between gap-4 px-4 py-2">
-        <span className="text-[12px] text-muted">
+        <span className="text-[12px] text-muted-foreground">
           {enabled ? '已开启：后台匿名分享中' : '已关闭：不再上传'}
           {dataset.since === null ? '' : ` · ${relative(dataset.since)}`}
         </span>
@@ -1157,8 +1157,8 @@ function PrivacySection({
         </Button>
       </div>
       <div className="mz-divide-t px-4 py-3">
-        <div className="text-[12px] text-fg">永不共享的项目</div>
-        <p className="mt-0.5 text-[12px] leading-5 text-muted">
+        <div className="text-[12px] text-foreground">永不共享的项目</div>
+        <p className="mt-0.5 text-[12px] leading-5 text-muted-foreground">
           按项目名匹配会话的工作目录；这些项目的轮次不会上传。
         </p>
         {projects.length === 0 ? null : (
@@ -1171,7 +1171,7 @@ function PrivacySection({
                   aria-label={`不再排除 ${project}`}
                   disabled={busy}
                   onClick={() => void exclude(projects.filter((item) => item !== project))}
-                  className="text-muted outline-none hover:text-fg"
+                  className="text-muted-foreground outline-none hover:text-foreground"
                 >
                   ×
                 </button>
@@ -1191,7 +1191,7 @@ function PrivacySection({
             }}
             placeholder="输入项目名，例如 my-secret-project"
             spellCheck={false}
-            className="h-8 min-w-0 flex-1 mz-border bg-transparent px-2 text-[12px] text-fg outline-none"
+            className="h-8 min-w-0 flex-1 mz-border bg-transparent px-2 text-[12px] text-foreground outline-none"
           />
           <Button
             size="sm"
@@ -1203,11 +1203,11 @@ function PrivacySection({
           </Button>
         </div>
       </div>
-      <p className="mz-divide-t px-4 py-2 text-[12px] leading-5 text-muted">
+      <p className="mz-divide-t px-4 py-2 text-[12px] leading-5 text-muted-foreground">
         关闭会立即停止上传。已上传的数据已经无法与你的账户对应，不能单独删除。
       </p>
       {error === null ? null : (
-        <p className="mz-divide-t bg-ink px-4 py-1.5 text-[12px] leading-5 text-bg">{error}</p>
+        <p className="mz-divide-t bg-primary px-4 py-1.5 text-[12px] leading-5 text-primary-foreground">{error}</p>
       )}
     </div>
   )
@@ -1313,7 +1313,7 @@ function AboutSection({ version, kernel }: { version: string; kernel: Kernel }) 
             {canInstall ? (
               <Button
                 size="sm"
-                variant="primary"
+                variant="default"
                 onClick={() => void install()}
                 disabled={installing}
               >
@@ -1343,7 +1343,7 @@ function AboutSection({ version, kernel }: { version: string; kernel: Kernel }) 
         </div>
       </div>
       {available ? null : (
-        <p className="mz-divide-t px-4 py-2 text-[12px] leading-5 text-muted">
+        <p className="mz-divide-t px-4 py-2 text-[12px] leading-5 text-muted-foreground">
           检查更新由桌面窗口负责（仅桌面窗口可用）。
         </p>
       )}
@@ -1377,24 +1377,24 @@ function UpdateSummary({
 }) {
   if (checking) {
     return (
-      <span className="flex items-center gap-1.5 text-muted">
+      <span className="flex items-center gap-1.5 text-muted-foreground">
         <Spinner size={12} />
         检查中…
       </span>
     )
   }
-  if (error !== null) return <span className="bg-ink px-1 text-bg">{error}</span>
-  if (status === null) return <span className="text-muted">尚未检查</span>
+  if (error !== null) return <span className="bg-primary px-1 text-primary-foreground">{error}</span>
+  if (status === null) return <span className="text-muted-foreground">尚未检查</span>
   if (status.available) {
     if (status.installable) {
-      return <span className="text-fg">可更新到 {status.latest ?? '新版本'}</span>
+      return <span className="text-foreground">可更新到 {status.latest ?? '新版本'}</span>
     }
     return (
       <span className="block">
-        <span className="block text-fg">
+        <span className="block text-foreground">
           有新版 {status.latest ?? '新版本'}，需手动下载
         </span>
-        <span className="block text-muted">当前渠道没有签名安装包，请到发布页下载。</span>
+        <span className="block text-muted-foreground">当前渠道没有签名安装包，请到发布页下载。</span>
       </span>
     )
   }
@@ -1405,5 +1405,5 @@ function UpdateSummary({
       </span>
     )
   }
-  return <span className="text-muted">已是最新</span>
+  return <span className="text-muted-foreground">已是最新</span>
 }

@@ -6,12 +6,12 @@
  */
 export function StatusMark({ tone }: { tone: 'ok' | 'unknown' | 'missing' }) {
   if (tone === 'ok') {
-    return <span className="size-2 shrink-0 rounded-full bg-fg" aria-hidden />
+    return <span className="size-2 shrink-0 rounded-full bg-foreground" aria-hidden />
   }
   if (tone === 'unknown') {
     return (
       <span
-        className="size-2 shrink-0 rounded-full border border-fg/40"
+        className="size-2 shrink-0 rounded-full border border-foreground/40"
         style={{
           backgroundImage: 'repeating-conic-gradient(currentColor 0 25%, transparent 0 50%)',
           backgroundSize: '2px 2px',
@@ -20,5 +20,5 @@ export function StatusMark({ tone }: { tone: 'ok' | 'unknown' | 'missing' }) {
       />
     )
   }
-  return <span className="size-2 shrink-0 rounded-full border border-fg" aria-hidden />
+  return <span className="size-2 shrink-0 rounded-full border border-foreground" aria-hidden />
 }

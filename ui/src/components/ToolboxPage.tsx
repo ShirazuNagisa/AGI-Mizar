@@ -43,13 +43,13 @@ export function ToolboxPage({
     <div className="flex h-full min-w-0 flex-1 flex-col">
       <Toolbar title="工具箱" />
       <div className="flex flex-col gap-1 px-6 pt-4 pb-6">
-        <p className="max-w-[52ch] text-[12px] leading-5 text-muted">
+        <p className="max-w-[52ch] text-[12px] leading-5 text-muted-foreground">
           这台电脑内置的 agent 工具。每个工具可以单独开关，点右侧箭头进入它的设置。
         </p>
       </div>
       <div className="flex-1 overflow-y-auto">
         {tools.length === 0 ? (
-          <p className="px-6 text-[12px] text-muted">这个版本没有内置工具。</p>
+          <p className="px-6 text-[12px] text-muted-foreground">这个版本没有内置工具。</p>
         ) : null}
         {tools.map((tool) => {
           const report = reports[tool.id]
@@ -62,26 +62,26 @@ export function ToolboxPage({
             <button
               type="button"
               onClick={() => onOpen(tool)}
-              className="flex min-w-0 flex-1 items-center gap-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+              className="flex min-w-0 flex-1 items-center gap-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             >
-              <span className="shrink-0 text-fg" aria-hidden>
+              <span className="shrink-0 text-foreground" aria-hidden>
                 <ToolMark id={tool.id} />
               </span>
               <span className="flex min-w-0 flex-col gap-0.5">
                 <span className="flex items-center gap-2">
                   <span className="text-[13px]">{tool.name}</span>
                   {tool.available ? null : (
-                    <span className="shrink-0 text-[9px] leading-none text-muted">本平台不可用</span>
+                    <span className="shrink-0 text-[9px] leading-none text-muted-foreground">本平台不可用</span>
                   )}
                 </span>
-                <span className="truncate text-[11px] leading-4 text-muted">{tool.summary}</span>
+                <span className="truncate text-[11px] leading-4 text-muted-foreground">{tool.summary}</span>
               </span>
             </button>
             <div className="flex shrink-0 items-center gap-3">
               <Switch
                 checked={tool.enabled}
                 disabled={!tool.available || busy === tool.id}
-                label={`${tool.name}${tool.enabled ? '已开启' : '已关闭'}`}
+                aria-label={`${tool.name}${tool.enabled ? '已开启' : '已关闭'}`}
                 onCheckedChange={(next) => onToggle(tool, next)}
               />
               <button
@@ -89,8 +89,8 @@ export function ToolboxPage({
                 onClick={() => onOpen(tool)}
                 aria-label={`打开 ${tool.name} 设置`}
                 className={cn(
-                  'flex size-7 items-center justify-center rounded-full text-muted outline-none',
-                  'hover:bg-surface-2 hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/50',
+                  'flex size-7 items-center justify-center rounded-full text-muted-foreground outline-none',
+                  'hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50',
                 )}
               >
                 <ChevronRightIcon size={16} />
@@ -100,24 +100,24 @@ export function ToolboxPage({
           {report === undefined ? null : (
             <div className="mt-2 flex flex-col gap-1.5 pl-8">
               {report.repaired.length === 0 ? null : (
-                <p className="text-[11px] leading-4 text-muted">
+                <p className="text-[11px] leading-4 text-muted-foreground">
                   已自动补全：{report.repaired.join('；')}
                 </p>
               )}
               {missing !== undefined && missing.length === 0 ? (
                 report.repaired.length === 0 ? (
-                  <p className="text-[11px] leading-4 text-muted">{report.summary}</p>
+                  <p className="text-[11px] leading-4 text-muted-foreground">{report.summary}</p>
                 ) : null
               ) : (
                 <div className="flex flex-wrap items-center gap-2">
                   {(missing?.filter(
                     (entry) => entry.id === 'screen' || entry.id === 'accessibility',
                   ).length ?? 0) > 1 ? (
-                    <p className="w-full text-[11px] leading-4 text-muted">
+                    <p className="w-full text-[11px] leading-4 text-muted-foreground">
                       这两项权限在两个不同的面板里，分别点下面的按钮勾选。
                     </p>
                   ) : null}
-                  <p className="text-[11px] leading-4 text-muted">
+                  <p className="text-[11px] leading-4 text-muted-foreground">
                     还需要：{missing?.map((entry) => entry.label).join('、')}
                   </p>
                   {/* One button per pane: the two grants live in two different

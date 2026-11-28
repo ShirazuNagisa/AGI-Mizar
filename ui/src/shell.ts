@@ -192,6 +192,11 @@ export function panelOpenSettings(): Promise<void> {
   return call<void>('tray_panel_open_settings')
 }
 
+/** Open the settings window, or bring it forward on `tab`. */
+export function settingsWindowOpen(tab: string | null): Promise<void> {
+  return call('settings_window_open', { tab })
+}
+
 // ── The window's own chrome ────────────────────────────────────────────────
 //
 // On macOS the system draws the traffic lights over the page's reserved strip.
