@@ -121,7 +121,23 @@ jobs:
       # The Swift cua-mcp and Rust agi-cua-bridge are part of the signed app
       # bundle. Both must be universal before the outer app is packed.
       - name: Stage the universal computer-use sidecars
-        run: scripts/package-macos-sidecars.sh --universal
+        # The computer-use sidecars are the one step whose failure message nobody can
+        # read without a signed-in browser: the job log needs authentication, and
+        # the annotation the UI shows is "Process completed with exit code 1".
+        # Repeating the tail as annotations puts it where the check-run API and
+        # the run page both show it. Harmless when the step passes.
+        run: |
+          set +e
+          scripts/package-macos-sidecars.sh --universal 2>&1 | tee "$RUNNER_TEMP/sidecars.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "::error::computer-use sidecars failed with exit $status; tail:"
+            tail -n 30 "$RUNNER_TEMP/sidecars.log" | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
+            exit "$status"
+          fi
 
       - name: Sign the staged computer-use sidecars
         env:
