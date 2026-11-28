@@ -38,6 +38,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::server::MizarServer;
+use crate::store::Device;
 
 /// The capability a phone names in its `hello` to ask for a mailbox.
 pub const CAPABILITY: &str = "stash.v1";
@@ -189,6 +190,79 @@ impl From<&JournalEntry> for Entry {
 /// An interval with no text is still part of the turn (the phone uses interval
 /// numbers to order the narration), but a turn whose every interval is empty is
 /// a state change the phone gains nothing from.
+/// Stable journal fingerprint for deduplicating PUTs.
+///
+/// Bundle metadata (`bundleId`, `createdAt`, nonce) changes every attempt; only
+/// the turn body matters for "did the phone already have this text".
+#[derive(Serialize)]
+struct TurnContentDigest {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    turn: u32,
+    #[serde(rename = "startedAt")]
+    started_at: i64,
+    #[serde(rename = "endedAt")]
+    ended_at: i64,
+    state: u8,
+    entries: Vec<Entry>,
+}
+
+/// Hash the plaintext turn fields that define journal content.
+pub fn turn_content_hash(turn: &Turn) -> [u8; 32] {
+    let digest = TurnContentDigest {
+        session_id: turn.session_id.clone(),
+        turn: turn.turn,
+        started_at: turn.started_at,
+        ended_at: turn.ended_at,
+        state: turn.state,
+        entries: turn.entries.clone(),
+    };
+    let bytes = serde_json::to_vec(&digest).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hasher.finalize().into()
+}
+
+/// Seed the offline-stash recipient set at process start.
+pub fn seed_recipients(roster: &[Device], live_sockets: &HashSet<String>) -> HashSet<String> {
+    roster
+        .iter()
+        .filter(|device| {
+            device.is_live() && device.stash_cred.is_some() && !live_sockets.contains(&device.id)
+        })
+        .map(|device| device.id.clone())
+        .collect()
+}
+
+/// Which devices a flush should target.
+pub fn flush_device_ids(
+    recipients: &HashSet<String>,
+    roster: &[Device],
+    exit: bool,
+) -> Vec<String> {
+    if exit {
+        roster
+            .iter()
+            .filter(|device| device.is_live() && device.stash_cred.is_some())
+            .map(|device| device.id.clone())
+            .collect()
+    } else {
+        recipients.iter().cloned().collect()
+    }
+}
+
+/// Whether a successful PUT already carried this journal body.
+pub fn unchanged_since_last_put(
+    last: &HashMap<(String, String), [u8; 32]>,
+    device_id: &str,
+    session_id: &str,
+    turn: &Turn,
+) -> bool {
+    let key = (device_id.to_string(), session_id.to_string());
+    last.get(&key)
+        .is_some_and(|previous| *previous == turn_content_hash(turn))
+}
+
 pub fn turn_of(
     session_id: &str,
     replay: &StreamReplay,
@@ -342,6 +416,8 @@ struct Shared {
     unsupported: Mutex<HashSet<String>>,
     backoff: Mutex<HashMap<(String, String), Backoff>>,
     times: Mutex<TurnTimes>,
+    /// Last successful PUT fingerprint per `(device, session)`.
+    last_put: Mutex<HashMap<(String, String), [u8; 32]>>,
 }
 
 /// The handle the server keeps.
@@ -365,6 +441,8 @@ impl StashManager {
         });
         let mut seed = [0u8; 8];
         rand::rngs::OsRng.fill_bytes(&mut seed);
+        let live = server.stash_live_socket_devices();
+        let recipients = seed_recipients(&server.roster(), &live);
         let shared = Arc::new(Shared {
             core: Arc::clone(server.core()),
             server: Arc::downgrade(server),
@@ -372,10 +450,11 @@ impl StashManager {
             // One value per process: the phone uses it to tell "the desktop
             // restarted" from "the same process caught up".
             epoch: u64::from_le_bytes(seed).max(1),
-            detached: Mutex::new(HashSet::new()),
+            detached: Mutex::new(recipients),
             unsupported: Mutex::new(HashSet::new()),
             backoff: Mutex::new(HashMap::new()),
             times: Mutex::new(TurnTimes::default()),
+            last_put: Mutex::new(HashMap::new()),
         });
         let manager = Arc::new(Self { shared, signals });
         registry()
@@ -497,7 +576,7 @@ async fn run(shared: Arc<Shared>, mut signals: mpsc::UnboundedReceiver<Signal>) 
                     shared.flush().await;
                 }
                 Some(Signal::Flush(done)) => {
-                    shared.flush().await;
+                    shared.flush_on_exit().await;
                     let _ = done.send(());
                 }
             },
@@ -558,6 +637,14 @@ impl Shared {
     }
 
     async fn flush(&self) {
+        self.flush_mode(false).await;
+    }
+
+    async fn flush_on_exit(&self) {
+        self.flush_mode(true).await;
+    }
+
+    async fn flush_mode(&self, exit: bool) {
         let Some(server) = self.server.upgrade() else {
             return;
         };
@@ -576,19 +663,33 @@ impl Shared {
         {
             return;
         }
-        let detached: Vec<String> = self
+        let recipients = self
             .detached
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .cloned()
-            .collect();
-        if detached.is_empty() {
+            .clone();
+        let roster = server.roster();
+        let device_ids = flush_device_ids(&recipients, &roster, exit);
+        if device_ids.is_empty() {
             return;
         }
+        if exit {
+            // The exit path is the only one that writes for a device that still
+            // looks connected, so the count is the difference between "the last
+            // turn went out" and "the mailbox is empty because nothing was
+            // targeted".
+            tracing::info!(
+                devices = device_ids.len(),
+                "stash: writing every registered device before exit"
+            );
+        }
         let streams = self.core.stream_snapshot();
-        let roster = server.roster();
-        for device_id in detached {
+        tracing::debug!(
+            streams = streams.len(),
+            devices = device_ids.len(),
+            "stash: flush candidates"
+        );
+        for device_id in device_ids {
             let Some(device) = roster
                 .iter()
                 .find(|device| device.id == device_id && device.is_live())
@@ -610,6 +711,12 @@ impl Shared {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .stamps(&session_id, replay, now_ms);
                 let Some(turn) = turn_of(&session_id, replay, started_at, ended_at) else {
+                    tracing::debug!(
+                        session = %session_id,
+                        turn = ?replay.turn,
+                        entries = replay.entries.len(),
+                        "stash: nothing to send for this session"
+                    );
                     continue;
                 };
                 let backoff_key = (device.id.clone(), session_id.clone());
@@ -625,6 +732,16 @@ impl Shared {
                         continue;
                     }
                 }
+                {
+                    let last_put = self
+                        .last_put
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if unchanged_since_last_put(&last_put, &device.id, &session_id, &turn) {
+                        continue;
+                    }
+                }
+                let fingerprint = turn_content_hash(&turn);
                 let bundle_id = uuid::Uuid::new_v4().simple().to_string();
                 let bundle = Bundle {
                     v: 1,
@@ -672,6 +789,22 @@ impl Shared {
                 };
                 match self.transport.put(request).await {
                     Ok(()) => {
+                        // The mailbox is the only place these letters exist:
+                        // there is no way to read them back from the relay, and
+                        // a silent success leaves "was it written?" answerable
+                        // only by moving the phone. One line per bundle, at
+                        // info, is what a staged run is checked against.
+                        tracing::info!(
+                            bytes = plaintext.len(),
+                            exit,
+                            session = %session_id,
+                            device = %device.id,
+                            "stash: wrote a bundle"
+                        );
+                        self.last_put
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(backoff_key.clone(), fingerprint);
                         if let Some(backoff) = self
                             .backoff
                             .lock()
@@ -1007,6 +1140,102 @@ mod tests {
             Some(value) => std::env::set_var(key, value),
             None => std::env::remove_var(key),
         }
+    }
+
+    fn sample_device(id: &str, cred: Option<&str>) -> crate::store::Device {
+        crate::store::Device {
+            id: id.to_string(),
+            name: "phone".to_string(),
+            model: None,
+            live_activity_at: None,
+            hardware: None,
+            locale: None,
+            token_hash: "abc".to_string(),
+            stash_cred: cred.map(str::to_string),
+            created_at: 0,
+            last_seen_at: 0,
+            revoked_at: None,
+        }
+    }
+
+    #[test]
+    fn a_registered_offline_phone_is_a_recipient_at_start() {
+        let roster = vec![sample_device("phone-1", Some("cred"))];
+        let recipients = seed_recipients(&roster, &HashSet::new());
+        assert!(recipients.contains("phone-1"));
+        assert_eq!(
+            flush_device_ids(&recipients, &roster, false),
+            vec!["phone-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_live_socket_excludes_continuous_flush() {
+        let roster = vec![sample_device("phone-1", Some("cred"))];
+        let live = HashSet::from([String::from("phone-1")]);
+        assert!(seed_recipients(&roster, &live).is_empty());
+        let mut recipients = seed_recipients(&roster, &HashSet::new());
+        recipients.remove("phone-1");
+        assert!(flush_device_ids(&recipients, &roster, false).is_empty());
+    }
+
+    #[test]
+    fn detach_puts_the_device_back_on_the_recipient_list() {
+        let roster = vec![sample_device("phone-1", Some("cred"))];
+        let mut recipients = seed_recipients(&roster, &HashSet::from([String::from("phone-1")]));
+        assert!(recipients.is_empty());
+        recipients.insert("phone-1".to_string());
+        assert_eq!(
+            flush_device_ids(&recipients, &roster, false),
+            vec!["phone-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn unchanged_journal_skips_a_repeat_put() {
+        let turn = turn_of(
+            "dsh:s",
+            &StreamReplay {
+                turn: Some(1),
+                state: SessionState::Completed,
+                interval: 2,
+                text_seq: 1,
+                entries: vec![JournalEntry {
+                    interval: 2,
+                    state: SessionState::StreamFinal,
+                    text: "done".to_string(),
+                    final_: true,
+                }],
+                truncated: false,
+            },
+            10,
+            20,
+        )
+        .unwrap();
+        let hash = turn_content_hash(&turn);
+        let mut last = HashMap::new();
+        last.insert((String::from("phone-1"), String::from("dsh:s")), hash);
+        assert!(unchanged_since_last_put(&last, "phone-1", "dsh:s", &turn));
+        let mut changed = turn.clone();
+        changed.entries[0].text.push('!');
+        assert!(!unchanged_since_last_put(
+            &last, "phone-1", "dsh:s", &changed
+        ));
+    }
+
+    #[test]
+    fn exit_flush_reaches_never_connected_registered_phones() {
+        let roster = vec![sample_device("phone-1", Some("cred"))];
+        let recipients = HashSet::new();
+        let targets = flush_device_ids(&recipients, &roster, true);
+        assert_eq!(targets, vec!["phone-1".to_string()]);
+    }
+
+    #[test]
+    fn phones_without_stash_cred_are_not_recipients() {
+        let roster = vec![sample_device("phone-1", None)];
+        assert!(seed_recipients(&roster, &HashSet::new()).is_empty());
+        assert!(flush_device_ids(&HashSet::new(), &roster, true).is_empty());
     }
 
     #[test]

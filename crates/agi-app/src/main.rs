@@ -66,6 +66,8 @@ use agi_boot::{boot, BootConfig};
 /// in — that choice is the kernel's preference, not AppKit's — so the icon is
 /// repainted from it, on the main thread, whenever it changes.
 #[cfg(target_os = "macos")]
+mod stash_sleep;
+#[cfg(target_os = "macos")]
 mod dock_icon {
     use objc2::{AnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
@@ -496,6 +498,9 @@ fn main() {
             };
             startup::note("window: created");
 
+            #[cfg(target_os = "macos")]
+            stash_sleep::install();
+
             // A tray icon that failed is a degraded app, not a dead one: the
             // window is the product, and it is already on screen. Taking the
             // launch down over it is what turned one broken shell API into
@@ -645,12 +650,20 @@ fn main() {
             let close = MenuItemBuilder::with_id("close", "Close Window")
                 .accelerator("CmdOrCtrl+W")
                 .build(handle)?;
+            // Quit is this app's own item rather than the platform's, because
+            // the predefined one terminates the process without the event
+            // loop's exit handler -- and that handler is where the mailbox gets
+            // its last bundle. ⌘Q is how a quit actually happens, so it has to
+            // reach the same place the tray's Quit does.
+            let quit = MenuItemBuilder::with_id("quit", "Quit AGI Mizar")
+                .accelerator("CmdOrCtrl+Q")
+                .build(handle)?;
             let app = SubmenuBuilder::new(handle, "AGI Mizar")
                 .about(None)
                 .separator()
                 .item(&close)
                 .separator()
-                .quit()
+                .item(&quit)
                 .build()?;
             // The window is a web view, so ⌘C/⌘V are the Edit menu's items,
             // not the platform's: without this submenu paste into the login
@@ -672,6 +685,11 @@ fn main() {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
+            }
+            if event.id().as_ref() == "quit" {
+                // Same door as the tray's Quit: `exit` raises `ExitRequested`,
+                // which is what flushes the mailbox before the tunnel goes.
+                app.exit(0);
             }
         });
 
