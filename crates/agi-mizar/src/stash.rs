@@ -223,6 +223,19 @@ pub fn turn_content_hash(turn: &Turn) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// A process epoch every client can read back.
+///
+/// The value exists to tell "the desktop restarted" from "the same process
+/// caught up", and it crosses the wire as a JSON number. Clients decode that
+/// number into a *signed* 64-bit integer, so a seed above `i64::MAX` -- half of
+/// all random seeds -- made the whole bundle fail to decode on the phone: the
+/// turn was acknowledged and thrown away, and the only symptom was a pull that
+/// reported `0 opened`. Masking to 63 bits keeps every process distinct while
+/// keeping the number readable.
+pub fn wire_epoch(seed: u64) -> u64 {
+    (seed & i64::MAX as u64).max(1)
+}
+
 /// Seed the offline-stash recipient set at process start.
 pub fn seed_recipients(roster: &[Device], live_sockets: &HashSet<String>) -> HashSet<String> {
     roster
@@ -449,7 +462,7 @@ impl StashManager {
             transport,
             // One value per process: the phone uses it to tell "the desktop
             // restarted" from "the same process caught up".
-            epoch: u64::from_le_bytes(seed).max(1),
+            epoch: wire_epoch(u64::from_le_bytes(seed)),
             detached: Mutex::new(recipients),
             unsupported: Mutex::new(HashSet::new()),
             backoff: Mutex::new(HashMap::new()),
@@ -1229,6 +1242,17 @@ mod tests {
         let recipients = HashSet::new();
         let targets = flush_device_ids(&recipients, &roster, true);
         assert_eq!(targets, vec!["phone-1".to_string()]);
+    }
+
+    /// A seed above `i64::MAX` made every bundle from that process undecodable
+    /// on the phone, which read as "the mailbox is empty".
+    #[test]
+    fn a_process_epoch_fits_a_signed_client_integer() {
+        assert_eq!(wire_epoch(0), 1);
+        assert_eq!(wire_epoch(7), 7);
+        assert!(wire_epoch(u64::MAX) <= i64::MAX as u64);
+        // Distinct processes keep distinct epochs: only the top bit is dropped.
+        assert_ne!(wire_epoch(u64::MAX), wire_epoch(1));
     }
 
     #[test]
