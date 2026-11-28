@@ -38,7 +38,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use agi_computer_use::protocol::BridgeEventKind;
-use agi_computer_use::ApprovalView;
+use agi_computer_use::{
+    ApprovalView, ControlState, DshCallActivitySnapshot, DshCallIdentity, DshCallPhase,
+};
 use agi_core::computer_use::{ComputerUseHostStatus, StartOptions};
 use agi_core::computer_use_enrollment::{
     current_dsh_enrollment_id, disable_all_dsh_computer_use, disable_dsh_computer_use,
@@ -47,9 +49,12 @@ use agi_core::computer_use_enrollment::{
 use agi_core::tools::{self, COMPUTER_USE};
 use serde::Serialize;
 use tauri::{AppHandle, WebviewWindow};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, OwnedMutexGuard};
+
+use crate::computer_use_confirmation::ConfirmationChoice;
 
 const MAIN_WINDOW_LABEL: &str = "main";
+const HUD_WINDOW_LABEL: &str = "computer-use-hud";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -100,11 +105,11 @@ struct Attachment {
 }
 
 static ATTACHMENT: OnceLock<Attachment> = OnceLock::new();
-static ACTIVE: OnceLock<Mutex<Option<ActiveEnrollment>>> = OnceLock::new();
+static ACTIVE: OnceLock<Arc<Mutex<Option<ActiveEnrollment>>>> = OnceLock::new();
 static OWNS_BROKER: AtomicBool = AtomicBool::new(false);
 
-fn active() -> &'static Mutex<Option<ActiveEnrollment>> {
-    ACTIVE.get_or_init(|| Mutex::new(None))
+fn active() -> &'static Arc<Mutex<Option<ActiveEnrollment>>> {
+    ACTIVE.get_or_init(|| Arc::new(Mutex::new(None)))
 }
 
 /// The broker client and session a native confirmation was about.
@@ -228,6 +233,113 @@ fn verify_webview(webview: &WebviewWindow) -> Result<&'static Attachment, String
         return Err("主窗口已离开当前内核 origin，控制保持关闭".to_string());
     }
     Ok(attachment)
+}
+
+pub(crate) fn verify_main_snapshot_webview(
+    webview: &WebviewWindow,
+) -> Result<Arc<agi_core::Core>, String> {
+    verify_webview(webview).map(|attachment| Arc::clone(&attachment.core))
+}
+
+/// The active DSH enrollment, while its owner lock is held.
+///
+/// The profile switch and teardown paths mutate [`ActiveEnrollment`] under the
+/// same lock, so a caller that keeps this value alive cannot race a profile or
+/// runtime swap. The core clone is the exact host registered with this owner.
+pub(crate) struct MainActiveComputerUseOwner {
+    _owner: OwnedMutexGuard<Option<ActiveEnrollment>>,
+    core: Arc<agi_core::Core>,
+    profile: String,
+    enrollment_id: String,
+}
+
+impl MainActiveComputerUseOwner {
+    pub(crate) fn core(&self) -> &Arc<agi_core::Core> {
+        &self.core
+    }
+
+    pub(crate) fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    pub(crate) fn enrollment_id(&self) -> &str {
+        &self.enrollment_id
+    }
+}
+
+/// Gate a main-window operation on the one active DSH-owned broker.
+///
+/// This deliberately avoids doctor/readiness and the broker actor: it proves the
+/// caller is the registered kernel root, reads the active enrollment under its
+/// owner lock, and checks that the exact enrollment ID is still the managed entry
+/// in that profile. The returned lease keeps profile/runtime changes out until
+/// the caller drops it.
+pub(crate) async fn main_active_computer_use_owner(
+    webview: &WebviewWindow,
+) -> Result<Option<MainActiveComputerUseOwner>, String> {
+    let attachment = verify_webview(webview)?;
+    let core = Arc::clone(&attachment.core);
+    if !core.preferences_tool_prefs().computer_use || !core.computer_use().status().listener_running
+    {
+        return Ok(None);
+    }
+
+    let owner = active().clone().lock_owned().await;
+    let (profile, enrollment_id) = {
+        let Some(active) = owner.as_ref() else {
+            return Ok(None);
+        };
+        if active.profile.name.trim().is_empty() || active.enrollment_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let current_enrollment = match current_dsh_enrollment_id(&active.profile.dir)
+            .ok()
+            .flatten()
+        {
+            Some(enrollment_id) => enrollment_id,
+            None => return Ok(None),
+        };
+        if current_enrollment != active.enrollment_id {
+            return Ok(None);
+        }
+        (active.profile.name.clone(), active.enrollment_id.clone())
+    };
+    if !core.preferences_tool_prefs().computer_use || !core.computer_use().status().listener_running
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(MainActiveComputerUseOwner {
+        _owner: owner,
+        core,
+        profile,
+        enrollment_id,
+    }))
+}
+
+fn has_hud_route(url: &tauri::Url) -> bool {
+    let mut hud = url.query_pairs().filter(|(key, _)| key == "hud");
+    matches!((hud.next(), hud.next()), (Some((_, value)), None) if value == "1")
+}
+
+fn is_hud_snapshot_page(url: &tauri::Url, registered: &KernelOrigin) -> bool {
+    url.path() == "/"
+        && has_hud_route(url)
+        && KernelOrigin::parse(url).is_ok_and(|current| registered.matches(&current))
+}
+
+pub(crate) fn verify_hud_snapshot_webview(webview: &WebviewWindow) -> Result<(), String> {
+    if webview.label() != HUD_WINDOW_LABEL {
+        return Err("只允许 Computer Use 悬浮指示器读取快照".to_string());
+    }
+    let current = webview
+        .url()
+        .map_err(|_| "无法读取 Computer Use 悬浮指示器当前页面".to_string())?;
+    let attachment = attachment()?;
+    if !is_hud_snapshot_page(&current, &attachment.origin) {
+        return Err("Computer Use 悬浮指示器已离开当前内核 HUD 页面".to_string());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -623,6 +735,80 @@ fn approval_message(approval: &ApprovalView) -> String {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScopedTakeoverTarget {
+    approval_id: String,
+    identity: DshCallIdentity,
+}
+
+fn valid_dsh_identity(identity: &DshCallIdentity) -> bool {
+    !identity.session_id.trim().is_empty()
+        && identity.turn > 0
+        && !identity.call_id.trim().is_empty()
+        && !identity.root_call_id.trim().is_empty()
+}
+
+/// Prove that the live scoped activity snapshot names this exact approval.
+///
+/// The actionable fields come from the same registry lock as the public
+/// activity list. Every join below is exact; no "first pending approval" or
+/// bridge-session fallback is allowed.
+fn scoped_takeover_target(
+    snapshot: &DshCallActivitySnapshot,
+    approval: &ApprovalView,
+    active_enrollment_id: &str,
+) -> Option<ScopedTakeoverTarget> {
+    if snapshot.state != ControlState::AwaitingApproval
+        || active_enrollment_id.trim().is_empty()
+        || approval.client_id != active_enrollment_id
+        || snapshot.actionable_approval_id.as_deref() != Some(approval.approval_id.as_str())
+    {
+        return None;
+    }
+
+    let identity = snapshot.actionable_identity.as_ref()?;
+    let owner = snapshot.actionable_owner.as_ref()?;
+    if !valid_dsh_identity(identity)
+        || owner.client_id != active_enrollment_id
+        || owner.session_id.trim().is_empty()
+    {
+        return None;
+    }
+
+    let activity = snapshot
+        .activities
+        .iter()
+        .find(|activity| &activity.identity == identity)?;
+    if activity.bridge_owner != *owner
+        || activity.phase != DshCallPhase::AwaitingApproval
+        || activity.tool != approval.tool
+    {
+        return None;
+    }
+
+    Some(ScopedTakeoverTarget {
+        approval_id: approval.approval_id.clone(),
+        identity: identity.clone(),
+    })
+}
+
+fn scoped_approval_message(approval: &ApprovalView, target: &ScopedTakeoverTarget) -> String {
+    format!(
+        "DSH 会话 `{}` · 第 {} 轮 · 调用 `{}`\n{}",
+        target.identity.session_id,
+        target.identity.turn,
+        target.identity.call_id,
+        approval_message(approval)
+    )
+}
+
+fn scoped_takeover_reason(target: &ScopedTakeoverTarget) -> String {
+    format!(
+        "AGI Mizar 原生确认接管 DSH 会话 {} 第 {} 轮调用 {}",
+        target.identity.session_id, target.identity.turn, target.identity.call_id
+    )
+}
+
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -866,7 +1052,22 @@ fn spawn_approval_task(
                         continue;
                     };
                     let title = "DSH Computer Use 请求".to_string();
-                    let message = approval_message(&before_approval);
+                    let takeover_target = core
+                        .computer_use()
+                        .activity_snapshot()
+                        .ok()
+                        .flatten()
+                        .and_then(|snapshot| {
+                            scoped_takeover_target(
+                                &snapshot,
+                                &before_approval,
+                                &allowed_enrollment_id,
+                            )
+                        });
+                    let message = takeover_target
+                        .as_ref()
+                        .map(|target| scoped_approval_message(&before_approval, target))
+                        .unwrap_or_else(|| approval_message(&before_approval));
                     // Read the switch here, per call: turning it off must take
                     // effect on the next request, without restarting anything.
                     let session_approval_enabled =
@@ -891,7 +1092,16 @@ fn spawn_approval_task(
                         // permits acting. The broker still runs its own control
                         // ownership checks when it executes the call; all this
                         // skips is the extra app-level dialog.
-                        Ok(true)
+                        Ok(ConfirmationChoice::ExplicitAllow)
+                    } else if takeover_target.is_some() {
+                        crate::computer_use_confirmation::confirm_with_takeover(
+                            &app,
+                            title,
+                            message,
+                            "允许这一次".to_string(),
+                            "接管此轮".to_string(),
+                        )
+                        .await
                     } else {
                         crate::computer_use_confirmation::confirm(
                             &app,
@@ -900,7 +1110,92 @@ fn spawn_approval_task(
                             "允许这一次".to_string(),
                         )
                         .await
+                        .map(|allowed| {
+                            if allowed {
+                                ConfirmationChoice::ExplicitAllow
+                            } else {
+                                ConfirmationChoice::DenyOrDismiss
+                            }
+                        })
                     };
+                    if matches!(decision, Ok(ConfirmationChoice::Takeover)) {
+                        let Some(before_target) = takeover_target.as_ref() else {
+                            let _ = core
+                                .computer_use()
+                                .deny(&approval.approval_id)
+                                .await;
+                            continue;
+                        };
+                        if !crate::computer_use_confirmation::local_console_present(&app).await {
+                            let _ = core
+                                .computer_use()
+                                .deny(&approval.approval_id)
+                                .await;
+                            continue;
+                        }
+                        let after_snapshot = match core.computer_use().snapshot().await {
+                            Ok(Some(snapshot)) => snapshot,
+                            Ok(None) => return,
+                            Err(_) => {
+                                close_owned_host(
+                                    &core,
+                                    "DSH Computer Use broker snapshot failed before scoped takeover",
+                                )
+                                .await;
+                                return;
+                            }
+                        };
+                        let Some(after_approval) = live_approval(
+                            &after_snapshot,
+                            &approval.approval_id,
+                            &allowed_enrollment_id,
+                        ) else {
+                            continue;
+                        };
+                        if after_approval.client_id != before_approval.client_id
+                            || after_approval.tool != before_approval.tool
+                            || after_approval.action_digest != before_approval.action_digest
+                        {
+                            let _ = core
+                                .computer_use()
+                                .deny(&approval.approval_id)
+                                .await;
+                            continue;
+                        }
+                        let after_target = core
+                            .computer_use()
+                            .activity_snapshot()
+                            .ok()
+                            .flatten()
+                            .and_then(|snapshot| {
+                                scoped_takeover_target(
+                                    &snapshot,
+                                    &after_approval,
+                                    &allowed_enrollment_id,
+                                )
+                            });
+                        if after_target.as_ref() != Some(before_target) {
+                            let _ = core
+                                .computer_use()
+                                .deny(&approval.approval_id)
+                                .await;
+                            continue;
+                        }
+                        if let Err(error) = core
+                            .computer_use()
+                            .takeover_for(
+                                after_target.expect("checked above").identity,
+                                Some(scoped_takeover_reason(before_target)),
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                "scoped DSH takeover failed closed for approval {}: {error}",
+                                before_target.approval_id
+                            );
+                        }
+                        continue;
+                    }
                     let after_snapshot = match core.computer_use().snapshot().await {
                         Ok(Some(snapshot)) => snapshot,
                         Ok(None) => return,
@@ -926,7 +1221,7 @@ fn spawn_approval_task(
                         continue;
                     }
                     match decision {
-                        Ok(true) => {
+                        Ok(ConfirmationChoice::ExplicitAllow) => {
                             if core
                                 .computer_use()
                                 .approve(&approval.approval_id)
@@ -948,7 +1243,9 @@ fn spawn_approval_task(
                                 });
                             }
                         }
-                        Ok(false) | Err(_) => {
+                        Ok(ConfirmationChoice::DenyOrDismiss)
+                        | Ok(ConfirmationChoice::Takeover)
+                        | Err(_) => {
                             let _ = core
                                 .computer_use()
                                 .deny(&approval.approval_id)
@@ -1021,6 +1318,26 @@ mod tests {
         let expected = KernelOrigin::parse(&url("http://127.0.0.1:4312/")).unwrap();
         let current = KernelOrigin::parse(&url("http://127.0.0.1:4313/")).unwrap();
         assert!(!expected.matches(&current));
+    }
+
+    #[test]
+    fn computer_use_hud_route_requires_registered_origin_path_and_query() {
+        let registered = KernelOrigin::parse(&url("http://127.0.0.1:4312/")).unwrap();
+        for value in [
+            "http://127.0.0.1:4312/?hud=1&profile=desktop",
+            "http://127.0.0.1:4312/?profile=desktop&hud=1",
+        ] {
+            assert!(is_hud_snapshot_page(&url(value), &registered), "{value}");
+        }
+        for value in [
+            "http://127.0.0.1:4313/?hud=1",
+            "http://127.0.0.1:4312/other?hud=1",
+            "http://127.0.0.1:4312/?profile=desktop",
+            "http://127.0.0.1:4312/?hud=0",
+            "http://127.0.0.1:4312/?hud=1&hud=0",
+        ] {
+            assert!(!is_hud_snapshot_page(&url(value), &registered), "{value}");
+        }
     }
 
     #[test]
@@ -1116,6 +1433,147 @@ mod tests {
             ..snapshot
         };
         assert!(live_approval(&expired, "approval-1", "enrollment-a").is_none());
+    }
+
+    fn scoped_approval() -> ApprovalView {
+        let now = now_unix_ms();
+        ApprovalView {
+            approval_id: "approval-1".to_string(),
+            client_id: "enrollment-a".to_string(),
+            session_id: "bridge-session-a".to_string(),
+            tool: "click".to_string(),
+            app_bundle_id: Some("com.example.app".to_string()),
+            window_id: Some("window-1".to_string()),
+            action_digest: "digest".to_string(),
+            created_at_unix_ms: now,
+            expires_at_unix_ms: now.saturating_add(60_000),
+        }
+    }
+
+    fn scoped_identity() -> DshCallIdentity {
+        DshCallIdentity {
+            session_id: "dsh-session-a".to_string(),
+            turn: 7,
+            call_id: "call-a".to_string(),
+            root_call_id: "root-a".to_string(),
+        }
+    }
+
+    fn scoped_activity(
+        identity: DshCallIdentity,
+        owner: agi_computer_use::ClientSessionKey,
+        phase: DshCallPhase,
+        tool: &str,
+    ) -> agi_computer_use::DshCallActivity {
+        agi_computer_use::DshCallActivity {
+            identity,
+            bridge_owner: owner,
+            tool: tool.to_string(),
+            phase,
+            message: None,
+            percent: None,
+            app_bundle_id: Some("com.example.app".to_string()),
+            window_id: Some("window-1".to_string()),
+        }
+    }
+
+    fn scoped_snapshot(
+        approval_id: &str,
+        owner: agi_computer_use::ClientSessionKey,
+        identity: DshCallIdentity,
+        activity: agi_computer_use::DshCallActivity,
+    ) -> DshCallActivitySnapshot {
+        DshCallActivitySnapshot {
+            state: ControlState::AwaitingApproval,
+            state_epoch: 11,
+            control_owner: None,
+            input_lease: None,
+            actionable_owner: Some(owner),
+            actionable_identity: Some(identity),
+            actionable_approval_id: Some(approval_id.to_string()),
+            activities: vec![activity],
+        }
+    }
+
+    #[test]
+    fn scoped_takeover_gate_requires_exact_approval_identity_and_enrollment() {
+        let approval = scoped_approval();
+        let identity = scoped_identity();
+        let owner = agi_computer_use::ClientSessionKey::new("enrollment-a", "bridge-session-a");
+        let snapshot = scoped_snapshot(
+            "approval-1",
+            owner.clone(),
+            identity.clone(),
+            scoped_activity(
+                identity.clone(),
+                owner,
+                DshCallPhase::AwaitingApproval,
+                "click",
+            ),
+        );
+
+        let target =
+            scoped_takeover_target(&snapshot, &approval, "enrollment-a").expect("exact gate");
+        assert_eq!(target.approval_id, "approval-1");
+        assert_eq!(target.identity, identity);
+
+        let message = scoped_approval_message(&approval, &target);
+        assert!(message.contains("dsh-session-a"));
+        assert!(message.contains("第 7 轮"));
+        assert!(message.contains("call-a"));
+    }
+
+    #[test]
+    fn scoped_takeover_gate_rejects_wrong_approval_or_enrollment() {
+        let approval = scoped_approval();
+        let identity = scoped_identity();
+        let owner = agi_computer_use::ClientSessionKey::new("enrollment-a", "bridge-session-a");
+        let snapshot = scoped_snapshot(
+            "approval-1",
+            owner.clone(),
+            identity.clone(),
+            scoped_activity(identity, owner, DshCallPhase::AwaitingApproval, "click"),
+        );
+
+        let mut wrong_approval = snapshot.clone();
+        wrong_approval.actionable_approval_id = Some("approval-2".to_string());
+        assert!(scoped_takeover_target(&wrong_approval, &approval, "enrollment-a").is_none());
+
+        let wrong_owner =
+            agi_computer_use::ClientSessionKey::new("enrollment-b", "bridge-session-a");
+        let mut wrong_owner_snapshot = snapshot.clone();
+        wrong_owner_snapshot.actionable_owner = Some(wrong_owner);
+        assert!(scoped_takeover_target(&wrong_owner_snapshot, &approval, "enrollment-a").is_none());
+
+        let wrong_approval_owner = ApprovalView {
+            client_id: "enrollment-b".to_string(),
+            ..approval
+        };
+        assert!(scoped_takeover_target(&snapshot, &wrong_approval_owner, "enrollment-a").is_none());
+    }
+
+    #[test]
+    fn scoped_takeover_gate_fails_closed_when_identity_or_phase_changes() {
+        let approval = scoped_approval();
+        let identity = scoped_identity();
+        let owner = agi_computer_use::ClientSessionKey::new("enrollment-a", "bridge-session-a");
+        let snapshot = scoped_snapshot(
+            "approval-1",
+            owner.clone(),
+            identity.clone(),
+            scoped_activity(identity, owner, DshCallPhase::AwaitingApproval, "click"),
+        );
+
+        let mut changed_identity = snapshot.clone();
+        changed_identity.actionable_identity = Some(DshCallIdentity {
+            call_id: "call-b".to_string(),
+            ..scoped_identity()
+        });
+        assert!(scoped_takeover_target(&changed_identity, &approval, "enrollment-a").is_none());
+
+        let mut already_taken_over = snapshot;
+        already_taken_over.activities[0].phase = DshCallPhase::Takeover;
+        assert!(scoped_takeover_target(&already_taken_over, &approval, "enrollment-a").is_none());
     }
 
     fn key(client: &str, session: &str) -> SessionKey {

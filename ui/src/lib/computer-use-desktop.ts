@@ -113,6 +113,31 @@ export interface ComputerUseControlActionResponse {
   view: ComputerUseControlView
 }
 
+export interface ComputerUseActivityIdentity {
+  sessionId: string
+  turn: number
+  callId: string
+  rootCallId: string
+}
+
+export type ComputerUseActivityPhase =
+  | 'awaiting_approval'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'takeover'
+  | 'paused'
+
+export interface ComputerUseActivityView {
+  identity: ComputerUseActivityIdentity
+  tool: string
+  phase: ComputerUseActivityPhase
+  message?: string | null
+  percent?: number | null
+  appBundleId?: string | null
+  windowId?: string | null
+}
+
 type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>
 
 function bridge(): Invoke | null {
@@ -215,6 +240,22 @@ export function computerUseControlTakeover(
   reason?: string,
 ): Promise<ComputerUseControlActionResponse> {
   return controlAction('computer_use_control_takeover', profile, reason)
+}
+
+/**
+ * Take over only the displayed activity.
+ *
+ * The host must compare this identity with its live activity before changing
+ * the broker. The frontend never substitutes a profile-wide control here.
+ */
+export function computerUseActivityTakeover(
+  identity: ComputerUseActivityIdentity,
+  reason?: string,
+): Promise<ComputerUseControlActionResponse> {
+  return call<ComputerUseControlActionResponse>('computer_use_activity_takeover', {
+    identity,
+    reason,
+  })
 }
 
 export function computerUseControlStop(

@@ -82,9 +82,10 @@ impl LocalPresence {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConfirmationChoice {
+pub(crate) enum ConfirmationChoice {
     DenyOrDismiss,
     ExplicitAllow,
+    Takeover,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +99,12 @@ impl ConfirmationOutcome {
     fn approved(self) -> bool {
         self.before.permits_confirmation()
             && self.choice == ConfirmationChoice::ExplicitAllow
+            && self.after.permits_confirmation()
+    }
+
+    fn takes_over(self) -> bool {
+        self.before.permits_confirmation()
+            && self.choice == ConfirmationChoice::Takeover
             && self.after.permits_confirmation()
     }
 }
@@ -116,12 +123,37 @@ pub(crate) async fn confirm(
 ) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
     {
-        confirm_macos(app, title, message, allow_label).await
+        Ok(confirm_macos(app, title, message, allow_label, None).await?
+            == ConfirmationChoice::ExplicitAllow)
     }
 
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, title, message, allow_label);
+        Err("native Computer Use confirmation is only supported on macOS".to_string())
+    }
+}
+
+/// Ask for one ordinary approval or the explicitly scoped takeover choice.
+///
+/// Callers must only use this after proving that the live broker snapshot names
+/// this exact approval as the current actionable DSH invocation. The native
+/// gate itself still applies local-presence checks before and after the alert.
+pub(crate) async fn confirm_with_takeover(
+    app: &tauri::AppHandle,
+    title: String,
+    message: String,
+    allow_label: String,
+    takeover_label: String,
+) -> Result<ConfirmationChoice, String> {
+    #[cfg(target_os = "macos")]
+    {
+        confirm_macos(app, title, message, allow_label, Some(takeover_label)).await
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, title, message, allow_label, takeover_label);
         Err("native Computer Use confirmation is only supported on macOS".to_string())
     }
 }
@@ -168,7 +200,8 @@ async fn confirm_macos(
     title: String,
     message: String,
     allow_label: String,
-) -> Result<bool, String> {
+    takeover_label: Option<String>,
+) -> Result<ConfirmationChoice, String> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
         // The future may have been cancelled before the AppKit turn arrived.
@@ -179,14 +212,19 @@ async fn confirm_macos(
         // `NSAlert.runModal` pumps AppKit. Another queued confirmation can
         // therefore run while the first alert is still modal.
         let Some(_guard) = SingleFlightGuard::try_acquire() else {
-            let _ = sender.send(Ok(false));
+            let _ = sender.send(Ok(ConfirmationChoice::DenyOrDismiss));
             return;
         };
         if sender.is_closed() {
             return;
         }
 
-        let _ = sender.send(show_confirmation(title, message, allow_label));
+        let _ = sender.send(show_confirmation(
+            title,
+            message,
+            allow_label,
+            takeover_label.as_deref(),
+        ));
     })
     .map_err(|error| format!("could not schedule native confirmation: {error}"))?;
 
@@ -196,24 +234,37 @@ async fn confirm_macos(
 }
 
 #[cfg(target_os = "macos")]
-fn show_confirmation(title: String, message: String, allow_label: String) -> Result<bool, String> {
+fn show_confirmation(
+    title: String,
+    message: String,
+    allow_label: String,
+    takeover_label: Option<&str>,
+) -> Result<ConfirmationChoice, String> {
     use objc2::MainThreadMarker;
 
     let mtm = MainThreadMarker::new()
         .ok_or_else(|| "native confirmation must run on the AppKit main thread".to_string())?;
     let before = current_local_presence(mtm);
     if !before.permits_confirmation() {
-        return Ok(false);
+        return Ok(ConfirmationChoice::DenyOrDismiss);
     }
 
-    let choice = run_native_alert(mtm, &title, &message, &allow_label)?;
+    let choice = run_native_alert(mtm, &title, &message, &allow_label, takeover_label)?;
     let after = current_local_presence(mtm);
-    Ok(ConfirmationOutcome {
+    let outcome = ConfirmationOutcome {
         before,
         choice,
         after,
-    }
-    .approved())
+    };
+    Ok(match choice {
+        ConfirmationChoice::ExplicitAllow if outcome.approved() => {
+            ConfirmationChoice::ExplicitAllow
+        }
+        ConfirmationChoice::Takeover if outcome.takes_over() => ConfirmationChoice::Takeover,
+        ConfirmationChoice::DenyOrDismiss
+        | ConfirmationChoice::ExplicitAllow
+        | ConfirmationChoice::Takeover => ConfirmationChoice::DenyOrDismiss,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -222,8 +273,9 @@ fn run_native_alert(
     title: &str,
     message: &str,
     allow_label: &str,
+    takeover_label: Option<&str>,
 ) -> Result<ConfirmationChoice, String> {
-    use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn, NSAlertStyle};
+    use objc2_app_kit::{NSAlert, NSAlertStyle};
     use objc2_foundation::NSString;
 
     let alert = NSAlert::new(mtm);
@@ -233,18 +285,34 @@ fn run_native_alert(
 
     let deny = alert.addButtonWithTitle(&NSString::from_str("拒绝"));
     let allow = alert.addButtonWithTitle(&NSString::from_str(allow_label));
+    let takeover = takeover_label.map(|label| alert.addButtonWithTitle(&NSString::from_str(label)));
 
     // Escape dismisses as denial. The allow button has no Return key equivalent;
     // Enter can only apply after the person has explicitly moved focus to it.
     deny.setKeyEquivalent(&NSString::from_str("\u{1b}"));
     allow.setKeyEquivalent(&NSString::from_str(""));
+    if let Some(takeover) = takeover.as_ref() {
+        takeover.setKeyEquivalent(&NSString::from_str(""));
+    }
     let _ = alert.window().makeFirstResponder(Some(deny.as_ref()));
 
     let response = alert.runModal();
+    Ok(alert_response_choice(response, takeover.is_some()))
+}
+
+#[cfg(target_os = "macos")]
+fn alert_response_choice(
+    response: objc2_app_kit::NSModalResponse,
+    takeover_offered: bool,
+) -> ConfirmationChoice {
+    use objc2_app_kit::{NSAlertSecondButtonReturn, NSAlertThirdButtonReturn};
+
     if response == NSAlertSecondButtonReturn {
-        Ok(ConfirmationChoice::ExplicitAllow)
+        ConfirmationChoice::ExplicitAllow
+    } else if takeover_offered && response == NSAlertThirdButtonReturn {
+        ConfirmationChoice::Takeover
     } else {
-        Ok(ConfirmationChoice::DenyOrDismiss)
+        ConfirmationChoice::DenyOrDismiss
     }
 }
 
@@ -469,6 +537,60 @@ mod tests {
     }
 
     #[test]
+    fn takeover_requires_local_presence_before_and_after_the_alert() {
+        let outcome = ConfirmationOutcome {
+            before: present(),
+            choice: ConfirmationChoice::Takeover,
+            after: present(),
+        };
+        assert!(outcome.takes_over());
+        assert!(!outcome.approved());
+
+        let backgrounded_after = ConfirmationOutcome {
+            after: LocalPresence {
+                app_active: false,
+                ..present()
+            },
+            ..outcome
+        };
+        assert!(!backgrounded_after.takes_over());
+    }
+
+    #[test]
+    fn allow_and_dismiss_are_not_takeover_choices() {
+        for choice in [
+            ConfirmationChoice::DenyOrDismiss,
+            ConfirmationChoice::ExplicitAllow,
+        ] {
+            let outcome = ConfirmationOutcome {
+                before: present(),
+                choice,
+                after: present(),
+            };
+            assert!(!outcome.takes_over(), "{choice:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_third_button_is_takeover_only_when_the_scoped_choice_was_offered() {
+        use objc2_app_kit::{NSAlertSecondButtonReturn, NSAlertThirdButtonReturn};
+
+        assert_eq!(
+            super::alert_response_choice(NSAlertSecondButtonReturn, false),
+            ConfirmationChoice::ExplicitAllow
+        );
+        assert_eq!(
+            super::alert_response_choice(NSAlertThirdButtonReturn, false),
+            ConfirmationChoice::DenyOrDismiss
+        );
+        assert_eq!(
+            super::alert_response_choice(NSAlertThirdButtonReturn, true),
+            ConfirmationChoice::Takeover
+        );
+    }
+
+    #[test]
     fn missing_or_false_session_facts_fail_closed() {
         let missing = LocalPresence {
             on_console: None,
@@ -635,6 +757,7 @@ mod tests {
     #[test]
     fn confirmation_entry_point_is_mounted_on_supported_test_targets() {
         let _entry_point = super::confirm;
+        let _scoped_entry_point = super::confirm_with_takeover;
         let _presence_probe = super::local_console_present;
     }
 }

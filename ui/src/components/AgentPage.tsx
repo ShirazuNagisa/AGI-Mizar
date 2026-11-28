@@ -15,6 +15,10 @@ import { formatAmount } from '../format'
 import { Button } from './ui/button'
 import { Toolbar } from './Toolbar'
 import { DshPluginHint } from './DshPluginHint'
+import {
+  ComputerUseActivity,
+  useComputerUseActivity,
+} from './computer-use/ComputerUseActivity'
 import { ENGINE_MARKS, Spinner } from '../icons'
 import { cn, failureMessage } from '../lib/utils'
 import { isWindows } from '../platform'
@@ -27,6 +31,8 @@ interface AgentPageProps {
   plugin: DshPluginView | null | undefined
   /** The rows the engine has found, including GUI-created sessions. */
   sessions: Session[]
+  /** Whether the `computer-use` tool is enabled; only the DSH page can show it. */
+  computerUseActivityEnabled?: boolean
   onReconnect: (engine: EngineId) => Promise<void>
 }
 
@@ -39,7 +45,15 @@ interface AgentPageProps {
  * never configured" are different problems with different fixes: one is a trip to
  * a terminal, the other is one click.
  */
-export function AgentPage({ tab, status, kernel, plugin, sessions, onReconnect }: AgentPageProps) {
+export function AgentPage({
+  tab,
+  status,
+  kernel,
+  plugin,
+  sessions,
+  computerUseActivityEnabled = false,
+  onReconnect,
+}: AgentPageProps) {
   const { engine, name, surface } = tab
   const connected = status?.connected ?? false
   const engaged = status?.engaged === true
@@ -248,7 +262,12 @@ export function AgentPage({ tab, status, kernel, plugin, sessions, onReconnect }
             revision={dependencyRevision}
           />
 
-          <RecentSessions tab={tab} sessions={sessions} kernel={kernel} />
+          <RecentSessions
+            tab={tab}
+            sessions={sessions}
+            kernel={kernel}
+            computerUseActivityEnabled={computerUseActivityEnabled}
+          />
 
           {engine === 'dsh' ? (
             <PluginSection kernel={kernel} plugin={plugin ?? null} />
@@ -306,16 +325,21 @@ function RecentSessions({
   tab,
   sessions,
   kernel,
+  computerUseActivityEnabled,
 }: {
   tab: AgentTab
   sessions: Session[]
   kernel: Kernel
+  computerUseActivityEnabled: boolean
 }) {
   const { engine } = tab
   const rows = sessions
     .filter((session) => sessionOnSurface(session, tab) && session.origin === null)
     .sort((left, right) => right.updated_at - left.updated_at)
     .slice(0, 8)
+  const activityController = useComputerUseActivity(
+    engine === 'dsh' && computerUseActivityEnabled && rows.length > 0,
+  )
   const [open, setOpen] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
@@ -440,6 +464,10 @@ function RecentSessions({
                   </div>
                 </div>
               </div>
+              <ComputerUseActivity
+                controller={activityController}
+                sessionKey={session.key}
+              />
               {open === session.key ? (
                 <SessionMessages kernel={kernel} session={session.key} />
               ) : null}

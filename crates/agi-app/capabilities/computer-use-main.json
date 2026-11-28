@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "computer-use-main",
+  "description": "The main kernel page may take over one exact DSH-scoped Computer Use activity. The Rust command verifies the registered loopback root and active DSH enrollment owner.",
+  "remote": {
+    "urls": ["http://127.0.0.1:*"]
+  },
+  "local": false,
+  "windows": ["main"],
+  "permissions": ["allow-computer-use-activity-takeover"]
+}

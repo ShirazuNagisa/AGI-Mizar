@@ -95,7 +95,7 @@ pub trait SidecarEventHandle: Send {
     fn bind_request(
         &mut self,
         stdio_request_id: u64,
-        bridge_request_id: &str,
+        event_correlation_id: &str,
     ) -> Result<(), CuaError>;
     fn clear_request(&mut self, stdio_request_id: u64);
     fn poll_failure(&mut self) -> Result<(), CuaError>;
@@ -179,28 +179,28 @@ impl StdioSidecar {
         self
     }
 
-    /// Invoke a tool with an explicit bridge request ID for its event stream.
+    /// Invoke a tool with an explicit request correlation value for its stream.
     pub fn call_tool_for_request(
         &mut self,
-        bridge_request_id: &str,
+        request_id: &str,
         tool: &str,
         arguments: &Value,
     ) -> Result<Value, CuaError> {
-        validate_bridge_request_id(bridge_request_id)?;
+        validate_bridge_request_id(request_id)?;
         self.activate()?;
         self.ensure_event_healthy()?;
         let result = self
             .session
             .as_mut()
             .expect("activated session")
-            .call_tool_for_request(bridge_request_id, tool, arguments, self.request_timeout);
+            .call_tool_for_request(request_id, tool, arguments, self.request_timeout);
         self.finish_attempt(result)
     }
 
     /// Explicit cancellation-aware request correlation API.
     pub fn call_tool_cancellable_for_request(
         &mut self,
-        bridge_request_id: &str,
+        event_correlation_id: &str,
         tool: &str,
         arguments: &Value,
         cancel: &SidecarCancelToken,
@@ -210,7 +210,7 @@ impl StdioSidecar {
                 "sidecar adapter does not support bounded cancellation",
             ));
         }
-        validate_bridge_request_id(bridge_request_id)?;
+        validate_bridge_request_id(event_correlation_id)?;
         if cancel.is_cancelled() {
             return Err(cancelled_error());
         }
@@ -221,7 +221,7 @@ impl StdioSidecar {
             .as_mut()
             .expect("activated session")
             .call_tool_cancellable_for_request(
-                bridge_request_id,
+                event_correlation_id,
                 tool,
                 arguments,
                 self.request_timeout,
@@ -350,7 +350,7 @@ impl SidecarClient for StdioSidecar {
         }
         if self.event_socket.is_some() {
             return self.call_tool_cancellable_for_request(
-                cancel.request_id(),
+                cancel.event_correlation_id(),
                 tool,
                 arguments,
                 cancel,
@@ -710,7 +710,7 @@ impl Session {
 
     fn call_tool_cancellable_for_request(
         &mut self,
-        bridge_request_id: &str,
+        event_correlation_id: &str,
         tool: &str,
         arguments: &Value,
         timeout: Duration,
@@ -722,7 +722,7 @@ impl Session {
         }
         let id = self.allocate_request_id();
         let bound = self
-            .bind_event_request(id, bridge_request_id)
+            .bind_event_request(id, event_correlation_id)
             .map_err(|error| {
                 AttemptError::unavailable_with_reason(format!(
                     "cannot bind the sidecar event request: {}",
@@ -813,10 +813,10 @@ impl Session {
     fn bind_event_request(
         &mut self,
         stdio_request_id: u64,
-        bridge_request_id: &str,
+        event_correlation_id: &str,
     ) -> Result<bool, CuaError> {
         if let Some(handle) = self.event_handle.as_mut() {
-            handle.bind_request(stdio_request_id, bridge_request_id)?;
+            handle.bind_request(stdio_request_id, event_correlation_id)?;
             Ok(true)
         } else {
             Ok(false)

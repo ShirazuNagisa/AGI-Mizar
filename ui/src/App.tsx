@@ -649,6 +649,11 @@ export function App() {
                 kernel={kernel}
                 plugin={snapshot?.dshPlugin ?? null}
                 sessions={snapshot?.sessions ?? []}
+                computerUseActivityEnabled={
+                  snapshot?.tools.some(
+                    (tool) => tool.id === 'computer-use' && tool.enabled === true,
+                  ) ?? false
+                }
                 onReconnect={reconnect}
               />
             )

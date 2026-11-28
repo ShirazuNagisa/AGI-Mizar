@@ -353,6 +353,7 @@ fn list_apps_request(request_id: &str) -> BridgeRequest {
             session_id: "test-session".to_string(),
             tool: "list_apps".to_string(),
             arguments: json!({}),
+            dsh_call: None,
         },
     )
 }
@@ -587,6 +588,7 @@ async fn broker_admits_default_screenshot_when_handshake_declares_capability() {
                 "appBundleId": "com.apple.Notes",
                 "windowId": 42
             }),
+            dsh_call: None,
         },
     );
     write_frame(&mut stream, &request)
@@ -929,7 +931,7 @@ fn event_bind_failure_terminates_without_writing_tools_call() {
 }
 
 #[tokio::test]
-async fn broker_trait_cancellable_call_binds_original_bridge_request() {
+async fn broker_trait_cancellable_call_binds_an_opaque_event_correlation() {
     let dir = TestDir::new("event-trait-bound");
     let host = FakeEventHost::new();
     let script = write_fake_sidecar(&dir, FakeResponses::default());
@@ -949,8 +951,9 @@ async fn broker_trait_cancellable_call_binds_original_bridge_request() {
     {
         let state = host.state();
         assert_eq!(state.bindings.len(), 1);
-        let (stdio_id, bridge_id) = &state.bindings[0];
-        assert_eq!(bridge_id, "bridge-request-bound");
+        let (stdio_id, event_correlation_id) = &state.bindings[0];
+        assert_ne!(event_correlation_id, "bridge-request-bound");
+        assert!(event_correlation_id.starts_with("event-"));
         assert_eq!(state.clears.as_slice(), &[*stdio_id]);
     }
     drop(stream);

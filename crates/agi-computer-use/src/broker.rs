@@ -1,7 +1,5 @@
-#[cfg(unix)]
-use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,10 +10,15 @@ use crate::audit::{
     AuditClearAck, AuditKind, AuditRecord, AuditResult, AuditSink, AuditSnapshot, AuditTail,
     AuditToolMetadata, NoopAuditSink, AUDIT_RETENTION_DAYS,
 };
+pub use crate::dsh_activity::SidecarCancelToken;
+use crate::dsh_activity::{DshCallActivityRegistry, SidecarCallLease, TakeoverReservation};
+use crate::dsh_call::validate_scoped_proof;
+pub use crate::dsh_call::DshCallProofVerifier;
 use crate::error::{CuaError, CuaErrorCode};
 use crate::protocol::{
     ApprovalRequestedEvent, BridgeCommand, BridgeEvent, BridgeEventKind, BridgeRequest,
-    BridgeResponse, BridgeResult, StatusChangedEvent, ToolProgressEvent,
+    BridgeResponse, BridgeResult, DshCallActivitySnapshot, DshCallIdentity, DshCallPhase,
+    DshCallProof, StatusChangedEvent,
 };
 #[cfg(unix)]
 use crate::sidecar_events::{SidecarEvent, SidecarEventKind};
@@ -30,35 +33,6 @@ use crate::tools::{
 
 const DEFAULT_APPROVAL_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-
-/// One-action cancellation token shared with a cancellation-aware sidecar
-/// adapter. A default sidecar is not considered safe enough to start a call.
-#[derive(Debug, Clone)]
-pub struct SidecarCancelToken {
-    request_id: Arc<str>,
-    cancelled: Arc<AtomicBool>,
-}
-
-impl SidecarCancelToken {
-    fn new(request_id: impl Into<Arc<str>>) -> Self {
-        Self {
-            request_id: request_id.into(),
-            cancelled: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    pub fn request_id(&self) -> &str {
-        &self.request_id
-    }
-
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionTarget {
@@ -248,8 +222,8 @@ pub struct HostAck {
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct SidecarEventMessage {
-    /// The bridge request that owns this sidecar event. The adapter must keep
-    /// this association when forwarding from SidecarEventReceiver.
+    /// Opaque per-invocation event correlation selected by the broker. This is
+    /// intentionally not the bridge's restartable UDS request ID.
     pub request_id: String,
     pub event: SidecarEvent,
 }
@@ -280,48 +254,32 @@ struct PendingBridgeCall {
     tool: String,
     action_digest: String,
     protocol_fingerprint: Option<String>,
+    dsh_call: Option<DshCallIdentity>,
     responder: oneshot::Sender<BridgeResponse>,
-}
-
-#[derive(Debug, Clone)]
-struct ActiveCall {
-    owner: ClientSessionKey,
-    request_id: String,
-    tool: String,
-    cancel: SidecarCancelToken,
-    generation: u64,
-}
-
-#[derive(Debug, Clone)]
-struct SidecarCallLease {
-    owner: ClientSessionKey,
-    request_id: String,
-    tool: String,
-    cancel: SidecarCancelToken,
-    generation: u64,
 }
 
 #[derive(Debug)]
 pub(crate) struct BrokerShared {
     events: broadcast::Sender<BridgeEvent>,
     next_event_id: AtomicU64,
-    owner_generations: Mutex<HashMap<ClientSessionKey, u64>>,
-    active_call: Mutex<Option<ActiveCall>>,
-    #[cfg(unix)]
-    seen_sidecar_event_ids: Mutex<VecDeque<String>>,
+    dsh: DshCallActivityRegistry,
 }
 
 impl BrokerShared {
-    fn new() -> Self {
+    fn new(
+        state: ControlState,
+        state_epoch: u64,
+        control_owner: Option<ClientSessionKey>,
+        input_lease: Option<ClientSessionKey>,
+    ) -> Self {
         let (events, _) = broadcast::channel(128);
-        Self {
+        let shared = Self {
             events,
             next_event_id: AtomicU64::new(1),
-            owner_generations: Mutex::new(HashMap::new()),
-            active_call: Mutex::new(None),
-            #[cfg(unix)]
-            seen_sidecar_event_ids: Mutex::new(VecDeque::new()),
-        }
+            dsh: DshCallActivityRegistry::default(),
+        };
+        shared.update_lifecycle(state, state_epoch, control_owner, input_lease);
+        shared
     }
 
     fn publish(&self, event: BridgeEventKind) {
@@ -331,169 +289,165 @@ impl BrokerShared {
             .send(BridgeEvent::new(format!("event-{event_id}"), event));
     }
 
+    fn update_lifecycle(
+        &self,
+        state: ControlState,
+        state_epoch: u64,
+        control_owner: Option<ClientSessionKey>,
+        input_lease: Option<ClientSessionKey>,
+    ) {
+        self.dsh
+            .update_lifecycle(state, state_epoch, control_owner, input_lease);
+    }
+
+    fn activity_snapshot(&self) -> DshCallActivitySnapshot {
+        self.dsh.snapshot()
+    }
+
     fn generation_for(&self, owner: &ClientSessionKey) -> u64 {
-        *self
-            .owner_generations
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entry(owner.clone())
-            .or_insert(1)
+        self.dsh.generation_for(owner)
     }
 
-    fn bump_generation(&self, owner: &ClientSessionKey) -> u64 {
-        let mut generations = self
-            .owner_generations
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let generation = generations.entry(owner.clone()).or_insert(1);
-        *generation = generation.saturating_add(1);
-        *generation
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn begin_active_call(
         &self,
         owner: &ClientSessionKey,
         request_id: &str,
         tool: &str,
         generation: u64,
-    ) -> SidecarCallLease {
-        let cancel = SidecarCancelToken::new(request_id);
-        *self
-            .active_call
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(ActiveCall {
-            owner: owner.clone(),
-            request_id: request_id.to_string(),
-            tool: tool.to_string(),
-            cancel: cancel.clone(),
+        dsh_call: Option<DshCallIdentity>,
+        approval_id: Option<&str>,
+        app_bundle_id: Option<String>,
+        window_id: Option<String>,
+    ) -> Result<SidecarCallLease, CuaError> {
+        self.dsh.begin_active_call(
+            owner,
+            request_id,
+            tool,
             generation,
-        });
-        SidecarCallLease {
-            owner: owner.clone(),
-            request_id: request_id.to_string(),
-            tool: tool.to_string(),
-            cancel,
-            generation,
-        }
+            dsh_call,
+            approval_id,
+            app_bundle_id,
+            window_id,
+        )
     }
 
-    fn end_active_call(&self, lease: &SidecarCallLease) {
-        let mut slot = self
-            .active_call
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if slot.as_ref().is_some_and(|active| {
-            active.owner == lease.owner
-                && active.request_id == lease.request_id
-                && active.tool == lease.tool
-                && active.generation == lease.generation
-        }) {
-            *slot = None;
-        }
+    fn abort_active_start(&self, lease: &SidecarCallLease, restore_approval: bool) {
+        self.dsh.abort_active_start(lease, restore_approval);
+    }
+
+    fn finish_active_call(
+        &self,
+        lease: &SidecarCallLease,
+        phase: DshCallPhase,
+        message: Option<String>,
+    ) -> bool {
+        self.dsh.finish_active_call(lease, phase, message)
+    }
+
+    fn complete_active_success(&self, lease: &SidecarCallLease, expected_state_epoch: u64) -> bool {
+        self.dsh
+            .complete_active_success(lease, expected_state_epoch)
     }
 
     pub fn cancel_active_for_owner(&self, owner: &ClientSessionKey) {
-        self.bump_generation(owner);
-        let mut active = self
-            .active_call
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(call) = active.as_mut().filter(|active| &active.owner == owner) {
-            call.cancel.cancel();
-        }
+        self.dsh.cancel_active_for_owner(owner);
     }
 
     pub fn cancel_active_for_request(&self, owner: &ClientSessionKey, request_id: &str) {
-        self.bump_generation(owner);
-        let mut active = self
-            .active_call
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(call) = active
-            .as_mut()
-            .filter(|active| &active.owner == owner && active.request_id.as_str() == request_id)
-        {
-            call.cancel.cancel();
-        }
+        self.dsh.cancel_active_for_request(owner, request_id);
     }
 
     fn cancel_all_active(&self) {
-        let mut generations = self
-            .owner_generations
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for generation in generations.values_mut() {
-            *generation = generation.saturating_add(1);
-        }
-        drop(generations);
-        if let Some(active) = self
-            .active_call
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-        {
-            active.cancel.cancel();
-        }
+        self.dsh.cancel_all_active();
     }
 
     fn lease_is_current(&self, lease: &SidecarCallLease) -> bool {
-        !lease.cancel.is_cancelled() && self.generation_for(&lease.owner) == lease.generation
+        self.dsh.lease_is_current(lease)
     }
 
     fn has_active_call(&self) -> bool {
-        self.active_call
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some()
+        self.dsh.has_active_call()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_pending_approval(
+        &self,
+        identity: DshCallIdentity,
+        owner: ClientSessionKey,
+        request_id: String,
+        tool: String,
+        approval_id: String,
+        generation: u64,
+        app_bundle_id: Option<String>,
+        window_id: Option<String>,
+    ) -> Result<(), CuaError> {
+        self.dsh.register_pending_approval(
+            identity,
+            owner,
+            request_id,
+            tool,
+            approval_id,
+            generation,
+            app_bundle_id,
+            window_id,
+        )
+    }
+
+    fn settle_scoped(
+        &self,
+        identity: &DshCallIdentity,
+        phase: DshCallPhase,
+        message: Option<String>,
+    ) {
+        self.dsh.settle_activity(identity, phase, message);
+    }
+
+    fn fail_scoped_for_owner(&self, owner: &ClientSessionKey, message: &str) {
+        self.dsh.fail_scoped_for_owner(owner, message);
+    }
+
+    fn settle_all_scoped(&self, phase: DshCallPhase, message: &str) {
+        self.dsh.settle_all(phase, message);
+    }
+
+    fn admit_scoped_proof(
+        &self,
+        owner: &ClientSessionKey,
+        proof: &DshCallProof,
+        now_unix_ms: u64,
+    ) -> Result<(), CuaError> {
+        self.dsh.admit_scoped_proof(owner, proof, now_unix_ms)
+    }
+
+    fn release_connection(&self, owner: &ClientSessionKey) {
+        self.dsh.release_connection(owner);
+    }
+
+    fn takeover_scoped(&self, identity: &DshCallIdentity) -> Result<TakeoverReservation, CuaError> {
+        self.dsh.takeover_scoped(identity)
+    }
+
+    fn finish_takeover(&self, reservation: &TakeoverReservation) -> bool {
+        self.dsh.finish_takeover(reservation)
+    }
+
+    #[cfg(test)]
+    fn active_event_correlation_for_test(&self) -> Option<String> {
+        self.dsh.active_event_correlation_for_test()
     }
 
     #[cfg(unix)]
     fn ingest_sidecar_event(&self, message: SidecarEventMessage) {
-        let Some(active) = self
-            .active_call
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-        else {
-            return;
-        };
-        if active.cancel.is_cancelled()
-            || active.request_id != message.request_id
-            || message.event.event_id.trim().is_empty()
-        {
-            return;
-        }
-
         match message.event.event {
             SidecarEventKind::ToolProgress { progress } => {
-                if progress.tool != active.tool {
-                    return;
+                if let Some(progress) = self.dsh.apply_sidecar_progress(
+                    &message.request_id,
+                    &message.event.event_id,
+                    progress,
+                ) {
+                    self.publish(BridgeEventKind::ToolProgress { progress });
                 }
-                {
-                    let event_key = format!("{}\u{0}{}", active.request_id, message.event.event_id);
-                    let mut seen = self
-                        .seen_sidecar_event_ids
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if seen.iter().any(|event_id| event_id == &event_key) {
-                        return;
-                    }
-                    seen.push_back(event_key);
-                    while seen.len() > 256 {
-                        seen.pop_front();
-                    }
-                }
-                let percent = progress
-                    .percent
-                    .filter(|percent| percent.is_finite())
-                    .map(|percent| percent.clamp(0.0, 100.0));
-                self.publish(BridgeEventKind::ToolProgress {
-                    progress: ToolProgressEvent {
-                        tool: active.tool,
-                        message: "sidecar progress".to_string(),
-                        percent,
-                    },
-                });
             }
             // Until broker can prove active approved window redaction, raw
             // frames never enter state, audit, or the UI event stream.
@@ -517,6 +471,9 @@ pub struct BrokerActor {
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pending: HashMap<String, PendingBridgeCall>,
     protocol_fingerprints: HashMap<ClientSessionKey, Option<String>>,
+    /// Core-owned verifier for the signed identity/tool MAC. The broker still
+    /// binds each proof to the authenticated stdio owner it arrived on.
+    dsh_call_verifier: Option<Arc<DshCallProofVerifier>>,
     snapshot_evidence: HashMap<ClientSessionKey, SnapshotEvidence>,
     /// The last frame each session was actually shown, bounded by
     /// [`crate::thumbnails`]. Only real PNG evidence ever enters it.
@@ -536,8 +493,15 @@ impl BrokerActor {
 
     pub fn with_boxed_sidecar(initial: ControlState, sidecar: Box<dyn SidecarClient>) -> Self {
         let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(now_unix_ms);
+        let runtime = BrokerState::new(initial);
+        let shared = Arc::new(BrokerShared::new(
+            runtime.state(),
+            runtime.state_epoch(),
+            runtime.control_owner().cloned(),
+            runtime.input_lease().cloned(),
+        ));
         Self {
-            runtime: BrokerState::new(initial),
+            runtime,
             sidecar,
             next_approval_id: 1,
             approval_ttl: DEFAULT_APPROVAL_TTL,
@@ -546,12 +510,13 @@ impl BrokerActor {
             clock,
             pending: HashMap::new(),
             protocol_fingerprints: HashMap::new(),
+            dsh_call_verifier: None,
             snapshot_evidence: HashMap::new(),
             thumbnails: crate::thumbnails::live_thumbnail_store(),
             thumbnail_sessions: HashSet::new(),
             audit_sink: Arc::new(NoopAuditSink),
             audit_last_error: None,
-            shared: Arc::new(BrokerShared::new()),
+            shared,
         }
     }
 
@@ -589,6 +554,16 @@ impl BrokerActor {
         self
     }
 
+    /// Install the core-owned proof verifier. It receives the exact upstream
+    /// MCP tool name that the signed MAC covers.
+    pub fn with_dsh_call_verifier(
+        mut self,
+        verifier: impl Fn(&DshCallProof, &str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.dsh_call_verifier = Some(Arc::new(verifier));
+        self
+    }
+
     pub(crate) fn maintenance_interval(&self) -> Duration {
         (self.idle_timeout / 4).clamp(Duration::from_millis(1), Duration::from_millis(250))
     }
@@ -622,6 +597,13 @@ impl BrokerActor {
 
     pub fn transition(&mut self, to: ControlState) -> Result<TransitionOutcome, CuaError> {
         self.change_runtime_state(to)
+    }
+
+    /// Scoped activities plus the current global state, in one consistent
+    /// answer. The activities are in-memory UI state only; no pixels or logs.
+    pub fn activity_snapshot(&self) -> DshCallActivitySnapshot {
+        self.sync_lifecycle();
+        self.shared.activity_snapshot()
     }
 
     fn mark_activity(&mut self) {
@@ -678,6 +660,43 @@ impl BrokerActor {
 
     fn protocol_fingerprint(&self, owner: &ClientSessionKey) -> Option<String> {
         self.protocol_fingerprints.get(owner).cloned().flatten()
+    }
+
+    fn sync_lifecycle(&self) {
+        self.shared.update_lifecycle(
+            self.runtime.state(),
+            self.runtime.state_epoch(),
+            self.runtime.control_owner().cloned(),
+            self.runtime.input_lease().cloned(),
+        );
+    }
+
+    /// Structural, freshness, MAC, and nonce checks for an optional proof.
+    ///
+    /// `None` is a legacy unscoped call and stays fully diagnosable, but it can
+    /// never produce a scoped activity, an identity-bound thumbnail, or a
+    /// scoped takeover. `Some` must verify or the whole call fails closed.
+    fn verify_dsh_call(
+        &self,
+        owner: &ClientSessionKey,
+        tool: &str,
+        proof: Option<DshCallProof>,
+    ) -> Result<Option<DshCallIdentity>, CuaError> {
+        let Some(proof) = proof else {
+            return Ok(None);
+        };
+        let verifier = self.dsh_call_verifier.as_ref().ok_or_else(|| {
+            CuaError::protocol_mismatch("dsh call proof verifier is not configured")
+        })?;
+        let now = (self.clock)();
+        validate_scoped_proof(&proof, now)?;
+        if !verifier(&proof, tool) {
+            return Err(CuaError::protocol_mismatch(
+                "dsh call proof verification failed",
+            ));
+        }
+        self.shared.admit_scoped_proof(owner, &proof, now)?;
+        Ok(Some(proof.identity))
     }
 
     fn audit_tool_response(
@@ -802,6 +821,7 @@ impl BrokerActor {
                 self.runtime.register_session(claimed.clone());
                 self.protocol_fingerprints
                     .insert(claimed.clone(), protocol_fingerprint);
+                self.sync_lifecycle();
                 let _ = responder.send(BridgeResponse::ok(
                     request_id,
                     BridgeResult::Initialized {
@@ -831,6 +851,7 @@ impl BrokerActor {
                 session_id,
                 tool,
                 arguments,
+                dsh_call,
             } => {
                 let owner = ClientSessionKey::new(client_id, session_id);
                 if &owner != connection {
@@ -842,7 +863,7 @@ impl BrokerActor {
                     ));
                     return;
                 }
-                self.call_tool(request_id, owner, tool, arguments, responder);
+                self.call_tool(request_id, owner, tool, arguments, dsh_call, responder);
             }
             BridgeCommand::CancelCall { request_id: target } => {
                 self.cancel_bridge_request(connection, &target);
@@ -873,6 +894,7 @@ impl BrokerActor {
         owner: ClientSessionKey,
         tool: String,
         arguments: Value,
+        dsh_call: Option<DshCallProof>,
         responder: oneshot::Sender<BridgeResponse>,
     ) {
         if owner.client_id.trim().is_empty() || owner.session_id.trim().is_empty() {
@@ -896,6 +918,13 @@ impl BrokerActor {
             ));
             return;
         }
+        let dsh_identity = match self.verify_dsh_call(&owner, &tool, dsh_call) {
+            Ok(identity) => identity,
+            Err(error) => {
+                let _ = responder.send(BridgeResponse::err(request_id, error));
+                return;
+            }
+        };
         if self.runtime.state() == ControlState::Takeover {
             let _ = responder.send(BridgeResponse::err(
                 request_id,
@@ -947,13 +976,15 @@ impl BrokerActor {
                 self.next_approval_id += 1;
                 let now = (self.clock)();
                 let expires_at_unix_ms = now.saturating_add(duration_millis(self.approval_ttl));
+                let app_bundle_id = Some(target.app_bundle_id);
+                let window_id = Some(target.window_id);
                 let approval = ApprovalRecord {
                     approval_id: approval_id.clone(),
                     owner: owner.clone(),
                     tool: tool.clone(),
                     arguments,
-                    app_bundle_id: Some(target.app_bundle_id),
-                    window_id: Some(target.window_id),
+                    app_bundle_id,
+                    window_id,
                     snapshot_id: target.snapshot_id,
                     state_epoch: session_epoch,
                     action_digest: String::new(),
@@ -972,7 +1003,7 @@ impl BrokerActor {
                 self.pending.insert(
                     approval_id.clone(),
                     PendingBridgeCall {
-                        owner,
+                        owner: owner.clone(),
                         request_id: request_id.clone(),
                         cancellation_generation,
                         app_bundle_id: approval.app_bundle_id.clone(),
@@ -980,10 +1011,33 @@ impl BrokerActor {
                         tool: approval.tool.clone(),
                         action_digest: approval.action_digest.clone(),
                         protocol_fingerprint: self.protocol_fingerprint(&approval.owner),
+                        dsh_call: dsh_identity.clone(),
                         responder,
                     },
                 );
                 self.runtime.insert_approval(approval.clone());
+                self.sync_lifecycle();
+                if let Some(identity) = dsh_identity {
+                    if let Err(error) = self.shared.register_pending_approval(
+                        identity,
+                        owner,
+                        request_id.clone(),
+                        tool.clone(),
+                        approval_id.clone(),
+                        cancellation_generation,
+                        approval.app_bundle_id.clone(),
+                        approval.window_id.clone(),
+                    ) {
+                        self.runtime.remove_approval(&approval_id);
+                        let _ = self.change_runtime_state(ControlState::Ready);
+                        if let Some(pending) = self.pending.remove(&approval_id) {
+                            let _ = pending
+                                .responder
+                                .send(BridgeResponse::err(pending.request_id, error));
+                        }
+                        return;
+                    }
+                }
                 self.publish_approval(&approval);
             }
             ControlState::Ready | ControlState::Running => {
@@ -1002,9 +1056,11 @@ impl BrokerActor {
                     &tool,
                     &arguments,
                     None,
+                    dsh_identity,
                     None,
                 );
-                self.audit_tool_response(&owner, None, None, &tool, None, &response);
+                let (app_bundle_id, window_id) = activity_target_fields(&arguments);
+                self.audit_tool_response(&owner, app_bundle_id, window_id, &tool, None, &response);
                 let _ = responder.send(response);
             }
             ControlState::AwaitingApproval => {
@@ -1068,6 +1124,7 @@ impl BrokerActor {
             &approval.tool,
             &approval.arguments,
             Some(approval.state_epoch),
+            pending.dsh_call.clone(),
             Some(lease),
         );
         self.mark_activity();
@@ -1085,6 +1142,7 @@ impl BrokerActor {
         let _ = pending.responder.send(response);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_tool(
         &mut self,
         request_id: String,
@@ -1092,13 +1150,29 @@ impl BrokerActor {
         tool: &str,
         agent_arguments: &Value,
         approval_epoch: Option<u64>,
+        dsh_call: Option<DshCallIdentity>,
         reserved_lease: Option<SidecarCallLease>,
     ) -> BridgeResponse {
-        let lease = reserved_lease.unwrap_or_else(|| {
-            let generation = self.shared.generation_for(&owner);
-            self.shared
-                .begin_active_call(&owner, &request_id, tool, generation)
-        });
+        let lease = match reserved_lease {
+            Some(lease) => lease,
+            None => {
+                let generation = self.shared.generation_for(&owner);
+                let (app_bundle_id, window_id) = activity_target_fields(agent_arguments);
+                match self.shared.begin_active_call(
+                    &owner,
+                    &request_id,
+                    tool,
+                    generation,
+                    dsh_call.clone(),
+                    None,
+                    app_bundle_id,
+                    window_id,
+                ) {
+                    Ok(lease) => lease,
+                    Err(error) => return BridgeResponse::err(request_id, error),
+                }
+            }
+        };
         let response = self.execute_tool_leased(
             request_id,
             owner,
@@ -1107,8 +1181,12 @@ impl BrokerActor {
             approval_epoch,
             &lease,
         );
-        self.shared.end_active_call(&lease);
         self.mark_activity();
+        let (phase, message) = match response.error.as_ref() {
+            None => (DshCallPhase::Completed, None),
+            Some(error) => (DshCallPhase::Failed, Some(error.message.clone())),
+        };
+        self.shared.finish_active_call(&lease, phase, message);
         response
     }
 
@@ -1167,6 +1245,7 @@ impl BrokerActor {
         let epoch_before_call = self.runtime.state_epoch();
         if tool != crate::tools::TOOL_LIST_APPS && tool != crate::tools::TOOL_GET_APP_STATE {
             self.runtime.acquire_input_lease(owner.clone());
+            self.sync_lifecycle();
         }
 
         if !self.shared.lease_is_current(lease) {
@@ -1178,6 +1257,7 @@ impl BrokerActor {
         if tool != crate::tools::TOOL_LIST_APPS && tool != crate::tools::TOOL_GET_APP_STATE {
             self.runtime.consume_session_snapshot(&owner);
             self.snapshot_evidence.remove(&owner);
+            self.sync_lifecycle();
         } else if tool == crate::tools::TOOL_GET_APP_STATE {
             self.snapshot_evidence.remove(&owner);
         }
@@ -1194,6 +1274,7 @@ impl BrokerActor {
 
         match result {
             Ok(mut content) => {
+                let mut validated_state = None;
                 if tool == crate::tools::TOOL_GET_APP_STATE {
                     let screenshot_requested =
                         match crate::tools::get_app_state_requests_screenshot(agent_arguments) {
@@ -1210,27 +1291,33 @@ impl BrokerActor {
                                     ),
                                 );
                             }
-                            let epoch = self
-                                .runtime
-                                .publish_session_snapshot(&owner, validated.snapshot_id.clone());
-                            self.runtime.record_session_sidecar_epoch(
-                                &owner,
-                                validated.sidecar_state_epoch,
-                            );
-                            self.record_thumbnail(&owner, &validated, &content);
-                            self.snapshot_evidence.insert(owner, validated.evidence);
-                            if let Some(structured) = content
-                                .get_mut("structuredContent")
-                                .and_then(Value::as_object_mut)
-                            {
-                                structured
-                                    .insert("stateEpoch".to_string(), Value::Number(epoch.into()));
-                            }
+                            validated_state = Some(validated);
                         }
                         Err(error) => {
                             return BridgeResponse::err(request_id, error);
                         }
                     }
+                }
+                if !self
+                    .shared
+                    .complete_active_success(lease, epoch_before_call)
+                {
+                    return BridgeResponse::err(
+                        request_id,
+                        CuaError::state_required("computer use call was cancelled"),
+                    );
+                }
+                if let Some(validated) = validated_state {
+                    let snapshot_id = validated.snapshot_id.clone();
+                    let epoch = self
+                        .runtime
+                        .publish_session_snapshot(&owner, snapshot_id.clone());
+                    self.runtime
+                        .record_session_sidecar_epoch(&owner, validated.sidecar_state_epoch);
+                    self.sync_lifecycle();
+                    self.record_thumbnail(&owner, &validated, &content, lease.dsh_call.as_ref());
+                    self.snapshot_evidence.insert(owner, validated.evidence);
+                    rewrite_get_app_state_identity(&mut content, epoch, &snapshot_id);
                 }
                 BridgeResponse::ok(request_id, BridgeResult::ToolResult { content })
             }
@@ -1257,19 +1344,36 @@ impl BrokerActor {
             .pending
             .remove(approval_id)
             .ok_or_else(|| CuaError::state_required("approval has no waiting bridge request"))?;
+        let lease = match self.shared.begin_active_call(
+            &approval.owner,
+            &pending.request_id,
+            &approval.tool,
+            pending.cancellation_generation,
+            pending.dsh_call.clone(),
+            Some(approval_id),
+            pending.app_bundle_id.clone(),
+            pending.window_id.clone(),
+        ) {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.runtime.remove_approval(approval_id);
+                let _ = self.change_runtime_state(ControlState::Ready);
+                self.sync_lifecycle();
+                let _ = pending
+                    .responder
+                    .send(BridgeResponse::err(pending.request_id, error.clone()));
+                return Err(error);
+            }
+        };
         self.runtime.remove_approval(approval_id);
         if let Err(error) = self.change_runtime_state(ControlState::Running) {
+            self.shared.abort_active_start(&lease, true);
             self.runtime.insert_approval(approval);
             self.pending.insert(approval_id.to_string(), pending);
             return Err(error);
         }
         self.runtime.take_control(approval.owner.clone());
-        let lease = self.shared.begin_active_call(
-            &approval.owner,
-            &pending.request_id,
-            &approval.tool,
-            pending.cancellation_generation,
-        );
+        self.sync_lifecycle();
         let ack = HostAck {
             accepted: true,
             state: self.runtime.state(),
@@ -1297,6 +1401,13 @@ impl BrokerActor {
         }
         let pending = self.pending.remove(approval_id);
         self.runtime.remove_approval(approval_id);
+        if let Some(identity) = pending
+            .as_ref()
+            .and_then(|pending| pending.dsh_call.as_ref())
+        {
+            self.shared
+                .settle_scoped(identity, DshCallPhase::Failed, Some(message.to_string()));
+        }
         let protocol_fingerprint = self.protocol_fingerprint(&approval.owner);
         self.record_audit(AuditRecord::tool(AuditToolMetadata {
             timestamp_unix_ms: (self.clock)(),
@@ -1349,6 +1460,9 @@ impl BrokerActor {
         self.shared.cancel_active_for_owner(owner);
         self.snapshot_evidence.remove(owner);
         self.forget_session_thumbnail(owner);
+        self.shared.release_connection(owner);
+        self.shared
+            .fail_scoped_for_owner(owner, "bridge disconnected before the call completed");
         let protocol_fingerprint = self.protocol_fingerprints.remove(owner).flatten();
         self.record_audit(AuditRecord {
             timestamp_unix_ms: (self.clock)(),
@@ -1383,10 +1497,13 @@ impl BrokerActor {
         } else {
             let _ = self.sidecar.release_control();
         }
+        self.sync_lifecycle();
     }
 
     fn pause(&mut self, reason: Option<String>) -> Result<HostAck, CuaError> {
         self.mark_activity();
+        self.shared
+            .settle_all_scoped(DshCallPhase::Paused, "Computer Use is paused");
         self.cancel_all_pending("Computer Use is paused");
         self.host_state_change(ControlState::Paused, reason)
     }
@@ -1398,13 +1515,46 @@ impl BrokerActor {
 
     fn stop(&mut self, reason: Option<String>) -> Result<HostAck, CuaError> {
         self.mark_activity();
+        self.shared
+            .settle_all_scoped(DshCallPhase::Failed, "Computer Use is stopped");
         self.cancel_all_pending("Computer Use is stopped");
         self.host_state_change(ControlState::Stopped, reason)
     }
 
     fn takeover(&mut self, reason: Option<String>) -> Result<HostAck, CuaError> {
         self.mark_activity();
+        self.shared
+            .settle_all_scoped(DshCallPhase::Takeover, "user has takeover");
         self.cancel_all_pending("user has takeover");
+        self.host_state_change(ControlState::Takeover, reason)
+    }
+
+    /// Take over one exact DSH call. The shared registry has already compared
+    /// all four identity fields and cancelled only that call's token; this
+    /// method only resolves its pending approval and publishes the state.
+    fn takeover_scoped_call(
+        &mut self,
+        matched: TakeoverReservation,
+        reason: Option<String>,
+    ) -> Result<HostAck, CuaError> {
+        self.mark_activity();
+        if !self.shared.finish_takeover(&matched) {
+            return Err(CuaError::busy(
+                "dsh call takeover reservation is no longer current",
+            ));
+        }
+        if let Some(approval_id) = matched.approval_id {
+            self.runtime.remove_approval(&approval_id);
+            if let Some(pending) = self.pending.remove(&approval_id) {
+                let message = reason
+                    .clone()
+                    .unwrap_or_else(|| "user has takeover".to_string());
+                let _ = pending.responder.send(BridgeResponse::err(
+                    pending.request_id,
+                    CuaError::state_required(message),
+                ));
+            }
+        }
         self.host_state_change(ControlState::Takeover, reason)
     }
 
@@ -1431,7 +1581,9 @@ impl BrokerActor {
             self.snapshot_evidence.clear();
             self.clear_thumbnail_evidence();
         }
-        self.apply_sidecar_cleanup(outcome.cleanup)?;
+        let cleanup_result = self.apply_sidecar_cleanup(outcome.cleanup);
+        self.sync_lifecycle();
+        cleanup_result?;
         self.publish_status(to);
         Ok(outcome)
     }
@@ -1521,6 +1673,7 @@ impl BrokerActor {
         owner: &ClientSessionKey,
         validated: &ValidatedState,
         content: &Value,
+        identity: Option<&DshCallIdentity>,
     ) {
         let Some(screenshot) = validated.evidence.screenshot.as_ref() else {
             return;
@@ -1560,7 +1713,7 @@ impl BrokerActor {
         let stored = {
             let store = Arc::clone(&self.thumbnails);
             let mut guard = crate::thumbnails::lock(&store);
-            guard.record(owner.clone(), capture)
+            guard.record_scoped(owner.clone(), capture, identity.cloned())
         };
         if stored {
             self.thumbnail_sessions.insert(owner.clone());
@@ -1613,6 +1766,13 @@ impl BrokerActor {
             .collect();
         for approval_id in expired {
             if let Some(pending) = self.pending.remove(&approval_id) {
+                if let Some(identity) = pending.dsh_call.as_ref() {
+                    self.shared.settle_scoped(
+                        identity,
+                        DshCallPhase::Failed,
+                        Some("approval expired".to_string()),
+                    );
+                }
                 self.record_audit(AuditRecord::tool(AuditToolMetadata {
                     timestamp_unix_ms: now,
                     client_id: pending.owner.client_id.clone(),
@@ -1637,11 +1797,19 @@ impl BrokerActor {
         {
             let _ = self.change_runtime_state(ControlState::Ready);
         }
+        self.sync_lifecycle();
     }
 
     fn cancel_all_pending(&mut self, message: &str) {
         let pending = std::mem::take(&mut self.pending);
         for (_, pending) in pending {
+            if let Some(identity) = pending.dsh_call.as_ref() {
+                self.shared.settle_scoped(
+                    identity,
+                    DshCallPhase::Failed,
+                    Some(message.to_string()),
+                );
+            }
             let _ = pending.responder.send(BridgeResponse::err(
                 pending.request_id,
                 CuaError::state_required(message),
@@ -1700,6 +1868,11 @@ enum RuntimeMessage {
         responder: oneshot::Sender<Result<HostAck, CuaError>>,
     },
     Takeover {
+        reason: Option<String>,
+        responder: oneshot::Sender<Result<HostAck, CuaError>>,
+    },
+    TakeoverScoped {
+        matched: TakeoverReservation,
         reason: Option<String>,
         responder: oneshot::Sender<Result<HostAck, CuaError>>,
     },
@@ -1827,6 +2000,35 @@ impl BrokerHandle {
         receiver
             .await
             .map_err(|_| CuaError::sidecar_unavailable("broker runtime dropped takeover reply"))?
+    }
+
+    /// Take over exactly one DSH call. The comparison and cancellation happen
+    /// now, under the shared ownership lock, before the actor message is queued;
+    /// a stale identity returns busy and never triggers a global cancel.
+    pub async fn takeover_for(
+        &self,
+        identity: DshCallIdentity,
+        reason: Option<String>,
+    ) -> Result<HostAck, CuaError> {
+        let permit = self
+            .tx
+            .reserve()
+            .await
+            .map_err(|_| CuaError::sidecar_unavailable("broker runtime is stopped"))?;
+        let matched = self.shared.takeover_scoped(&identity)?;
+        let (responder, receiver) = oneshot::channel();
+        permit.send(RuntimeMessage::TakeoverScoped {
+            matched,
+            reason,
+            responder,
+        });
+        receiver.await.map_err(|_| {
+            CuaError::sidecar_unavailable("broker runtime dropped scoped takeover reply")
+        })?
+    }
+
+    pub fn activity_snapshot(&self) -> DshCallActivitySnapshot {
+        self.shared.activity_snapshot()
     }
 
     pub async fn clear_audit(&self) -> Result<AuditClearAck, CuaError> {
@@ -2030,6 +2232,13 @@ fn run_actor(mut actor: BrokerActor, mut rx: mpsc::Receiver<RuntimeMessage>) {
             RuntimeMessage::Takeover { reason, responder } => {
                 let _ = responder.send(actor.takeover(reason));
             }
+            RuntimeMessage::TakeoverScoped {
+                matched,
+                reason,
+                responder,
+            } => {
+                let _ = responder.send(actor.takeover_scoped_call(matched, reason));
+            }
             RuntimeMessage::Bridge {
                 identity,
                 request,
@@ -2229,6 +2438,71 @@ fn validate_structured_state(
     })
 }
 
+fn rewrite_get_app_state_identity(content: &mut Value, epoch: u64, snapshot_id: &str) {
+    if let Some(structured) = content
+        .get_mut("structuredContent")
+        .and_then(Value::as_object_mut)
+    {
+        structured.insert("stateEpoch".to_string(), Value::Number(epoch.into()));
+        structured.insert(
+            "snapshotId".to_string(),
+            Value::String(snapshot_id.to_string()),
+        );
+    }
+
+    let Some(items) = content.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("text") {
+            continue;
+        }
+        let Some(text) = item.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(text) = rewrite_canonical_state_line(text, epoch, snapshot_id) {
+            item["text"] = Value::String(text);
+            return;
+        }
+    }
+}
+
+fn rewrite_canonical_state_line(text: &str, epoch: u64, snapshot_id: &str) -> Option<String> {
+    let replacement = format!("state: epoch={epoch} snapshot={snapshot_id}");
+    let mut rewritten = String::with_capacity(text.len().max(replacement.len()));
+    let mut changed = false;
+    for segment in text.split_inclusive('\n') {
+        let line = segment
+            .strip_suffix('\n')
+            .and_then(|line| line.strip_suffix('\r'))
+            .or_else(|| segment.strip_suffix('\n'))
+            .unwrap_or(segment);
+        if !changed && is_canonical_state_line(line) {
+            rewritten.push_str(&replacement);
+            if let Some(ending) = segment.strip_prefix(line) {
+                rewritten.push_str(ending);
+            }
+            changed = true;
+        } else {
+            rewritten.push_str(segment);
+        }
+    }
+    changed.then_some(rewritten)
+}
+
+fn is_canonical_state_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("state: epoch=") else {
+        return false;
+    };
+    let Some((epoch, snapshot_id)) = rest.split_once(" snapshot=") else {
+        return false;
+    };
+    !epoch.is_empty()
+        && epoch.bytes().all(|byte| byte.is_ascii_digit())
+        && !snapshot_id.is_empty()
+        && snapshot_id.bytes().all(|byte| !byte.is_ascii_whitespace())
+}
+
 /// The PNG exactly as the sidecar returned it, from the MCP image block.
 ///
 /// The first block that is a PNG image and carries a well-formed base64
@@ -2303,6 +2577,17 @@ fn required_string(arguments: &Value, field: &str) -> Result<String, CuaError> {
         .ok_or_else(|| CuaError::state_required(format!("{field} is required")))
 }
 
+fn activity_target_fields(arguments: &Value) -> (Option<String>, Option<String>) {
+    (
+        arguments
+            .get("appBundleId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned),
+        required_window_id(arguments).ok(),
+    )
+}
+
 fn action_digest(tool: &str, arguments: &Value) -> String {
     let encoded = serde_json::to_vec(arguments).unwrap_or_default();
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -2332,7 +2617,7 @@ mod tests {
     #[cfg(unix)]
     use std::sync::Condvar;
 
-    use crate::protocol::FrameEvent;
+    use crate::protocol::{DshCallActivity, FrameEvent, ToolProgressEvent};
     #[cfg(unix)]
     use crate::sidecar_events::SidecarEvent;
     use serde_json::json;
@@ -2478,7 +2763,7 @@ mod tests {
     }
 
     impl SidecarClient for GateSidecar {
-        fn call_tool(&mut self, tool: &str, _arguments: &Value) -> Result<Value, CuaError> {
+        fn call_tool(&mut self, tool: &str, arguments: &Value) -> Result<Value, CuaError> {
             let (lock, ready) = &*self.release;
             let released = lock.lock().unwrap();
             let (released, _) = ready
@@ -2486,6 +2771,32 @@ mod tests {
                 .unwrap();
             if !*released {
                 return Err(CuaError::sidecar_unavailable("test sidecar gate timed out"));
+            }
+            if tool == crate::tools::TOOL_GET_APP_STATE {
+                let app = arguments
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let window_id = arguments
+                    .get("window_id")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": "state" }],
+                    "structuredContent": {
+                        "app": { "bundleId": app },
+                        "window": { "id": window_id, "scale": 2.0 },
+                        "stateEpoch": 1,
+                        "snapshotId": format!("snapshot-swift-{window_id}"),
+                        "screenshot": {
+                            "present": false,
+                            "width": null,
+                            "height": null,
+                            "scale": null
+                        }
+                    },
+                    "isError": false
+                }));
             }
             Ok(json!({ "ok": true, "tool": tool }))
         }
@@ -2662,6 +2973,7 @@ mod tests {
                         session_id: session.to_string(),
                         tool: tool.to_string(),
                         arguments,
+                        dsh_call: None,
                     },
                 ),
                 responder,
@@ -3466,7 +3778,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn sidecar_progress_requires_the_original_active_request_and_frames_are_dropped() {
+    async fn sidecar_progress_requires_the_active_event_correlation_and_frames_are_dropped() {
         let release = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
         let runtime = BrokerRuntime::start(BrokerActor::new(
             ControlState::Ready,
@@ -3489,7 +3801,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let mailbox = handle.sidecar_event_mailbox();
-        let request_id = "call-client-session-list_apps".to_string();
+        let event_correlation_id = handle
+            .shared()
+            .active_event_correlation_for_test()
+            .expect("active event correlation");
 
         mailbox
             .send(SidecarEventMessage {
@@ -3507,7 +3822,7 @@ mod tests {
             .unwrap();
         mailbox
             .send(SidecarEventMessage {
-                request_id: request_id.clone(),
+                request_id: event_correlation_id.clone(),
                 event: SidecarEvent::frame(
                     "frame-1",
                     FrameEvent {
@@ -3529,7 +3844,7 @@ mod tests {
 
         mailbox
             .send(SidecarEventMessage {
-                request_id: request_id.clone(),
+                request_id: event_correlation_id.clone(),
                 event: SidecarEvent::tool_progress(
                     "progress-1",
                     ToolProgressEvent {
@@ -3561,7 +3876,7 @@ mod tests {
 
         mailbox
             .send(SidecarEventMessage {
-                request_id,
+                request_id: event_correlation_id,
                 event: SidecarEvent::tool_progress(
                     "stale-progress",
                     ToolProgressEvent {
@@ -3857,6 +4172,62 @@ mod tests {
         }
     }
 
+    struct CanonicalStateSidecar {
+        press_key_arguments: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl SidecarClient for CanonicalStateSidecar {
+        fn call_tool(&mut self, tool: &str, arguments: &Value) -> Result<Value, CuaError> {
+            if tool == crate::tools::TOOL_GET_APP_STATE {
+                return Ok(json!({
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "app: Example [com.example.app] pid=4242\nwindowId: 1\nstate: epoch=1 snapshot=snapshot-1\nwindow: \"Example Window\" @0,0 800x600pt\nscreenshot: 1600x1200px  scale=2.0\n\nelements: 2  changed: 2\nAXWindow \"Example Window\"\n  AXButton \"Continue\" #0\n"
+                        },
+                        {
+                            "type": "image",
+                            "data": crate::thumbnails::png_base64(640),
+                            "mimeType": "image/png"
+                        }
+                    ],
+                    "structuredContent": {
+                        "app": { "bundleId": "com.example.app" },
+                        "window": { "id": 1, "scale": 2.0 },
+                        "stateEpoch": 1,
+                        "snapshotId": "snapshot-1",
+                        "screenshot": {
+                            "present": true,
+                            "width": 1600,
+                            "height": 1200,
+                            "scale": 2.0
+                        }
+                    },
+                    "isError": false
+                }));
+            }
+            if tool == crate::tools::TOOL_PRESS_KEY {
+                self.press_key_arguments
+                    .lock()
+                    .unwrap()
+                    .push(arguments.clone());
+            }
+            Ok(json!({ "content": [{ "type": "text", "text": "ok" }], "isError": false }))
+        }
+
+        fn cancellation_safe(&self) -> bool {
+            true
+        }
+
+        fn supports_screenshot_evidence(&mut self) -> bool {
+            true
+        }
+
+        fn validate_target(&mut self, _target: &ActionTarget) -> Result<(), CuaError> {
+            Ok(())
+        }
+    }
+
     fn thumbnail_store() -> Arc<Mutex<crate::thumbnails::ThumbnailStore>> {
         Arc::new(Mutex::new(crate::thumbnails::ThumbnailStore::new()))
     }
@@ -3993,6 +4364,113 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_app_state_rewrites_canonical_text_identity_for_bound_actions() {
+        let press_key_arguments = Arc::new(Mutex::new(Vec::new()));
+        let runtime = BrokerRuntime::start(
+            BrokerActor::new(
+                ControlState::Ready,
+                CanonicalStateSidecar {
+                    press_key_arguments: Arc::clone(&press_key_arguments),
+                },
+            )
+            .with_dsh_call_verifier(accepting_verifier),
+        );
+        let handle = runtime.handle();
+        initialize(&handle, "client", "session").await;
+
+        let state_identity = dsh_identity("dsh-session", 12, "canonical-state");
+        let state_pending = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_GET_APP_STATE,
+            json!({
+                "appBundleId": "com.example.app",
+                "windowId": 1,
+                "includeScreenshot": true
+            }),
+            dsh_proof(state_identity, "nonce-canonical-state", "valid-mac"),
+        )
+        .await;
+        let approval_id = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(approval) = handle.snapshot().await.unwrap().approvals.first() {
+                    break approval.approval_id.clone();
+                }
+                assert!(tokio::time::Instant::now() < deadline, "approval timed out");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        handle.approve(&approval_id).await.unwrap();
+        let response = state_pending.await.unwrap();
+        assert!(response.error.is_none());
+        let content = match response.result.expect("state result") {
+            BridgeResult::ToolResult { content } => content,
+            other => panic!("unexpected state result: {other:?}"),
+        };
+
+        let epoch = content["structuredContent"]["stateEpoch"]
+            .as_u64()
+            .expect("broker epoch");
+        let snapshot_id = content["structuredContent"]["snapshotId"]
+            .as_str()
+            .expect("snapshot id");
+        assert_eq!(snapshot_id, "snapshot-1");
+        assert_ne!(epoch, 1, "broker must publish its own epoch");
+        let expected_state_line = format!("state: epoch={epoch} snapshot={snapshot_id}");
+        let expected_text = format!(
+            "app: Example [com.example.app] pid=4242\nwindowId: 1\n{expected_state_line}\nwindow: \"Example Window\" @0,0 800x600pt\nscreenshot: 1600x1200px  scale=2.0\n\nelements: 2  changed: 2\nAXWindow \"Example Window\"\n  AXButton \"Continue\" #0\n"
+        );
+        assert_eq!(content["content"][0]["text"], expected_text);
+        assert_eq!(content["content"][1]["type"], "image");
+        assert_eq!(content["content"][1]["mimeType"], "image/png");
+        assert!(content["content"][1]["data"]
+            .as_str()
+            .is_some_and(|data| !data.is_empty()));
+
+        let press_identity = dsh_identity("dsh-session", 12, "canonical-press");
+        let press_pending = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_PRESS_KEY,
+            json!({
+                "appBundleId": "com.example.app",
+                "windowId": 1,
+                "stateEpoch": epoch,
+                "snapshotId": snapshot_id,
+                "key": "Return"
+            }),
+            dsh_proof(press_identity, "nonce-canonical-press", "valid-mac"),
+        )
+        .await;
+        let press_approval_id = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let snapshot = handle.snapshot().await.unwrap();
+                if let Some(approval) = snapshot
+                    .approvals
+                    .iter()
+                    .find(|approval| approval.tool == crate::tools::TOOL_PRESS_KEY)
+                {
+                    break approval.approval_id.clone();
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "press_key with the returned broker identity must reach approval"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        handle.approve(&press_approval_id).await.unwrap();
+        assert!(press_pending.await.unwrap().error.is_none());
+        assert_eq!(press_key_arguments.lock().unwrap().len(), 1);
+
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn losing_control_forgets_the_frames() {
         let store = thumbnail_store();
         let runtime = BrokerRuntime::start(
@@ -4033,6 +4511,1040 @@ mod tests {
         assert!(views[0].stale);
         assert_eq!(views[0].png_base64, None);
 
+        runtime.shutdown().await.unwrap();
+    }
+    fn dsh_identity(session: &str, turn: u64, call: &str) -> DshCallIdentity {
+        DshCallIdentity {
+            session_id: session.to_string(),
+            turn,
+            call_id: call.to_string(),
+            root_call_id: format!("root-{call}"),
+        }
+    }
+
+    fn dsh_proof(identity: DshCallIdentity, nonce: &str, mac: &str) -> DshCallProof {
+        DshCallProof {
+            identity,
+            issued_at_unix_ms: i64::try_from(now_unix_ms()).unwrap_or(i64::MAX),
+            nonce: nonce.to_string(),
+            mac: mac.to_string(),
+        }
+    }
+
+    fn accepting_verifier(proof: &DshCallProof, raw_tool: &str) -> bool {
+        proof.mac == "valid-mac" && !raw_tool.trim().is_empty()
+    }
+
+    async fn scoped_call(
+        handle: &BrokerHandle,
+        client: &str,
+        session: &str,
+        tool: &str,
+        arguments: Value,
+        proof: DshCallProof,
+    ) -> oneshot::Receiver<BridgeResponse> {
+        scoped_call_with_request_id(
+            handle,
+            client,
+            session,
+            &format!("call-{client}-{session}-{tool}"),
+            tool,
+            arguments,
+            proof,
+        )
+        .await
+    }
+
+    async fn scoped_call_with_request_id(
+        handle: &BrokerHandle,
+        client: &str,
+        session: &str,
+        request_id: &str,
+        tool: &str,
+        arguments: Value,
+        proof: DshCallProof,
+    ) -> oneshot::Receiver<BridgeResponse> {
+        let (responder, receiver) = oneshot::channel();
+        handle
+            .bridge_request(
+                ClientSessionKey::new(client, session),
+                BridgeRequest::new(
+                    request_id,
+                    BridgeCommand::CallTool {
+                        client_id: client.to_string(),
+                        session_id: session.to_string(),
+                        tool: tool.to_string(),
+                        arguments,
+                        dsh_call: Some(proof),
+                    },
+                ),
+                responder,
+            )
+            .await
+            .unwrap();
+        receiver
+    }
+
+    async fn wait_for_active_call(handle: &BrokerHandle) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !handle.shared().has_active_call() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "active call timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_for_activity(
+        handle: &BrokerHandle,
+        identity: &DshCallIdentity,
+        predicate: impl Fn(&DshCallActivity) -> bool,
+    ) -> DshCallActivity {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot = handle.activity_snapshot();
+            if let Some(activity) = snapshot
+                .activities
+                .into_iter()
+                .find(|activity| &activity.identity == identity && predicate(activity))
+            {
+                return activity;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "activity timed out");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forged_proof_and_nonce_replay_fail_closed_before_any_activity() {
+        let runtime = BrokerRuntime::start(
+            BrokerActor::new(ControlState::Ready, FakeSidecarClient::default())
+                .with_dsh_call_verifier(accepting_verifier),
+        );
+        let handle = runtime.handle();
+        initialize(&handle, "client", "session").await;
+
+        let identity = dsh_identity("dsh-session", 1, "call-1");
+        let forged = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            dsh_proof(identity.clone(), "nonce-forged", "forged-mac"),
+        )
+        .await
+        .await
+        .unwrap();
+        assert_eq!(
+            forged.error.expect("forged proof rejected").code,
+            CuaErrorCode::ProtocolMismatch
+        );
+        assert!(handle.activity_snapshot().activities.is_empty());
+
+        let proof = dsh_proof(identity.clone(), "nonce-once", "valid-mac");
+        let accepted = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            proof.clone(),
+        )
+        .await
+        .await
+        .unwrap();
+        assert!(accepted.error.is_none());
+        let activity = wait_for_activity(&handle, &identity, |activity| {
+            activity.phase == DshCallPhase::Completed
+        })
+        .await;
+        assert_eq!(activity.phase, DshCallPhase::Completed);
+
+        let replay = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            proof,
+        )
+        .await
+        .await
+        .unwrap();
+        assert_eq!(
+            replay.error.expect("nonce replay rejected").code,
+            CuaErrorCode::Busy
+        );
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proof_verifier_receives_the_raw_tool_and_a_different_tool_never_starts_work() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let verifier_seen = seen.clone();
+        let runtime = BrokerRuntime::start(
+            BrokerActor::new(
+                ControlState::Ready,
+                NoScreenshotSidecar {
+                    calls: calls.clone(),
+                },
+            )
+            .with_dsh_call_verifier(move |proof, raw_tool| {
+                verifier_seen
+                    .lock()
+                    .unwrap()
+                    .push((raw_tool.to_string(), proof.clone()));
+                proof.mac == format!("mac:{raw_tool}")
+            }),
+        );
+        let handle = runtime.handle();
+        initialize(&handle, "client", "session").await;
+
+        let accepted_proof = dsh_proof(
+            dsh_identity("dsh-session", 1, "raw-tool-accepted"),
+            "nonce-raw-tool-accepted",
+            "mac:list_apps",
+        );
+        let accepted = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            accepted_proof.clone(),
+        )
+        .await
+        .await
+        .unwrap();
+        assert!(accepted.error.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let mismatched_proof = dsh_proof(
+            dsh_identity("dsh-session", 1, "raw-tool-mismatched"),
+            "nonce-raw-tool-mismatched",
+            "mac:list_apps",
+        );
+        let rejected = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_GET_APP_STATE,
+            json!({ "appBundleId": "com.example.app", "windowId": 1 }),
+            mismatched_proof.clone(),
+        )
+        .await
+        .await
+        .unwrap();
+        assert_eq!(
+            rejected.error.expect("tool mismatch rejected").code,
+            CuaErrorCode::ProtocolMismatch
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "verification must fail before sidecar work"
+        );
+
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].0, crate::tools::TOOL_LIST_APPS);
+            assert_eq!(seen[0].1, accepted_proof);
+            assert_eq!(seen[1].0, crate::tools::TOOL_GET_APP_STATE);
+            assert_eq!(seen[1].1, mismatched_proof);
+        }
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_rejection_does_not_bind_the_connection_scope() {
+        let runtime = BrokerRuntime::start(
+            BrokerActor::new(ControlState::Ready, FakeSidecarClient::default())
+                .with_dsh_call_verifier(accepting_verifier),
+        );
+        let handle = runtime.handle();
+        initialize(&handle, "client-a", "session-a").await;
+        initialize(&handle, "client-b", "session-b").await;
+
+        let proof = dsh_proof(
+            dsh_identity("dsh-session", 1, "scope-replay"),
+            "nonce-scope-replay",
+            "valid-mac",
+        );
+        let first = scoped_call(
+            &handle,
+            "client-a",
+            "session-a",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            proof.clone(),
+        )
+        .await
+        .await
+        .unwrap();
+        assert!(first.error.is_none());
+
+        let replay = scoped_call(
+            &handle,
+            "client-b",
+            "session-b",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            proof,
+        )
+        .await
+        .await
+        .unwrap();
+        assert_eq!(
+            replay.error.expect("replay rejected").code,
+            CuaErrorCode::Busy
+        );
+
+        let fresh_turn = dsh_identity("dsh-session", 2, "scope-after-replay");
+        let accepted = scoped_call(
+            &handle,
+            "client-b",
+            "session-b",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            dsh_proof(fresh_turn.clone(), "nonce-scope-after-replay", "valid-mac"),
+        )
+        .await
+        .await
+        .unwrap();
+        assert!(
+            accepted.error.is_none(),
+            "failed replay must not bind the connection to the old turn"
+        );
+        wait_for_activity(&handle, &fresh_turn, |activity| {
+            activity.phase == DshCallPhase::Completed
+        })
+        .await;
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proof_scope_allows_calls_within_one_turn_and_rejects_turn_switch_or_identity_reuse() {
+        let runtime = BrokerRuntime::start(
+            BrokerActor::new(ControlState::Ready, FakeSidecarClient::default())
+                .with_dsh_call_verifier(accepting_verifier),
+        );
+        let handle = runtime.handle();
+        initialize(&handle, "client", "session").await;
+
+        let first = dsh_identity("dsh-session", 4, "call-a");
+        let second = dsh_identity("dsh-session", 4, "call-b");
+        for (identity, nonce) in [
+            (first.clone(), "scope-nonce-a"),
+            (second.clone(), "scope-nonce-b"),
+        ] {
+            let response = scoped_call(
+                &handle,
+                "client",
+                "session",
+                crate::tools::TOOL_LIST_APPS,
+                json!({}),
+                dsh_proof(identity, nonce, "valid-mac"),
+            )
+            .await
+            .await
+            .unwrap();
+            assert!(response.error.is_none());
+        }
+
+        let replay_identity = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            dsh_proof(first.clone(), "scope-nonce-reused-identity", "valid-mac"),
+        )
+        .await
+        .await
+        .unwrap();
+        assert_eq!(
+            replay_identity.error.expect("identity reuse rejected").code,
+            CuaErrorCode::Busy
+        );
+
+        let turn_switch = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            dsh_proof(
+                dsh_identity("dsh-session", 5, "call-c"),
+                "scope-nonce-turn-switch",
+                "valid-mac",
+            ),
+        )
+        .await
+        .await
+        .unwrap();
+        assert_eq!(
+            turn_switch
+                .error
+                .expect("one bridge connection cannot switch DSH turns")
+                .code,
+            CuaErrorCode::ProtocolMismatch
+        );
+
+        let activities = handle.activity_snapshot().activities;
+        assert_eq!(activities.len(), 2);
+        assert_eq!(activities[0].identity, first);
+        assert_eq!(activities[1].identity, second);
+        assert!(activities
+            .iter()
+            .all(|activity| activity.phase == DshCallPhase::Completed));
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scoped_proof_fails_closed_without_a_verifier_while_legacy_calls_work() {
+        let runtime = BrokerRuntime::start(BrokerActor::new(
+            ControlState::Ready,
+            FakeSidecarClient::default(),
+        ));
+        let handle = runtime.handle();
+        initialize(&handle, "client", "session").await;
+
+        let identity = dsh_identity("dsh-session", 1, "no-verifier");
+        let rejected = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            dsh_proof(identity, "nonce-no-verifier", "valid-mac"),
+        )
+        .await
+        .await
+        .unwrap();
+        assert_eq!(
+            rejected.error.expect("scoped proof fail-closed").code,
+            CuaErrorCode::ProtocolMismatch
+        );
+        assert!(handle.activity_snapshot().activities.is_empty());
+
+        let legacy = call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+        )
+        .await
+        .await
+        .unwrap();
+        assert!(legacy.error.is_none(), "legacy unscoped calls keep working");
+        assert!(handle.activity_snapshot().activities.is_empty());
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_sessions_and_turns_stay_separate_and_stale_takeover_is_busy() {
+        let runtime = BrokerRuntime::start(
+            BrokerActor::new(ControlState::Ready, FakeSidecarClient::default())
+                .with_dsh_call_verifier(accepting_verifier),
+        );
+        let handle = runtime.handle();
+        initialize(&handle, "client-a", "session-a").await;
+        initialize(&handle, "client-b", "session-b").await;
+
+        let first = dsh_identity("dsh-session", 1, "call-a");
+        let second = dsh_identity("dsh-session", 2, "call-b");
+        for (client, session, identity, nonce) in [
+            ("client-a", "session-a", first.clone(), "nonce-a"),
+            ("client-b", "session-b", second.clone(), "nonce-b"),
+        ] {
+            let response = scoped_call(
+                &handle,
+                client,
+                session,
+                crate::tools::TOOL_LIST_APPS,
+                json!({}),
+                dsh_proof(identity, nonce, "valid-mac"),
+            )
+            .await
+            .await
+            .unwrap();
+            assert!(response.error.is_none());
+        }
+        let activities = handle.activity_snapshot().activities;
+        assert_eq!(activities.len(), 2);
+        assert!(activities
+            .iter()
+            .all(|activity| activity.phase == DshCallPhase::Completed));
+        assert!(activities
+            .iter()
+            .any(|activity| activity.identity.turn == 1));
+        assert!(activities
+            .iter()
+            .any(|activity| activity.identity.turn == 2));
+
+        // A new pending call in turn 2 must not be cancellable by turn 1.
+        let pending_identity = dsh_identity("dsh-session", 2, "pending-b");
+        let pending = scoped_call(
+            &handle,
+            "client-b",
+            "session-b",
+            crate::tools::TOOL_GET_APP_STATE,
+            json!({ "appBundleId": "com.example.app", "windowId": 1 }),
+            dsh_proof(pending_identity.clone(), "nonce-pending-b", "valid-mac"),
+        )
+        .await;
+        let pending_activity = wait_for_activity(&handle, &pending_identity, |activity| {
+            activity.phase == DshCallPhase::AwaitingApproval
+        })
+        .await;
+        assert_eq!(
+            pending_activity.app_bundle_id.as_deref(),
+            Some("com.example.app")
+        );
+        assert_eq!(pending_activity.window_id.as_deref(), Some("1"));
+        let projection = handle.activity_snapshot();
+        assert_eq!(projection.state, ControlState::AwaitingApproval);
+        assert_eq!(
+            projection.actionable_identity.as_ref(),
+            Some(&pending_identity)
+        );
+        assert_eq!(
+            projection
+                .actionable_owner
+                .as_ref()
+                .map(|owner| owner.client_id.as_str()),
+            Some("client-b")
+        );
+        assert!(projection
+            .actionable_approval_id
+            .as_deref()
+            .is_some_and(|approval_id| approval_id.starts_with("approval-")));
+
+        let stale = handle
+            .takeover_for(first, Some("old ui".to_string()))
+            .await
+            .expect_err("completed turn is stale");
+        assert_eq!(stale.code, CuaErrorCode::Busy);
+        assert_eq!(
+            handle.snapshot().await.unwrap().state,
+            ControlState::AwaitingApproval,
+            "a stale takeover must not change global state"
+        );
+        let still_pending = wait_for_activity(&handle, &pending_identity, |activity| {
+            activity.phase == DshCallPhase::AwaitingApproval
+        })
+        .await;
+        assert_eq!(still_pending.phase, DshCallPhase::AwaitingApproval);
+
+        let ack = handle
+            .takeover_for(pending_identity.clone(), Some("user took over".to_string()))
+            .await
+            .expect("exact identity takeover");
+        assert!(ack.accepted);
+        assert_eq!(ack.state, ControlState::Takeover);
+        let response = pending.await.unwrap();
+        assert_eq!(
+            response.error.expect("pending call cancelled").code,
+            CuaErrorCode::StateRequired
+        );
+        let taken = wait_for_activity(&handle, &pending_identity, |activity| {
+            activity.phase == DshCallPhase::Takeover
+        })
+        .await;
+        assert_eq!(taken.phase, DshCallPhase::Takeover);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mailbox_progress_updates_only_the_scoped_identity() {
+        let release = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
+        let runtime = BrokerRuntime::start(
+            BrokerActor::new(
+                ControlState::Ready,
+                GateSidecar {
+                    release: release.clone(),
+                },
+            )
+            .with_dsh_call_verifier(accepting_verifier),
+        );
+        let handle = runtime.handle();
+        initialize(&handle, "client", "session").await;
+        let identity = dsh_identity("dsh-session", 3, "progress-call");
+        let pending = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_GET_APP_STATE,
+            json!({
+                "appBundleId": "com.example.app",
+                "windowId": 1,
+                "includeScreenshot": false
+            }),
+            dsh_proof(identity.clone(), "nonce-progress", "valid-mac"),
+        )
+        .await;
+        let approval_id = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(approval) = handle.snapshot().await.unwrap().approvals.first() {
+                    break approval.approval_id.clone();
+                }
+                assert!(tokio::time::Instant::now() < deadline, "approval timed out");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        handle.approve(&approval_id).await.unwrap();
+        wait_for_active_call(&handle).await;
+
+        handle
+            .sidecar_event_mailbox()
+            .send(SidecarEventMessage {
+                request_id: handle
+                    .shared()
+                    .active_event_correlation_for_test()
+                    .expect("active event correlation"),
+                event: SidecarEvent::tool_progress(
+                    "progress-real",
+                    ToolProgressEvent {
+                        tool: crate::tools::TOOL_GET_APP_STATE.to_string(),
+                        message: "reading the approved window".to_string(),
+                        percent: Some(42.0),
+                    },
+                ),
+            })
+            .await
+            .unwrap();
+        // The actor is inside the blocking sidecar call, so read the shared
+        // registry directly instead of asking the actor for a snapshot.
+        let activity = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(activity) =
+                    handle
+                        .activity_snapshot()
+                        .activities
+                        .into_iter()
+                        .find(|activity| {
+                            activity.identity == identity && activity.percent == Some(42.0)
+                        })
+                {
+                    break activity;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "shared progress timed out"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        assert_eq!(activity.tool, crate::tools::TOOL_GET_APP_STATE);
+        assert_eq!(
+            activity.message.as_deref(),
+            Some("reading the approved window")
+        );
+        assert_eq!(activity.phase, DshCallPhase::Running);
+        let blocked_snapshot = handle.activity_snapshot();
+        assert_eq!(blocked_snapshot.state, ControlState::Running);
+        assert!(blocked_snapshot
+            .control_owner
+            .as_ref()
+            .is_some_and(|owner| owner.client_id == "client"));
+        assert_eq!(
+            blocked_snapshot.actionable_identity.as_ref(),
+            Some(&identity)
+        );
+
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        let response = pending.await.unwrap();
+        assert!(response.error.is_none());
+        let completed = wait_for_activity(&handle, &identity, |activity| {
+            activity.phase == DshCallPhase::Completed
+        })
+        .await;
+        assert_eq!(completed.phase, DshCallPhase::Completed);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn active_scoped_takeover_cas_cancels_before_sidecar_release() {
+        let release = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
+        let runtime = BrokerRuntime::start(
+            BrokerActor::new(
+                ControlState::Ready,
+                GateSidecar {
+                    release: release.clone(),
+                },
+            )
+            .with_dsh_call_verifier(accepting_verifier),
+        );
+        let handle = runtime.handle();
+        initialize(&handle, "client", "session").await;
+        let identity = dsh_identity("dsh-session", 7, "active-takeover");
+        let pending = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            dsh_proof(identity.clone(), "nonce-active-takeover", "valid-mac"),
+        )
+        .await;
+        wait_for_active_call(&handle).await;
+
+        let takeover = tokio::spawn({
+            let handle = handle.clone();
+            let identity = identity.clone();
+            async move {
+                handle
+                    .takeover_for(identity, Some("active takeover".to_string()))
+                    .await
+            }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot = handle.activity_snapshot();
+            if snapshot.activities.iter().any(|activity| {
+                activity.identity == identity && activity.phase == DshCallPhase::Takeover
+            }) {
+                assert!(snapshot.actionable_identity.is_none());
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "takeover CAS did not publish while actor was blocked"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        let response = pending.await.unwrap();
+        assert!(response.error.is_some());
+        let ack = takeover.await.unwrap().unwrap();
+        assert!(ack.accepted);
+        assert_eq!(ack.state, ControlState::Takeover);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scoped_takeover_closes_the_approval_to_active_race() {
+        let injected = Arc::new(AtomicUsize::new(0));
+        let runtime = BrokerRuntime::start(
+            BrokerActor::new(
+                ControlState::Ready,
+                AckRaceSidecar {
+                    injected: injected.clone(),
+                },
+            )
+            .with_dsh_call_verifier(accepting_verifier),
+        );
+        let handle = runtime.handle();
+        initialize(&handle, "client", "session").await;
+
+        let state_identity = dsh_identity("dsh-session", 8, "race-state");
+        let state_pending = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_GET_APP_STATE,
+            json!({
+                "appBundleId": "com.example.app",
+                "windowId": 1,
+                "includeScreenshot": false
+            }),
+            dsh_proof(state_identity.clone(), "nonce-race-state", "valid-mac"),
+        )
+        .await;
+        let approval_id = handle.snapshot().await.unwrap().approvals[0]
+            .approval_id
+            .clone();
+        handle.approve(&approval_id).await.unwrap();
+        let state_response = state_pending.await.unwrap();
+        let snapshot_id = match state_response.result.expect("state result") {
+            BridgeResult::ToolResult { content } => content["structuredContent"]["snapshotId"]
+                .as_str()
+                .expect("snapshot id")
+                .to_string(),
+            other => panic!("unexpected state result: {other:?}"),
+        };
+
+        let click_identity = DshCallIdentity {
+            call_id: "race-click".to_string(),
+            ..state_identity
+        };
+        let snapshot = handle.snapshot().await.unwrap();
+        let click_pending = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_CLICK,
+            json!({
+                "appBundleId": "com.example.app",
+                "windowId": 1,
+                "stateEpoch": snapshot.state_epoch,
+                "snapshotId": snapshot_id,
+                "elementIndex": 0
+            }),
+            dsh_proof(click_identity.clone(), "nonce-race-click", "valid-mac"),
+        )
+        .await;
+        let approval_id = handle.snapshot().await.unwrap().approvals[0]
+            .approval_id
+            .clone();
+        handle.approve(&approval_id).await.unwrap();
+        let takeover = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .takeover_for(click_identity, Some("approval active race".to_string()))
+                    .await
+            }
+        });
+        let response = tokio::time::timeout(Duration::from_secs(5), click_pending)
+            .await
+            .expect("cancelled click response timed out")
+            .unwrap();
+        assert!(response.error.is_some());
+        let ack = takeover.await.unwrap().unwrap();
+        assert_eq!(ack.state, ControlState::Takeover);
+        assert_eq!(injected.load(Ordering::SeqCst), 0);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_event_with_the_same_bridge_request_id_and_tool_cannot_cross_scopes() {
+        let release = Arc::new((std::sync::Mutex::new(true), Condvar::new()));
+        let runtime = BrokerRuntime::start(
+            BrokerActor::new(
+                ControlState::Ready,
+                GateSidecar {
+                    release: release.clone(),
+                },
+            )
+            .with_dsh_call_verifier(accepting_verifier),
+        );
+        let handle = runtime.handle();
+        initialize(&handle, "client-a", "session-a").await;
+        initialize(&handle, "client-b", "session-b").await;
+
+        let first_identity = dsh_identity("dsh-session", 1, "event-scope-first");
+        let first = scoped_call_with_request_id(
+            &handle,
+            "client-a",
+            "session-a",
+            "bridge-1",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            dsh_proof(
+                first_identity.clone(),
+                "nonce-event-scope-first",
+                "valid-mac",
+            ),
+        )
+        .await;
+        assert!(first.await.unwrap().error.is_none());
+
+        *release.0.lock().unwrap() = false;
+        let second_identity = dsh_identity("dsh-session", 2, "event-scope-second");
+        let second = scoped_call_with_request_id(
+            &handle,
+            "client-b",
+            "session-b",
+            "bridge-1",
+            crate::tools::TOOL_LIST_APPS,
+            json!({}),
+            dsh_proof(
+                second_identity.clone(),
+                "nonce-event-scope-second",
+                "valid-mac",
+            ),
+        )
+        .await;
+        wait_for_active_call(&handle).await;
+        let active_correlation = handle
+            .shared()
+            .active_event_correlation_for_test()
+            .expect("active event correlation");
+        assert_ne!(active_correlation, "bridge-1");
+
+        let mailbox = handle.sidecar_event_mailbox();
+        mailbox
+            .send(SidecarEventMessage {
+                request_id: "bridge-1".to_string(),
+                event: SidecarEvent::tool_progress(
+                    "stale-across-connection",
+                    ToolProgressEvent {
+                        tool: crate::tools::TOOL_LIST_APPS.to_string(),
+                        message: "stale event from the old connection".to_string(),
+                        percent: Some(10.0),
+                    },
+                ),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            handle
+                .activity_snapshot()
+                .activities
+                .iter()
+                .find(|activity| activity.identity == second_identity)
+                .is_some_and(|activity| activity.percent.is_none()),
+            "the raw bridge request ID must not route an event across connection scopes"
+        );
+
+        mailbox
+            .send(SidecarEventMessage {
+                request_id: active_correlation,
+                event: SidecarEvent::tool_progress(
+                    "active-correlation",
+                    ToolProgressEvent {
+                        tool: crate::tools::TOOL_LIST_APPS.to_string(),
+                        message: "active event".to_string(),
+                        percent: Some(55.0),
+                    },
+                ),
+            })
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if handle
+                .activity_snapshot()
+                .activities
+                .iter()
+                .any(|activity| {
+                    activity.identity == second_identity && activity.percent == Some(55.0)
+                })
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "active event correlation did not update the scoped activity"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        assert!(second.await.unwrap().error.is_none());
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_verified_scoped_screenshots_carry_the_call_identity() {
+        let store = thumbnail_store();
+        let runtime = BrokerRuntime::start(
+            BrokerActor::new(
+                ControlState::Ready,
+                PixelSidecar::with_pixels(crate::thumbnails::png_base64(640)),
+            )
+            .with_thumbnail_store(store.clone())
+            .with_dsh_call_verifier(accepting_verifier),
+        );
+        let handle = runtime.handle();
+        initialize(&handle, "client", "session").await;
+
+        let identity = dsh_identity("dsh-session", 9, "thumbnail-call");
+        let pending = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_GET_APP_STATE,
+            json!({
+                "appBundleId": "com.example.app",
+                "windowId": 1,
+                "includeScreenshot": true
+            }),
+            dsh_proof(identity.clone(), "nonce-thumbnail", "valid-mac"),
+        )
+        .await;
+        let approval_id = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(approval) = handle.snapshot().await.unwrap().approvals.first() {
+                    break approval.approval_id.clone();
+                }
+                assert!(tokio::time::Instant::now() < deadline, "approval timed out");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        handle.approve(&approval_id).await.unwrap();
+        let response = pending.await.unwrap();
+        assert!(response.error.is_none());
+
+        let views = stored_views(&store);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].identity.as_ref(), Some(&identity));
+
+        let content = match response.result.expect("state result") {
+            BridgeResult::ToolResult { content } => content,
+            other => panic!("unexpected get_app_state result: {other:?}"),
+        };
+        let snapshot_id = content["structuredContent"]["snapshotId"]
+            .as_str()
+            .expect("snapshot id")
+            .to_string();
+        let broker_snapshot = handle.snapshot().await.unwrap();
+        let click_identity = DshCallIdentity {
+            call_id: "thumbnail-click".to_string(),
+            ..identity.clone()
+        };
+        let click_pending = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_CLICK,
+            json!({
+                "appBundleId": "com.example.app",
+                "windowId": 1,
+                "stateEpoch": broker_snapshot.state_epoch,
+                "snapshotId": snapshot_id,
+                "elementIndex": 0
+            }),
+            dsh_proof(click_identity, "nonce-thumbnail-click", "valid-mac"),
+        )
+        .await;
+        let approval_id = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(approval) = handle.snapshot().await.unwrap().approvals.first() {
+                    break approval.approval_id.clone();
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "click approval timed out"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        handle.approve(&approval_id).await.unwrap();
+        assert!(click_pending.await.unwrap().error.is_none());
+        let views = stored_views(&store);
+        assert_eq!(views.len(), 1);
+        assert_eq!(
+            views[0].identity.as_ref(),
+            Some(&identity),
+            "click must not replace the verified get_app_state source identity"
+        );
+
+        // An unscoped legacy call through the same connection replaces the
+        // frame and must clear the DSH binding; turn 9 is no longer current.
+        let response = get_app_state_response(&handle, "client", "session", true).await;
+        assert!(response.error.is_none());
+        let views = stored_views(&store);
+        assert_eq!(views.len(), 1);
+        assert!(views[0].identity.is_none());
         runtime.shutdown().await.unwrap();
     }
 }

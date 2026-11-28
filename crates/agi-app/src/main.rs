@@ -449,6 +449,8 @@ fn main() {
             #[cfg(target_os = "macos")]
             computer_use_control::computer_use_control_audit_tail,
             #[cfg(target_os = "macos")]
+            computer_use_control::computer_use_activity_takeover,
+            #[cfg(target_os = "macos")]
             computer_use_dsh::computer_use_dsh_status,
             #[cfg(target_os = "macos")]
             computer_use_dsh::computer_use_dsh_configure,

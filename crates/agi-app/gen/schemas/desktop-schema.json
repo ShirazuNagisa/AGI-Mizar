@@ -207,6 +207,12 @@
           "markdownDescription": "Read the last update answer without touching the network."
         },
         {
+          "description": "Take over exactly one displayed DSH Computer Use activity after the main kernel origin, active enrollment owner, and scoped broker identity checks.",
+          "type": "string",
+          "const": "allow-computer-use-activity-takeover",
+          "markdownDescription": "Take over exactly one displayed DSH Computer Use activity after the main kernel origin, active enrollment owner, and scoped broker identity checks."
+        },
+        {
           "description": "Read metadata-only audit records from the active DSH-owned Computer Use broker.",
           "type": "string",
           "const": "allow-computer-use-control-audit-tail",
