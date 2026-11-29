@@ -195,6 +195,7 @@ async fn approved_result_returns_to_original_uds_request_and_disconnect_cleanup_
                 session_id: "session-a".to_string(),
                 tool: "get_app_state".to_string(),
                 arguments: json!({ "appBundleId": "com.example.app", "windowId": 1 }),
+                dsh_call: None,
             },
         ),
     )
@@ -228,6 +229,7 @@ async fn approved_result_returns_to_original_uds_request_and_disconnect_cleanup_
                     "snapshotId": snapshot_id,
                     "elementIndex": 0
                 }),
+                dsh_call: None,
             },
         ),
     )
@@ -271,6 +273,7 @@ async fn bridge_cannot_claim_another_connections_identity() {
                 session_id: "session-b".to_string(),
                 tool: "list_apps".to_string(),
                 arguments: json!({}),
+                dsh_call: None,
             },
         ),
     )
@@ -299,6 +302,7 @@ async fn pending_request_timeout_cancels_and_does_not_auto_replay() {
                 session_id: "session-a".to_string(),
                 tool: "get_app_state".to_string(),
                 arguments: json!({ "appBundleId": "com.example.app", "windowId": 1 }),
+                dsh_call: None,
             },
         ),
     )

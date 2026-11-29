@@ -8,6 +8,8 @@
 pub mod audit;
 pub mod broker;
 pub mod contract;
+mod dsh_activity;
+mod dsh_call;
 pub mod error;
 pub mod frame;
 pub mod preview_frames;
@@ -27,8 +29,8 @@ pub use audit::{
     DEFAULT_AUDIT_MAX_BYTES,
 };
 pub use broker::{
-    ActionTarget, BrokerActor, BrokerHandle, BrokerRuntime, BrokerSubscription, FakeSidecarClient,
-    HostAck, SidecarCancelToken, SidecarClient,
+    ActionTarget, BrokerActor, BrokerHandle, BrokerRuntime, BrokerSubscription,
+    DshCallProofVerifier, FakeSidecarClient, HostAck, SidecarCancelToken, SidecarClient,
 };
 #[cfg(unix)]
 pub use broker::{SidecarEventMailbox, SidecarEventMessage};
@@ -36,6 +38,9 @@ pub use error::{CuaError, CuaErrorCode, FrameError};
 pub use preview_frames::{
     frame_is_admissible, live_preview_store, PreviewFrameStore, PreviewFrameView,
     MAX_FRAME_BYTES, MAX_FRAME_EDGE,
+};
+pub use protocol::{
+    DshCallActivity, DshCallActivitySnapshot, DshCallIdentity, DshCallPhase, DshCallProof,
 };
 pub use state::{
     ApprovalRecord, ApprovalView, BrokerSnapshot, BrokerState, CleanupPlan, ClientSession,

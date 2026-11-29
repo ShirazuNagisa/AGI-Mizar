@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::DshCallIdentity;
 use crate::state::ClientSessionKey;
 
 /// Largest frame the store keeps, measured in decoded PNG bytes. A bigger
@@ -92,6 +93,10 @@ pub struct ThumbnailView {
     pub png_base64: Option<String>,
     pub captured_at_unix_ms: u64,
     pub stale: bool,
+    /// Present only when the frame came from a DSH-scoped call whose proof the
+    /// broker verified. The UI uses it to attach pixels to that exact turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<DshCallIdentity>,
 }
 
 impl fmt::Debug for ThumbnailView {
@@ -112,6 +117,7 @@ impl fmt::Debug for ThumbnailView {
             )
             .field("captured_at_unix_ms", &self.captured_at_unix_ms)
             .field("stale", &self.stale)
+            .field("identity", &self.identity)
             .finish()
     }
 }
@@ -175,6 +181,17 @@ impl ThumbnailStore {
     /// Keep `capture` as the session's latest frame, or drop it outright when it
     /// is not a PNG. One frame per session; the previous one is replaced.
     pub fn record(&mut self, key: ClientSessionKey, capture: ThumbnailCapture) -> bool {
+        self.record_scoped(key, capture, None)
+    }
+
+    /// Record a frame together with the DSH identity that owns it. Only the
+    /// broker calls this, and only after the call's proof verified.
+    pub fn record_scoped(
+        &mut self,
+        key: ClientSessionKey,
+        capture: ThumbnailCapture,
+        identity: Option<DshCallIdentity>,
+    ) -> bool {
         if !is_png_base64(&capture.png_base64) {
             return false;
         }
@@ -195,6 +212,7 @@ impl ThumbnailStore {
             png_base64: (!too_large).then_some(capture.png_base64),
             captured_at_unix_ms: capture.captured_at_unix_ms,
             stale: too_large,
+            identity,
         };
         self.entries.insert(key.clone(), view);
         self.order.insert(key, self.sequence);

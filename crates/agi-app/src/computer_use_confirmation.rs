@@ -123,6 +123,13 @@ impl ConfirmationOutcome {
             ConfirmationChoice::DenyOrDismiss => ConfirmationDecision::Deny,
         }
     }
+
+    #[cfg(test)]
+    fn takes_over(self) -> bool {
+        self.before.permits_confirmation()
+            && self.choice == ConfirmationChoice::Takeover
+            && self.after.permits_confirmation()
+    }
 }
 
 /// Ask the person at this Mac to approve one Computer Use action.
@@ -546,6 +553,41 @@ mod tests {
     }
 
     #[test]
+    fn takeover_requires_local_presence_before_and_after_the_alert() {
+        let outcome = ConfirmationOutcome {
+            before: present(),
+            choice: ConfirmationChoice::Takeover,
+            after: present(),
+        };
+        assert!(outcome.takes_over());
+        assert!(!outcome.approved());
+
+        let backgrounded_after = ConfirmationOutcome {
+            after: LocalPresence {
+                app_active: false,
+                ..present()
+            },
+            ..outcome
+        };
+        assert!(!backgrounded_after.takes_over());
+    }
+
+    #[test]
+    fn allow_and_dismiss_are_not_takeover_choices() {
+        for choice in [
+            ConfirmationChoice::DenyOrDismiss,
+            ConfirmationChoice::ExplicitAllow,
+        ] {
+            let outcome = ConfirmationOutcome {
+                before: present(),
+                choice,
+                after: present(),
+            };
+            assert!(!outcome.takes_over(), "{choice:?}");
+        }
+    }
+
+    #[test]
     fn missing_or_false_session_facts_fail_closed() {
         let missing = LocalPresence {
             on_console: None,
@@ -712,6 +754,7 @@ mod tests {
     #[test]
     fn confirmation_entry_point_is_mounted_on_supported_test_targets() {
         let _entry_point = super::confirm;
+        let _scoped_entry_point = super::confirm_call;
         let _presence_probe = super::local_console_present;
     }
 }

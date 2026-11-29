@@ -56,6 +56,10 @@ pub enum BridgeCommand {
         tool: String,
         #[serde(default)]
         arguments: Value,
+        /// Optional DSH invocation proof. The bridge copies it from MCP
+        /// `params._meta["agi-mizar/dsh-call"]`; it never invents one.
+        #[serde(rename = "dshCall", default, skip_serializing_if = "Option::is_none")]
+        dsh_call: Option<DshCallProof>,
     },
     CancelCall {
         #[serde(rename = "requestId")]
@@ -113,7 +117,14 @@ impl<'de> Deserialize<'de> for BridgeCommand {
                 "capabilities",
             ],
             "listTools" => &["type"],
-            "callTool" => &["type", "clientId", "sessionId", "tool", "arguments"],
+            "callTool" => &[
+                "type",
+                "clientId",
+                "sessionId",
+                "tool",
+                "arguments",
+                "dshCall",
+            ],
             "cancelCall" => &["type", "requestId"],
             "getSnapshot" => &["type"],
             "resolveApproval" => &["type", "clientId", "sessionId", "approvalId", "decision"],
@@ -156,6 +167,8 @@ enum RawBridgeCommand {
         tool: String,
         #[serde(default)]
         arguments: Value,
+        #[serde(rename = "dshCall", default)]
+        dsh_call: Option<DshCallProof>,
     },
     CancelCall {
         #[serde(rename = "requestId")]
@@ -211,11 +224,13 @@ impl From<RawBridgeCommand> for BridgeCommand {
                 session_id,
                 tool,
                 arguments,
+                dsh_call,
             } => Self::CallTool {
                 client_id,
                 session_id,
                 tool,
                 arguments,
+                dsh_call,
             },
             RawBridgeCommand::CancelCall { request_id } => Self::CancelCall { request_id },
             RawBridgeCommand::GetSnapshot => Self::GetSnapshot,
@@ -298,6 +313,96 @@ impl BridgeCommand {
 pub enum ApprovalDecision {
     Approved,
     Denied,
+}
+
+/// The DSH invocation a Computer Use call belongs to.
+///
+/// This is deliberately separate from [`ClientSessionKey`]: the bridge still
+/// registers a random client/session pair per connection, while the DSH identity
+/// comes only from a proof minted by the core. A turn may issue a root call and
+/// nested calls; `call_id` names this call and `root_call_id` names the turn's
+/// root, so two turns never share an activity slot.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DshCallIdentity {
+    pub session_id: String,
+    pub turn: u64,
+    pub call_id: String,
+    pub root_call_id: String,
+}
+
+/// A core-signed claim that this bridge call belongs to a DSH invocation.
+///
+/// The broker validates the identity shape, freshness, and one-time nonce; the
+/// core owns the MAC key and the authoritative clock, so only the injected
+/// [`crate::DshCallProofVerifier`] can declare `mac` valid.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DshCallProof {
+    pub identity: DshCallIdentity,
+    pub issued_at_unix_ms: i64,
+    pub nonce: String,
+    pub mac: String,
+}
+
+impl std::fmt::Debug for DshCallProof {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DshCallProof")
+            .field("identity", &self.identity)
+            .field("issued_at_unix_ms", &self.issued_at_unix_ms)
+            .field("nonce", &"[redacted]")
+            .field("mac", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Per-call lifecycle exposed to the DSH UI. It tracks one identity only; it is
+/// never global broker state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DshCallPhase {
+    AwaitingApproval,
+    Running,
+    Completed,
+    Failed,
+    Takeover,
+    Paused,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DshCallActivity {
+    pub identity: DshCallIdentity,
+    /// Random bridge connection that carried the verified proof. It is not the
+    /// DSH session id and is only a public correlation key.
+    pub bridge_owner: ClientSessionKey,
+    pub tool: String,
+    pub phase: DshCallPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DshCallActivitySnapshot {
+    pub state: ControlState,
+    pub state_epoch: u64,
+    pub control_owner: Option<ClientSessionKey>,
+    pub input_lease: Option<ClientSessionKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actionable_owner: Option<ClientSessionKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actionable_identity: Option<DshCallIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actionable_approval_id: Option<String>,
+    pub activities: Vec<DshCallActivity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -629,5 +734,110 @@ mod tests {
         }))
         .unwrap_err();
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn call_tool_carries_an_optional_camel_case_dsh_proof() {
+        let identity = json!({
+            "sessionId": "dsh-session",
+            "turn": 7,
+            "callId": "call-1",
+            "rootCallId": "root-1"
+        });
+        let proof = json!({
+            "identity": identity,
+            "issuedAtUnixMs": 1_700_000_000_000i64,
+            "nonce": "nonce-1",
+            "mac": "mac-1"
+        });
+        let request: BridgeRequest = serde_json::from_value(json!({
+            "requestId": "request-1",
+            "command": {
+                "type": "callTool",
+                "clientId": "connection-client",
+                "sessionId": "connection-session",
+                "tool": "list_apps",
+                "arguments": {},
+                "dshCall": proof
+            }
+        }))
+        .unwrap();
+        match request.command {
+            BridgeCommand::CallTool { dsh_call, .. } => {
+                let dsh_call = dsh_call.expect("proof parsed");
+                assert_eq!(dsh_call.identity.session_id, "dsh-session");
+                assert_eq!(dsh_call.identity.turn, 7);
+                assert_eq!(dsh_call.identity.call_id, "call-1");
+                assert_eq!(dsh_call.identity.root_call_id, "root-1");
+                assert_eq!(dsh_call.issued_at_unix_ms, 1_700_000_000_000);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let legacy: BridgeRequest = serde_json::from_value(json!({
+            "requestId": "request-2",
+            "command": {
+                "type": "callTool",
+                "clientId": "connection-client",
+                "sessionId": "connection-session",
+                "tool": "list_apps",
+                "arguments": {}
+            }
+        }))
+        .unwrap();
+        match legacy.command {
+            BridgeCommand::CallTool { dsh_call, .. } => assert!(dsh_call.is_none()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dsh_activity_and_phase_use_stable_wire_names() {
+        let activity = DshCallActivity {
+            identity: DshCallIdentity {
+                session_id: "dsh-session".to_string(),
+                turn: 3,
+                call_id: "call".to_string(),
+                root_call_id: "root".to_string(),
+            },
+            bridge_owner: ClientSessionKey::new("bridge-client", "bridge-session"),
+            tool: "click".to_string(),
+            phase: DshCallPhase::AwaitingApproval,
+            message: Some("waiting".to_string()),
+            percent: Some(12.5),
+            app_bundle_id: Some("com.example.app".to_string()),
+            window_id: Some("42".to_string()),
+        };
+        let json = serde_json::to_value(&activity).unwrap();
+        assert_eq!(json["identity"]["sessionId"], "dsh-session");
+        assert_eq!(json["identity"]["rootCallId"], "root");
+        assert_eq!(json["bridgeOwner"]["clientId"], "bridge-client");
+        assert_eq!(json["phase"], "awaiting_approval");
+        assert_eq!(json["percent"], 12.5);
+        assert_eq!(json["appBundleId"], "com.example.app");
+        assert_eq!(json["windowId"], "42");
+        assert_eq!(
+            serde_json::to_value(DshCallPhase::Takeover).unwrap(),
+            json!("takeover")
+        );
+    }
+
+    #[test]
+    fn dsh_proof_debug_redacts_nonce_and_mac() {
+        let proof = DshCallProof {
+            identity: DshCallIdentity {
+                session_id: "dsh-session".to_string(),
+                turn: 3,
+                call_id: "call".to_string(),
+                root_call_id: "root".to_string(),
+            },
+            issued_at_unix_ms: 1_700_000_000_000,
+            nonce: "secret-nonce".to_string(),
+            mac: "secret-mac".to_string(),
+        };
+        let debug = format!("{proof:?}");
+        assert!(debug.contains("[redacted]"));
+        assert!(!debug.contains("secret-nonce"));
+        assert!(!debug.contains("secret-mac"));
     }
 }

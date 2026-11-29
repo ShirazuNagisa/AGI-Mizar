@@ -34,6 +34,7 @@ uuid = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 agi-computer-use = { workspace = true }
 core-foundation-sys = "0.8.7"
+hmac = "0.12"
 libc = "0.2.191"
 security-framework-sys = "2.17.0"
 

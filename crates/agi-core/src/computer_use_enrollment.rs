@@ -37,7 +37,10 @@ pub const DSH_TURN_BOUNDARY_PROVEN: bool = false;
 const BEGIN_MARKER: &str = "# BEGIN AGI MIZAR COMPUTER USE MCP (managed)";
 const END_MARKER: &str = "# END AGI MIZAR COMPUTER USE MCP (managed)";
 const MIGRATION_NOTE_PREFIX: &str = "# migrated-legacy: ";
+const EMPTY_LIST_SOURCE_PREFIX: &str = "# replaced-top-level-empty-list: ";
 const PATCH_FILE: &str = "cordis.patch.yml";
+const DSH_COMPUTER_USE_ADAPTER_NAME: &str = "dsh-mizar/computer-use";
+const DSH_COMPUTER_USE_TOOL_CALL_TIMEOUT_MS: u64 = 120_000;
 /// Names owned by ChatGPT.app's own MCP profile. A legacy-ID entry that
 /// references one of these is ambiguous, so it is never auto-deleted.
 const PROTECTED_ENTRY_MARKERS: [&str; 4] =
@@ -52,6 +55,7 @@ pub enum DshEnrollmentError {
     ManagedBlockConflict(String),
     LegacyDirectEntry(String),
     BridgeUnavailable(String),
+    AdapterUnavailable(String),
     InvalidUdsPath(String),
     InvalidEnrollmentId(String),
     ExternalEdit(String),
@@ -88,6 +92,12 @@ impl fmt::Display for DshEnrollmentError {
             }
             Self::BridgeUnavailable(detail) => {
                 write!(formatter, "Computer Use bridge is unavailable: {detail}")
+            }
+            Self::AdapterUnavailable(detail) => {
+                write!(
+                    formatter,
+                    "DSH Computer Use adapter is unavailable: {detail}"
+                )
             }
             Self::InvalidUdsPath(detail) => write!(formatter, "invalid Computer Use UDS: {detail}"),
             Self::InvalidEnrollmentId(detail) => {
@@ -230,8 +240,26 @@ pub fn enable_dsh_computer_use(
     uds_path: &Path,
     requested_enrollment_id: Option<&str>,
 ) -> Result<DshEnrollmentResult, DshEnrollmentError> {
+    enable_dsh_computer_use_with_endpoint(
+        profile_dir,
+        bridge_path,
+        uds_path,
+        requested_enrollment_id,
+        &crate::endpoint::default_endpoint_path(),
+    )
+}
+
+fn enable_dsh_computer_use_with_endpoint(
+    profile_dir: &Path,
+    bridge_path: &Path,
+    uds_path: &Path,
+    requested_enrollment_id: Option<&str>,
+    endpoint_file: &Path,
+) -> Result<DshEnrollmentResult, DshEnrollmentError> {
     require_profile(profile_dir)?;
     validate_bridge(bridge_path)?;
+    let adapter_module = adapter_module_for_bridge(bridge_path)?;
+    validate_adapter_module(&adapter_module)?;
     validate_uds(uds_path)?;
     let config_path = profile_dir.join(PATCH_FILE);
     with_config_lock(&config_path, || {
@@ -257,31 +285,76 @@ pub fn enable_dsh_computer_use(
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         validate_enrollment_id(&enrollment_id)?;
 
-        let without_managed = managed
-            .as_ref()
-            .map(|_| remove_managed_block(&before))
-            .unwrap_or_else(|| before.clone());
+        let mut migrated_entries = managed
+            .as_deref()
+            .map(managed_migration_ids)
+            .unwrap_or_default();
+        let mut empty_list_line_ending =
+            managed.as_deref().and_then(managed_empty_list_line_ending);
+        let (anchor, migration_input) = if managed.is_some() {
+            let range = managed_block_byte_range(&before).ok_or_else(|| {
+                DshEnrollmentError::ManagedBlockConflict(
+                    "managed block markers could not be located for replacement".to_string(),
+                )
+            })?;
+            let newline = preferred_newline(&before);
+            let anchor = format!(
+                "# __AGI_MIZAR_COMPUTER_USE_ANCHOR_{}__{newline}",
+                uuid::Uuid::new_v4().simple()
+            );
+            let mut input = before.clone();
+            input.replace_range(range, &anchor);
+            (Some(anchor), input)
+        } else if let Some(range) = standalone_empty_list_byte_range(&before) {
+            let newline = preferred_newline(&before);
+            let anchor = format!(
+                "# __AGI_MIZAR_COMPUTER_USE_ANCHOR_{}__{newline}",
+                uuid::Uuid::new_v4().simple()
+            );
+            let mut input = before.clone();
+            empty_list_line_ending = Some(line_ending(&before[range.clone()]));
+            input.replace_range(range, &anchor);
+            (Some(anchor), input)
+        } else {
+            (None, before.clone())
+        };
         // Remove the retired direct-kernel entry before writing our block. The
         // plan is computed entirely in memory first: a parse or verification
         // failure aborts here, with the profile still byte-identical.
-        let (migrated_text, removed_now) = plan_legacy_migration(&without_managed)?;
+        let (migrated_text, removed_now) = plan_legacy_migration(&migration_input)?;
         reject_unmanaged_computer_use_entry(&migrated_text)?;
-        let mut migrated_entries = managed
-            .as_ref()
-            .map(|block| managed_migration_ids(block))
-            .unwrap_or_default();
         for id in &removed_now {
             if !migrated_entries.contains(id) {
                 migrated_entries.push(id.clone());
             }
         }
-        let after = append_managed_block(
-            &migrated_text,
-            bridge_path,
-            uds_path,
-            &enrollment_id,
-            &migrated_entries,
-        );
+        let after = if let Some(anchor) = anchor {
+            replace_managed_anchor(
+                &migrated_text,
+                &anchor,
+                &managed_block_text(
+                    bridge_path,
+                    uds_path,
+                    endpoint_file,
+                    &adapter_module,
+                    &enrollment_id,
+                    &migrated_entries,
+                    preferred_newline(&before),
+                    empty_list_line_ending,
+                )?,
+            )?
+        } else {
+            append_managed_block(
+                &migrated_text,
+                bridge_path,
+                uds_path,
+                endpoint_file,
+                &adapter_module,
+                &enrollment_id,
+                &migrated_entries,
+                empty_list_line_ending,
+            )?
+        };
         let (changed, backup_path) = if after == before {
             (false, None)
         } else {
@@ -325,6 +398,7 @@ pub fn disable_dsh_computer_use(
             });
         };
         let after = remove_managed_block(&before);
+        validate_patch_shape(&after)?;
         let backup = write_with_backup(&config_path, &before, &after)?;
         Ok(DshEnrollmentResult {
             config_path: config_path.clone(),
@@ -398,6 +472,7 @@ fn read_config(path: &Path) -> Result<String, DshEnrollmentError> {
 
 fn validate_patch_shape(text: &str) -> Result<(), DshEnrollmentError> {
     let mut saw_item = false;
+    let mut saw_empty_list = false;
     for (index, line) in text.lines().enumerate() {
         if line.contains('\t') {
             return Err(DshEnrollmentError::NonStandardConfig(format!(
@@ -419,7 +494,23 @@ fn validate_patch_shape(text: &str) -> Result<(), DshEnrollmentError> {
             continue;
         }
         if trimmed == "-" || trimmed.starts_with("- ") {
+            if saw_empty_list {
+                return Err(DshEnrollmentError::NonStandardConfig(format!(
+                    "line {} is adjacent to a standalone empty patch list",
+                    index + 1
+                )));
+            }
             saw_item = true;
+            continue;
+        }
+        if trimmed == "[]" {
+            if saw_item || saw_empty_list {
+                return Err(DshEnrollmentError::NonStandardConfig(format!(
+                    "line {} is not a standalone empty patch list",
+                    index + 1
+                )));
+            }
+            saw_empty_list = true;
             continue;
         }
         return Err(DshEnrollmentError::NonStandardConfig(format!(
@@ -629,6 +720,33 @@ fn is_top_level_item(line: &str) -> bool {
     !body.starts_with(' ') && (body == "-" || body.starts_with("- "))
 }
 
+fn standalone_empty_list_byte_range(text: &str) -> Option<Range<usize>> {
+    let mut found = None;
+    let mut offset = 0;
+    for chunk in text.split_inclusive('\n') {
+        let end = offset + chunk.len();
+        let body = line_body(chunk);
+        if !body.starts_with(' ') && body.trim() == "[]" {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(offset..end);
+        }
+        offset = end;
+    }
+    found
+}
+
+fn line_ending(line: &str) -> &'static str {
+    if line.ends_with("\r\n") {
+        "\r\n"
+    } else if line.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    }
+}
+
 fn patch_items(lines: &[&str]) -> Vec<PatchItem> {
     let starts: Vec<usize> = lines
         .iter()
@@ -822,16 +940,18 @@ fn verify_written(path: &Path, before: &str, after: &str) -> Result<(), DshEnrol
 
 fn reject_unmanaged_computer_use_entry(text: &str) -> Result<(), DshEnrollmentError> {
     for line in text.lines() {
-        if line.trim_start().starts_with('#') {
+        if !is_meaningful(line) || is_comment(line) {
             continue;
         }
-        let value = line
-            .trim_start()
-            .strip_prefix("- ")
-            .unwrap_or(line.trim_start());
-        if value == format!("id: {DSH_COMPUTER_USE_ENTRY_ID}")
-            || value == format!("serverName: {DSH_COMPUTER_USE_SERVER_NAME}")
-        {
+        let value = line.trim_start();
+        let value = value.strip_prefix("- ").unwrap_or(value);
+        let duplicate = yaml_scalar_after(value, "id:")
+            .is_some_and(|id| id == DSH_COMPUTER_USE_ENTRY_ID)
+            || yaml_scalar_after(value, "serverName:")
+                .is_some_and(|server| server == DSH_COMPUTER_USE_SERVER_NAME)
+            || yaml_scalar_after(value, "name:")
+                .is_some_and(|name| name == DSH_COMPUTER_USE_ADAPTER_NAME);
+        if duplicate {
             return Err(DshEnrollmentError::ManagedBlockConflict(
                 "an unmanaged Computer Use entry already uses our stable names".to_string(),
             ));
@@ -865,27 +985,30 @@ fn managed_block<'a>(lines: &'a [&'a str]) -> Result<Option<String>, DshEnrollme
 
 fn managed_enrollment_id(block: &str) -> Result<Option<String>, DshEnrollmentError> {
     let lines: Vec<&str> = block.lines().collect();
-    let Some(index) = lines
-        .iter()
-        .position(|line| line.trim() == "- '--client-id'")
-    else {
-        return Ok(None);
+    let flat_client_id = lines.iter().find_map(|line| {
+        let line = line.trim_start();
+        if line.starts_with('#') || line.starts_with('-') {
+            return None;
+        }
+        yaml_scalar_after(line, "clientId:")
+    });
+    let legacy_client_id = lines.iter().enumerate().find_map(|(index, line)| {
+        let marker = yaml_list_scalar(line.trim())?;
+        (marker == "--client-id").then(|| {
+            lines
+                .get(index + 1)
+                .and_then(|line| yaml_list_scalar(line.trim()))
+        })?
+    });
+    let id = match (flat_client_id, legacy_client_id) {
+        (Some(flat), Some(legacy)) if flat != legacy => {
+            return Err(DshEnrollmentError::ManagedBlockConflict(
+                "managed block has two different client IDs".to_string(),
+            ));
+        }
+        (Some(id), _) | (_, Some(id)) => id,
+        (None, None) => return Ok(None),
     };
-    let Some(value) = lines.get(index + 1).map(|line| line.trim()) else {
-        return Err(DshEnrollmentError::ManagedBlockConflict(
-            "managed block has no client ID value".to_string(),
-        ));
-    };
-    let Some(value) = value.strip_prefix("- ") else {
-        return Err(DshEnrollmentError::ManagedBlockConflict(
-            "managed client ID is not a YAML list item".to_string(),
-        ));
-    };
-    let id = yaml_single_unquote(value).ok_or_else(|| {
-        DshEnrollmentError::ManagedBlockConflict(
-            "managed client ID is not a single-quoted scalar".to_string(),
-        )
-    })?;
     validate_enrollment_id(&id)?;
     Ok(Some(id))
 }
@@ -894,8 +1017,14 @@ fn remove_managed_block(text: &str) -> String {
     let Some(range) = managed_block_byte_range(text) else {
         return text.to_string();
     };
+    let empty_list_line_ending = managed_empty_list_line_ending(&text[range.clone()]);
     let mut out = text.to_string();
-    out.replace_range(range, "");
+    out.replace_range(range.clone(), "");
+    if let Some(newline) = empty_list_line_ending {
+        if !out.lines().any(is_meaningful) {
+            out.insert_str(range.start, &format!("[]{newline}"));
+        }
+    }
     out
 }
 
@@ -920,22 +1049,52 @@ fn managed_block_byte_range(text: &str) -> Option<Range<usize>> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "serialization entry point mirrors the managed block fields"
+)]
 fn append_managed_block(
     before: &str,
     bridge_path: &Path,
     uds_path: &Path,
+    endpoint_file: &Path,
+    adapter_module: &Path,
     enrollment_id: &str,
     migrated_legacy_entries: &[String],
-) -> String {
+    empty_list_line_ending: Option<&str>,
+) -> Result<String, DshEnrollmentError> {
     let mut after = before.to_string();
-    let newline = if before.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = preferred_newline(before);
     if !after.is_empty() && !after.ends_with('\n') {
         after.push_str(newline);
     }
+    after.push_str(&managed_block_text(
+        bridge_path,
+        uds_path,
+        endpoint_file,
+        adapter_module,
+        enrollment_id,
+        migrated_legacy_entries,
+        newline,
+        empty_list_line_ending,
+    )?);
+    Ok(after)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "serialization entry point mirrors the managed block fields"
+)]
+fn managed_block_text(
+    bridge_path: &Path,
+    uds_path: &Path,
+    endpoint_file: &Path,
+    adapter_module: &Path,
+    enrollment_id: &str,
+    migrated_legacy_entries: &[String],
+    newline: &str,
+    empty_list_line_ending: Option<&str>,
+) -> Result<String, DshEnrollmentError> {
     // The note is a YAML comment inside the managed block, so the profile keeps
     // a durable record of what was migrated even after the next restart. It is
     // read back by `migrated_legacy_entries` for the toolbox check row.
@@ -947,18 +1106,71 @@ fn append_managed_block(
             migrated_legacy_entries.join(",")
         )
     };
+    let empty_list_note = empty_list_line_ending
+        .map(|ending| {
+            let name = match ending {
+                "\r\n" => "crlf",
+                "\n" => "lf",
+                "" => "eof",
+                _ => "lf",
+            };
+            format!("{EMPTY_LIST_SOURCE_PREFIX}{name}\n")
+        })
+        .unwrap_or_default();
     let block = format!(
-        "{BEGIN_MARKER}\n{migration_note}- insert:\n    - id: {DSH_COMPUTER_USE_ENTRY_ID}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: {DSH_COMPUTER_USE_SERVER_NAME}\n        transport: stdio\n        command: {}\n        args:\n          - '--client-id'\n          - {}\n          - '--session-id'\n          - 'auto'\n          - '--uds'\n          - {}\n        enabled: true\n        toolCallTimeoutMs: 120000\n{END_MARKER}\n",
+        "{BEGIN_MARKER}\n{migration_note}{empty_list_note}- insert:\n    - id: {DSH_COMPUTER_USE_ENTRY_ID}\n      name: {}\n      config:\n        enabled: true\n        command: {}\n        clientId: {}\n        brokerSocket: {}\n        serverName: {DSH_COMPUTER_USE_SERVER_NAME}\n        endpointFile: {}\n        toolCallTimeoutMs: {DSH_COMPUTER_USE_TOOL_CALL_TIMEOUT_MS}\n{END_MARKER}\n",
+        yaml_single_quote(&adapter_module_file_url(adapter_module)?),
         yaml_single_quote(&bridge_path.to_string_lossy()),
         yaml_single_quote(enrollment_id),
         yaml_single_quote(&uds_path.to_string_lossy()),
+        yaml_single_quote(&endpoint_file.to_string_lossy()),
     );
-    if newline == "\r\n" {
-        after.push_str(&block.replace('\n', "\r\n"));
+    let block = if newline == "\r\n" {
+        block.replace('\n', "\r\n")
     } else {
-        after.push_str(&block);
+        block
+    };
+    Ok(block)
+}
+
+fn managed_empty_list_line_ending(block: &str) -> Option<&'static str> {
+    block.lines().find_map(|line| {
+        let name = line.trim_end().strip_prefix(EMPTY_LIST_SOURCE_PREFIX)?;
+        match name.trim() {
+            "crlf" => Some("\r\n"),
+            "lf" => Some("\n"),
+            "eof" => Some(""),
+            _ => None,
+        }
+    })
+}
+
+fn replace_managed_anchor(
+    text: &str,
+    anchor: &str,
+    replacement: &str,
+) -> Result<String, DshEnrollmentError> {
+    let Some(index) = text.find(anchor) else {
+        return Err(DshEnrollmentError::WriteFailed(
+            "managed block replacement anchor disappeared during migration".to_string(),
+        ));
+    };
+    if text[index + anchor.len()..].contains(anchor) {
+        return Err(DshEnrollmentError::WriteFailed(
+            "managed block replacement anchor was not unique".to_string(),
+        ));
     }
-    after
+    let mut after = text.to_string();
+    after.replace_range(index..index + anchor.len(), replacement);
+    Ok(after)
+}
+
+fn preferred_newline(text: &str) -> &'static str {
+    if text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
 }
 
 /// Legacy entry IDs recorded inside the current managed block.
@@ -1168,6 +1380,51 @@ fn validate_bridge(path: &Path) -> Result<(), DshEnrollmentError> {
     Ok(())
 }
 
+fn adapter_module_for_bridge(bridge_path: &Path) -> Result<PathBuf, DshEnrollmentError> {
+    let resources = bridge_path.parent().ok_or_else(|| {
+        DshEnrollmentError::AdapterUnavailable(
+            "bridge path has no Resources parent directory".to_string(),
+        )
+    })?;
+    Ok(resources
+        .join("dsh-mizar")
+        .join("lib")
+        .join("computer-use.js"))
+}
+
+fn validate_adapter_module(path: &Path) -> Result<(), DshEnrollmentError> {
+    if !path.is_absolute() {
+        return Err(DshEnrollmentError::AdapterUnavailable(
+            "adapter module path must be absolute".to_string(),
+        ));
+    }
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        DshEnrollmentError::AdapterUnavailable(format!("{}: {error}", path.display()))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(DshEnrollmentError::AdapterUnavailable(
+            "adapter module must be a regular non-symlink file".to_string(),
+        ));
+    }
+    if path.extension().and_then(std::ffi::OsStr::to_str) != Some("js") {
+        return Err(DshEnrollmentError::AdapterUnavailable(
+            "adapter module must be a JavaScript file".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn adapter_module_file_url(path: &Path) -> Result<String, DshEnrollmentError> {
+    reqwest::Url::from_file_path(path)
+        .map(|url| url.to_string())
+        .map_err(|_| {
+            DshEnrollmentError::AdapterUnavailable(format!(
+                "cannot convert adapter module path to a file URL: {}",
+                path.display()
+            ))
+        })
+}
+
 fn validate_uds(path: &Path) -> Result<(), DshEnrollmentError> {
     if !path.is_absolute() {
         return Err(DshEnrollmentError::InvalidUdsPath(
@@ -1201,6 +1458,28 @@ fn yaml_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+fn yaml_list_scalar(value: &str) -> Option<String> {
+    let value = value.strip_prefix("- ")?.trim();
+    yaml_scalar(value)
+}
+
+fn yaml_scalar(value: &str) -> Option<String> {
+    let value = value.split(" #").next().unwrap_or(value).trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(inner) = yaml_single_unquote(value) {
+        return Some(inner);
+    }
+    if let Some(inner) = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        return Some(inner.to_string());
+    }
+    Some(value.to_string())
+}
+
 fn yaml_single_unquote(value: &str) -> Option<String> {
     let inner = value.strip_prefix('\'')?.strip_suffix('\'')?;
     Some(inner.replace("''", "'"))
@@ -1227,7 +1506,25 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let adapter = dir.join("dsh-mizar").join("lib").join("computer-use.js");
+        fs::create_dir_all(adapter.parent().unwrap()).unwrap();
+        fs::write(&adapter, b"export const name = 'test';").unwrap();
         path
+    }
+
+    fn adapter_url(bridge: &Path) -> String {
+        adapter_module_file_url(&adapter_module_for_bridge(bridge).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn adapter_file_url_escapes_spaces_for_the_signed_app_layout() {
+        assert_eq!(
+            adapter_module_file_url(Path::new(
+                "/Applications/AGI Mizar.app/Contents/Resources/dsh-mizar/lib/computer-use.js"
+            ))
+            .unwrap(),
+            "file:///Applications/AGI%20Mizar.app/Contents/Resources/dsh-mizar/lib/computer-use.js"
+        );
     }
 
     #[test]
@@ -1242,8 +1539,13 @@ mod tests {
         let text = fs::read_to_string(profile.join(PATCH_FILE)).unwrap();
         assert!(text.contains("# keep this comment"));
         assert!(text.contains("- id: other"));
+        assert!(text.contains(&format!(
+            "name: {}",
+            yaml_single_quote(&adapter_url(&bridge))
+        )));
         assert!(text.contains("serverName: agi_mizar_computer_use"));
-        assert!(text.contains("- 'enrollment-a'"));
+        assert!(text.contains("endpointFile: "));
+        assert!(text.contains("clientId: 'enrollment-a'"));
         assert_eq!(
             current_dsh_enrollment_id(&profile).unwrap().as_deref(),
             Some("enrollment-a")
@@ -1254,6 +1556,233 @@ mod tests {
         assert!(!second.changed);
         assert!(second.backup_path.is_none());
         assert_eq!(fs::read_to_string(profile.join(PATCH_FILE)).unwrap(), text);
+    }
+
+    #[test]
+    fn enable_writes_the_final_flat_adapter_block_without_a_token() {
+        let (dir, profile) = profile_with_patch("# keep this comment\n");
+        let bridge = bridge(dir.path());
+        let uds = dir.path().join("broker.sock");
+        let endpoint = dir.path().join("endpoint.json");
+        enable_dsh_computer_use_with_endpoint(
+            &profile,
+            &bridge,
+            &uds,
+            Some("enrollment-a"),
+            &endpoint,
+        )
+        .unwrap();
+
+        let text = fs::read_to_string(profile.join(PATCH_FILE)).unwrap();
+        let expected = format!(
+            "# keep this comment\n{BEGIN_MARKER}\n- insert:\n    - id: {DSH_COMPUTER_USE_ENTRY_ID}\n      name: {}\n      config:\n        enabled: true\n        command: {}\n        clientId: 'enrollment-a'\n        brokerSocket: {}\n        serverName: {DSH_COMPUTER_USE_SERVER_NAME}\n        endpointFile: {}\n        toolCallTimeoutMs: {DSH_COMPUTER_USE_TOOL_CALL_TIMEOUT_MS}\n{END_MARKER}\n",
+            yaml_single_quote(&adapter_url(&bridge)),
+            yaml_single_quote(&bridge.to_string_lossy()),
+            yaml_single_quote(&uds.to_string_lossy()),
+            yaml_single_quote(&endpoint.to_string_lossy()),
+        );
+        assert_eq!(text, expected);
+        assert!(!text.contains("@deepseek-ai/dsh-mcp-client"));
+        assert!(!text.contains("--client-id"));
+        assert!(!text.contains("args:"));
+        assert!(!text.to_ascii_lowercase().contains("token"));
+    }
+
+    #[test]
+    fn enable_converts_and_disable_restores_the_official_standalone_empty_patch() {
+        for newline in ["\n", "\r\n"] {
+            let original = format!(
+                "# operator comment one{newline}# operator comment two{newline}# operator comment three{newline}[]{newline}"
+            );
+            let (dir, profile) = profile_with_patch(&original);
+            let bridge = bridge(dir.path());
+            let uds = dir.path().join("broker.sock");
+            let endpoint = dir.path().join("endpoint.json");
+
+            let enabled = enable_dsh_computer_use_with_endpoint(
+                &profile,
+                &bridge,
+                &uds,
+                Some("enrollment-a"),
+                &endpoint,
+            )
+            .unwrap();
+            assert!(enabled.changed);
+            assert_eq!(
+                fs::read_to_string(enabled.backup_path.as_ref().unwrap()).unwrap(),
+                original
+            );
+            let enabled_text = fs::read_to_string(profile.join(PATCH_FILE)).unwrap();
+            assert!(enabled_text.starts_with(&format!(
+                "# operator comment one{newline}# operator comment two{newline}# operator comment three{newline}{BEGIN_MARKER}"
+            )));
+            assert!(!enabled_text.lines().any(|line| line.trim() == "[]"));
+            assert!(enabled_text.contains(&format!(
+                "{EMPTY_LIST_SOURCE_PREFIX}{}{newline}",
+                if newline == "\r\n" { "crlf" } else { "lf" }
+            )));
+            if newline == "\r\n" {
+                assert!(!enabled_text
+                    .split("\r\n")
+                    .any(|part| part.contains('\n') || part.contains('\r')));
+            }
+            assert_eq!(
+                current_dsh_enrollment_id(&profile).unwrap().as_deref(),
+                Some("enrollment-a")
+            );
+
+            let again = enable_dsh_computer_use_with_endpoint(
+                &profile,
+                &bridge,
+                &uds,
+                Some("enrollment-a"),
+                &endpoint,
+            )
+            .unwrap();
+            assert!(!again.changed);
+            assert!(again.backup_path.is_none());
+            assert_eq!(
+                fs::read_to_string(profile.join(PATCH_FILE)).unwrap(),
+                enabled_text
+            );
+
+            let disabled = disable_dsh_computer_use(&profile).unwrap();
+            assert!(disabled.changed);
+            assert_eq!(
+                fs::read_to_string(disabled.backup_path.as_ref().unwrap()).unwrap(),
+                enabled_text
+            );
+            assert_eq!(
+                fs::read_to_string(profile.join(PATCH_FILE)).unwrap(),
+                original
+            );
+            let disabled_again = disable_dsh_computer_use(&profile).unwrap();
+            assert!(!disabled_again.changed);
+            assert!(disabled_again.backup_path.is_none());
+        }
+    }
+
+    #[test]
+    fn disable_keeps_an_operator_row_added_after_enable_without_restoring_empty_list() {
+        let original = "# before\n[]\n";
+        let (dir, profile) = profile_with_patch(original);
+        let bridge = bridge(dir.path());
+        let uds = dir.path().join("broker.sock");
+        let endpoint = dir.path().join("endpoint.json");
+        enable_dsh_computer_use_with_endpoint(
+            &profile,
+            &bridge,
+            &uds,
+            Some("enrollment-a"),
+            &endpoint,
+        )
+        .unwrap();
+        let added = "- insert:\n    - id: operator-added\n      name: keep\n";
+        let enabled = fs::read_to_string(profile.join(PATCH_FILE)).unwrap();
+        fs::write(profile.join(PATCH_FILE), format!("{enabled}{added}")).unwrap();
+
+        disable_dsh_computer_use(&profile).unwrap();
+
+        let text = fs::read_to_string(profile.join(PATCH_FILE)).unwrap();
+        assert_eq!(text, format!("# before\n{added}"));
+        assert!(!text.lines().any(|line| line.trim() == "[]"));
+    }
+
+    #[test]
+    fn standalone_empty_patch_does_not_allow_mixed_or_arbitrary_flow_yaml() {
+        let originals = [
+            "[]\n- insert:\n",
+            "# comment\n[]\n# comment\n- insert:\n",
+            "- insert:\n[]\n",
+            "[]\n  - id: nested\n",
+            "[ ]\n",
+            "[] # not standalone\n",
+            "[] []\n",
+        ];
+        for original in originals {
+            let (dir, profile) = profile_with_patch(original);
+            let bridge = bridge(dir.path());
+            let error = enable_dsh_computer_use(
+                &profile,
+                &bridge,
+                Path::new("/tmp/computer-use.sock"),
+                Some("enrollment-a"),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, DshEnrollmentError::NonStandardConfig(_)),
+                "{original:?}: {error}"
+            );
+            assert_eq!(
+                fs::read_to_string(profile.join(PATCH_FILE)).unwrap(),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn enable_migrates_the_old_owned_block_in_place_with_the_same_client_id() {
+        let client_id = "stable-generated-client";
+        let old_block = format!(
+            "{BEGIN_MARKER}\n# migrated-legacy: mcp-cua-kernel\n- insert:\n    - id: {DSH_COMPUTER_USE_ENTRY_ID}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: {DSH_COMPUTER_USE_SERVER_NAME}\n        transport: stdio\n        command: '/old/bridge'\n        args:\n          - '--client-id'\n          - '{client_id}'\n          - '--session-id'\n          - 'auto'\n          - '--uds'\n          - '/old/broker.sock'\n        enabled: true\n        toolCallTimeoutMs: 120000\n{END_MARKER}\n"
+        );
+        let original = format!("# before managed block\n{old_block}# after managed block\n");
+        let (dir, profile) = profile_with_patch(&original);
+        let bridge = bridge(dir.path());
+        let uds = dir.path().join("broker.sock");
+        let endpoint = dir.path().join("endpoint.json");
+
+        let result =
+            enable_dsh_computer_use_with_endpoint(&profile, &bridge, &uds, None, &endpoint)
+                .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.enrollment_id.as_deref(), Some(client_id));
+
+        let text = fs::read_to_string(profile.join(PATCH_FILE)).unwrap();
+        let before = text.find("# before managed block").unwrap();
+        let begin = text.find(BEGIN_MARKER).unwrap();
+        let end = text.find(END_MARKER).unwrap();
+        let after = text.find("# after managed block").unwrap();
+        assert!(before < begin && begin < end && end < after);
+        assert_eq!(text.matches(BEGIN_MARKER).count(), 1);
+        assert!(text.contains("# migrated-legacy: mcp-cua-kernel"));
+        assert!(text.contains(&format!(
+            "name: {}",
+            yaml_single_quote(&adapter_url(&bridge))
+        )));
+        assert!(text.contains(&format!("clientId: '{client_id}'")));
+        assert!(!text.contains("@deepseek-ai/dsh-mcp-client"));
+        assert!(!text.contains("args:"));
+        assert_eq!(
+            current_dsh_enrollment_id(&profile).unwrap().as_deref(),
+            Some(client_id)
+        );
+
+        let second =
+            enable_dsh_computer_use_with_endpoint(&profile, &bridge, &uds, None, &endpoint)
+                .unwrap();
+        assert!(!second.changed);
+        assert_eq!(second.enrollment_id.as_deref(), Some(client_id));
+        assert_eq!(fs::read_to_string(profile.join(PATCH_FILE)).unwrap(), text);
+    }
+
+    #[test]
+    fn enable_uses_the_default_endpoint_file_from_the_public_entry_point() {
+        let (dir, profile) = profile_with_patch("- insert:\n    - id: keep\n");
+        let bridge = bridge(dir.path());
+        enable_dsh_computer_use(
+            &profile,
+            &bridge,
+            Path::new("/tmp/computer-use.sock"),
+            Some("enrollment-a"),
+        )
+        .unwrap();
+
+        let text = fs::read_to_string(profile.join(PATCH_FILE)).unwrap();
+        assert!(text.contains(&format!(
+            "        endpointFile: {}\n",
+            yaml_single_quote(&crate::endpoint::default_endpoint_path().to_string_lossy())
+        )));
     }
 
     #[test]
@@ -1599,6 +2128,42 @@ mod tests {
             fs::read_to_string(profile.join(PATCH_FILE)).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn unmanaged_duplicate_id_server_and_adapter_name_are_never_removed() {
+        let duplicate_lines = [
+            "- id: mcp-agi-mizar-computer-use",
+            "- id: 'mcp-agi-mizar-computer-use'",
+            "- serverName: agi_mizar_computer_use",
+            "- serverName: 'agi_mizar_computer_use'",
+            "- name: dsh-mizar/computer-use",
+            "- name: 'dsh-mizar/computer-use'",
+        ];
+        for duplicate in duplicate_lines {
+            let original =
+                format!("# user-owned\n- insert:\n    - id: keep\n{duplicate}\n# still here\n");
+            let (dir, profile) = profile_with_patch(&original);
+            let bridge = bridge(dir.path());
+            let endpoint = dir.path().join("endpoint.json");
+            let error = enable_dsh_computer_use_with_endpoint(
+                &profile,
+                &bridge,
+                Path::new("/tmp/computer-use.sock"),
+                Some("enrollment-a"),
+                &endpoint,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, DshEnrollmentError::ManagedBlockConflict(_)),
+                "{duplicate}: {error}"
+            );
+            assert_eq!(
+                fs::read_to_string(profile.join(PATCH_FILE)).unwrap(),
+                original,
+                "{duplicate}"
+            );
+        }
     }
 
     #[test]

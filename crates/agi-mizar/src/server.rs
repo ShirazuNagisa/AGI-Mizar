@@ -500,6 +500,18 @@ impl MizarServer {
     /// pairing survives the move: phones keep the same room on a new origin.
     fn switch_relay(&self, url: &str) -> Result<Value, &'static str> {
         let base = url.trim_end_matches('/');
+        // A host dialling an experimental relay stays there. Every phone asks
+        // the host it is talking to for the public origin its tier names, and
+        // answering that here would carry this install off the experiment and
+        // onto production -- into rooms the operator never meant to open, with
+        // the mailbox and every other feature that follows the tunnel. The
+        // phone keeps the room it was paired with instead; the host keeps the
+        // origin the marker put it on.
+        if developer_relay_pins(developer_relay().as_deref(), base) {
+            return Err(
+                "relay.set: this host is in developer mode; it stays on its experimental relay",
+            );
+        }
         // A self-hosted install has exactly one additional origin it may be
         // pointed at: the one its operator stored. Accepting an arbitrary URL
         // would turn this host into a way to send a phone's traffic anywhere.
@@ -3202,6 +3214,17 @@ impl MizarServer {
             && self.peer_owns(device, session)
     }
 
+    /// Device ids that currently have at least one open `LiveSocket`.
+    pub(crate) fn stash_live_socket_devices(&self) -> std::collections::HashSet<String> {
+        self.live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|(_, count)| **count > 0)
+            .map(|(device_id, _)| device_id.clone())
+            .collect()
+    }
+
     /// Tell the mailbox a phone is back.
     pub(crate) fn stash_attached(&self, device_id: &str) {
         if let Some(stash) = self.stash() {
@@ -3738,6 +3761,33 @@ impl MizarServer {
         }
         let _ = std::fs::rename(&temp, &path);
     }
+}
+
+/// The origin the implicit developer mode pins this install to, if any.
+///
+/// Same inputs as the tunnel decision in `agi-boot`: the `MIZAR_DEV_RELAY`
+/// override first, then the `developer-relay` marker in the data directory.
+/// Resolved through `agi_core::developer` so "what counts as the mode being on"
+/// has one answer for the dial, the mailbox and this refusal.
+fn developer_relay() -> Option<String> {
+    agi_core::developer::developer_relay(
+        &agi_platform::data_dir(),
+        std::env::var(agi_core::developer::DEVELOPER_RELAY_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Whether a relay move would take this host off its experimental relay.
+///
+/// Pure so the rule can be tested without a process-wide environment variable:
+/// this crate's tests run in parallel, and the marker file belongs to the real
+/// data directory.
+fn developer_relay_pins(developer: Option<&str>, requested: &str) -> bool {
+    let Some(developer) = developer else {
+        return false;
+    };
+    developer.trim_end_matches('/') != requested.trim_end_matches('/')
 }
 
 /// Membership spelled the way the session list spells ids.
@@ -5485,6 +5535,33 @@ mod tests {
         );
         assert_eq!(pairing_model(false, Some("caller-1"), None), None);
         assert_eq!(pairing_model(false, None, Some("")), Some(String::new()));
+    }
+
+    /// A host on an experimental relay must not be talked onto the public one.
+    ///
+    /// The phone asks for whatever origin its tier names, so every pairing made
+    /// against a lab host carries that request. Answering it would move the
+    /// tunnel, and the mailbox with it, onto production.
+    #[test]
+    fn a_developer_relay_host_refuses_a_public_move() {
+        assert!(developer_relay_pins(
+            Some("http://127.0.0.1:8791"),
+            "https://dshmizar-1.shirazu-nagisa.com"
+        ));
+        assert!(developer_relay_pins(
+            Some("https://dshmizar-1.shirazu-nagisa.com/lab"),
+            "https://dshmizar-1.shirazu-nagisa.com"
+        ));
+        // A host that is not in developer mode is free to move.
+        assert!(!developer_relay_pins(
+            None,
+            "https://dshmizar-1.shirazu-nagisa.com"
+        ));
+        // Asked for the relay it is already on, the marker pins nothing.
+        assert!(!developer_relay_pins(
+            Some("http://127.0.0.1:8791/"),
+            "http://127.0.0.1:8791"
+        ));
     }
 
     /// The QR a self-hosted install draws must name its own relay, not the

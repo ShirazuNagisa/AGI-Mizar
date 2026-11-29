@@ -31,7 +31,13 @@
  * session, a frame the broker marked `stale` because it was too large — is the
  * placeholder, never a stand-in picture from somewhere else.
  */
-import type { ComputerUseControlView, ComputerUsePhase } from './computer-use-desktop'
+import type {
+  ComputerUseActivityIdentity,
+  ComputerUseActivityView,
+  ComputerUseApprovalSummary,
+  ComputerUseControlView,
+  ComputerUsePhase,
+} from './computer-use-desktop'
 
 /**
  * The broker phase in words.
@@ -105,6 +111,11 @@ export interface FoldedHudCards {
 export interface HudThumbnail {
   clientId: string
   sessionId: string
+  /**
+   * The DSH round this frame belongs to. `callId` and `rootCallId` are source
+   * metadata and may be absent on an otherwise valid same-round frame.
+   */
+  identity?: HudThumbnailIdentity
   /** The broker snapshot the frame belongs to. */
   snapshotId: string
   appBundleId: string
@@ -124,11 +135,83 @@ export interface HudThumbnail {
   stale: boolean
 }
 
+export interface HudThumbnailIdentity {
+  sessionId: string
+  turn: number
+  callId?: string | null
+  rootCallId?: string | null
+}
+
 /** The HUD's answer: the broker view, plus the frames for the sessions in it. */
-export type HudSnapshot = ComputerUseControlView & { thumbnails?: HudThumbnail[] }
+export type HudSnapshot = ComputerUseControlView & {
+  thumbnails?: HudThumbnail[]
+  activity?: ComputerUseActivityView | null
+}
+
+/** One frame as the Agent-page activity surface can draw it. */
+export interface HudThumbnailFrame {
+  src: string
+  width: number
+  height: number
+  appName: string | null
+  windowTitle: string | null
+}
+
+/** The four controls the broker exposes to the main window. */
+export type ComputerUseActivityAction = 'pause' | 'resume' | 'takeover' | 'stop'
+
+/** Which controls a real broker state may accept right now. */
+export interface ComputerUseActionAvailability {
+  pause: boolean
+  resume: boolean
+  takeover: boolean
+  stop: boolean
+}
+
+/** The freshness check a read applies before it may paint or schedule again. */
+export interface ComputerUseActivityReadGate {
+  visible: boolean
+  disposed: boolean
+  readId: number
+  currentReadId: number
+  actionPending: boolean
+}
 
 const UNKNOWN_APP = '未知应用'
 const UNKNOWN_WINDOW = '未知窗口'
+const ACTIVITY_PHASES: ReadonlySet<ComputerUseActivityView['phase']> = new Set([
+  'awaiting_approval',
+  'running',
+  'completed',
+  'failed',
+  'takeover',
+  'paused',
+])
+const ACTIVITY_FRAME_BLOCKED_PHASES: ReadonlySet<ComputerUsePhase> = new Set([
+  'unavailable',
+  'needs_permissions',
+  'paused',
+  'takeover',
+  'recovering',
+  'stopped',
+  'failed',
+])
+const FRAME_PHASES: ReadonlySet<ComputerUsePhase> = new Set([
+  'awaiting_approval',
+  'running',
+])
+const PAUSE_PHASES: ReadonlySet<ComputerUsePhase> = new Set([
+  'ready',
+  'awaiting_approval',
+  'running',
+  'recovering',
+])
+const TAKEOVER_PHASES: ReadonlySet<ComputerUsePhase> = new Set([
+  'ready',
+  'awaiting_approval',
+  'running',
+  'paused',
+])
 
 /**
  * The base64 of the PNG signature — the first eight bytes of every real frame.
@@ -158,6 +241,223 @@ function nonEmpty(text: string): string | null {
   return trimmed === '' ? null : trimmed
 }
 
+function validActivityIdentity(
+  identity: ComputerUseActivityIdentity | null | undefined,
+): identity is ComputerUseActivityIdentity {
+  if (identity === null || identity === undefined) return false
+  if (nonEmpty(identity.sessionId ?? '') === null) return false
+  if (!Number.isInteger(identity.turn) || identity.turn <= 0) return false
+  if (nonEmpty(identity.callId ?? '') === null) return false
+  if (nonEmpty(identity.rootCallId ?? '') === null) return false
+  return true
+}
+
+function validThumbnailIdentity(
+  identity: HudThumbnailIdentity | null | undefined,
+): identity is HudThumbnailIdentity {
+  if (identity === null || identity === undefined) return false
+  if (nonEmpty(identity.sessionId ?? '') === null) return false
+  return Number.isInteger(identity.turn) && identity.turn > 0
+}
+
+function sameActivityRound(
+  identity: HudThumbnailIdentity,
+  activity: ComputerUseActivityIdentity,
+): boolean {
+  return identity.sessionId === activity.sessionId && identity.turn === activity.turn
+}
+
+function matchingActivityApproval(
+  view: HudSnapshot,
+  activity: ComputerUseActivityView,
+): boolean {
+  const appBundleId = nonEmpty(activity.appBundleId ?? '')
+  const windowId = nonEmpty(activity.windowId ?? '')
+  return view.pendingApprovals.some(
+    (approval) =>
+      approval.sessionId === activity.identity.sessionId &&
+      (appBundleId === null || approval.appBundleId === appBundleId) &&
+      (windowId === null || approval.windowId === windowId),
+  )
+}
+
+function activityHoldsImage(view: HudSnapshot, activity: ComputerUseActivityView): boolean {
+  if (!view.status.available || !view.status.enrolled || !view.status.running) return false
+  if (view.phase === null || view.snapshot === null) return false
+  if (ACTIVITY_FRAME_BLOCKED_PHASES.has(view.phase)) return false
+  const listed = view.snapshot.sessions.some(
+    (session) => session.key.sessionId === activity.identity.sessionId,
+  )
+  if (!listed) return false
+  switch (activity.phase) {
+    case 'awaiting_approval':
+      return matchingActivityApproval(view, activity)
+    case 'running':
+      return view.snapshot.controlOwner?.sessionId === activity.identity.sessionId
+    case 'completed':
+      return true
+    case 'failed':
+    case 'takeover':
+    case 'paused':
+      return false
+  }
+}
+
+/**
+ * The activity that belongs to one exact DSH session row.
+ *
+ * The DSH session key includes the engine prefix while the activity identity
+ * carries the bare DSH id. An unknown, missing, or differently-shaped identity
+ * renders nothing. The caller must not fall back to a page-level card.
+ */
+export function hudActivityForSession(
+  view: HudSnapshot | null,
+  sessionKey: string,
+): ComputerUseActivityView | null {
+  const activity = view?.activity
+  if (activity === null || activity === undefined) return null
+  if (!validActivityIdentity(activity.identity)) return null
+  if (nonEmpty(activity.tool ?? '') === null) return null
+  if (!ACTIVITY_PHASES.has(activity.phase)) return null
+  if (sessionKey !== `dsh:${activity.identity.sessionId}`) return null
+  return activity
+}
+
+/**
+ * The one screenshot bound to this exact DSH round.
+ *
+ * A screenshot belongs to the round, not to the later click/type invocation
+ * currently named by the card. The frame may therefore carry a different (or
+ * missing) source call id as long as session and turn match. When the activity
+ * names a target app/window, the frame must name the same target.
+ */
+export function hudActivityThumbnail(
+  view: HudSnapshot | null,
+  activity: ComputerUseActivityView,
+): HudThumbnailFrame | null {
+  if (!validActivityIdentity(activity.identity)) return null
+  if (view === null || !activityHoldsImage(view, activity)) return null
+  const appBundleId = nonEmpty(activity.appBundleId ?? '')
+  const windowId = nonEmpty(activity.windowId ?? '')
+  const frame = (view?.thumbnails ?? [])
+    .filter((candidate) => {
+      if (!validThumbnailIdentity(candidate.identity)) return false
+      if (!sameActivityRound(candidate.identity, activity.identity)) return false
+      if (appBundleId !== null && candidate.appBundleId !== appBundleId) return false
+      if (windowId !== null && candidate.windowId !== windowId) return false
+      return true
+    })
+    .sort((left, right) => right.capturedAtUnixMs - left.capturedAtUnixMs)[0]
+  if (frame === undefined) return null
+  const src = hudThumbnailImage(frame)
+  if (src === null) return null
+  if (
+    !Number.isFinite(frame.width) ||
+    frame.width <= 0 ||
+    !Number.isFinite(frame.height) ||
+    frame.height <= 0
+  ) {
+    return null
+  }
+  return {
+    src,
+    width: frame.width,
+    height: frame.height,
+    appName: nonEmpty(frame.appName ?? '') ?? nonEmpty(frame.appBundleId ?? ''),
+    windowTitle:
+      nonEmpty(frame.windowTitle ?? '') ??
+      nonEmpty(frame.windowId ?? '') ??
+      null,
+  }
+}
+
+/** A stable key for expansion state within one DSH round and target. */
+export function hudActivityImageKey(activity: ComputerUseActivityView | null): string | null {
+  if (activity === null || !validActivityIdentity(activity.identity)) return null
+  return JSON.stringify([
+    activity.identity.sessionId,
+    activity.identity.turn,
+    nonEmpty(activity.appBundleId ?? ''),
+    nonEmpty(activity.windowId ?? ''),
+  ])
+}
+
+/**
+ * Whether the Agent page has a real local-operation row to show.
+ *
+ * The row is broker activity, not a DSH session. A broker that is merely
+ * "available" with no connected client or pending approval renders nothing.
+ */
+export function hudActivityVisible(view: HudSnapshot | null): boolean {
+  if (view === null) return false
+  if (!view.status.available || !view.status.enrolled || !view.status.running) return false
+  if (view.phase === null || view.snapshot === null) return false
+  switch (view.phase) {
+    case 'awaiting_approval':
+      return view.pendingApprovals.length > 0
+    case 'running':
+      return view.snapshot.controlOwner !== null
+    case 'paused':
+    case 'takeover':
+    case 'recovering':
+      return true
+    default:
+      return false
+  }
+}
+
+/**
+ * Whether pixels may be shown at all.
+ *
+ * Paused, takeover, recovery, stopped/failed, a disconnected profile, or a
+ * missing broker snapshot all fail closed. `executionAvailable` is reporting
+ * only; the backend remains the authority on whether a control is accepted.
+ */
+export function hudActivityFramesVisible(view: HudSnapshot | null): boolean {
+  if (!hudActivityVisible(view)) return false
+  const snapshot = view?.snapshot
+  if (snapshot === null || snapshot === undefined) return false
+  if (view?.phase === null || view?.phase === undefined) return false
+  if (snapshot.state !== view.phase) return false
+  if (nonEmpty(view.profile ?? '') === null) return false
+  return FRAME_PHASES.has(view.phase)
+}
+
+/**
+ * Controls that the current state may accept.
+ *
+ * The returned profile is always `view.profile`; there is no session or turn
+ * guess here. A missing profile disables every action even if activity exists.
+ */
+export function hudActionAvailability(
+  view: HudSnapshot | null,
+  profile: string = view?.profile ?? '',
+): ComputerUseActionAvailability {
+  const none = { pause: false, resume: false, takeover: false, stop: false }
+  if (view === null) return none
+  if (!view.status.available || !view.status.enrolled || !view.status.running) return none
+  if (view.phase === null || view.snapshot === null) return none
+  const selected = profile.trim()
+  if (selected === '' || (view.profile ?? '').trim() !== selected) return none
+
+  return {
+    pause: PAUSE_PHASES.has(view.phase),
+    resume: view.phase === 'paused' || view.phase === 'takeover',
+    takeover: TAKEOVER_PHASES.has(view.phase),
+    stop: view.phase !== 'stopped' && view.phase !== 'failed',
+  }
+}
+
+/** Whether a settled read still owns the right to paint and reschedule. */
+export function hudActivityReadApplies(gate: ComputerUseActivityReadGate): boolean {
+  return (
+    gate.visible &&
+    !gate.disposed &&
+    !gate.actionPending &&
+    gate.readId === gate.currentReadId
+  )
+}
+
 /**
  * One broker frame as a data URL, or `null` when it cannot be drawn.
  *
@@ -185,6 +485,19 @@ export function hudCardThumbnail(
   view: HudSnapshot | null,
   owner: { clientId: string; sessionId: string; windowId?: string | null },
 ): string | null {
+  return hudThumbnailImage(hudThumbnailForOwner(view, owner))
+}
+
+function hudThumbnailForOwner(
+  view: HudSnapshot | null,
+  owner: {
+    clientId: string
+    sessionId: string
+    appBundleId?: string | null
+    windowId?: string | null
+  },
+  snapshotId?: string | null,
+): HudThumbnail | null {
   if (view === null) return null
   const forSession = (view.thumbnails ?? []).filter(
     (frame) => frame.clientId === owner.clientId && frame.sessionId === owner.sessionId,
@@ -194,8 +507,169 @@ export function hudCardThumbnail(
   const candidates =
     windowId === null ? forSession : forSession.filter((frame) => frame.windowId === windowId)
   if (candidates.length === 0) return null
-  const newest = [...candidates].sort((left, right) => right.capturedAtUnixMs - left.capturedAtUnixMs)
-  return hudThumbnailImage(newest[0])
+  const sameSnapshot =
+    snapshotId === undefined || snapshotId === null
+      ? candidates
+      : candidates.filter((frame) => frame.snapshotId === snapshotId)
+  if (sameSnapshot.length === 0) return null
+  const appBundleId = nonEmpty(owner.appBundleId ?? '')
+  const sameApp =
+    appBundleId === null
+      ? sameSnapshot
+      : sameSnapshot.filter((frame) => frame.appBundleId === appBundleId)
+  if (sameApp.length === 0) return null
+  return [...sameApp].sort(
+    (left, right) => right.capturedAtUnixMs - left.capturedAtUnixMs,
+  )[0] ?? null
+}
+
+/**
+ * The frame for one pending approval, with the metadata needed to preserve its
+ * aspect ratio. This is stricter than a HUD card: the approval must still be in
+ * this answer, its client/session must still be in the broker snapshot, and a
+ * non-null snapshot id must match the frame's snapshot id.
+ */
+export function hudApprovalThumbnail(
+  view: HudSnapshot | null,
+  approval: ComputerUseApprovalSummary,
+): HudThumbnailFrame | null {
+  if (!hudActivityFramesVisible(view)) return null
+  const snapshot = view?.snapshot
+  if (snapshot === null || snapshot === undefined) return null
+  const pending = view?.pendingApprovals.find((entry) => entry.approvalId === approval.approvalId)
+  if (
+    pending === undefined ||
+    pending.clientId !== approval.clientId ||
+    pending.sessionId !== approval.sessionId ||
+    pending.appBundleId !== approval.appBundleId ||
+    pending.windowId !== approval.windowId
+  ) {
+    return null
+  }
+  const windowId = nonEmpty(approval.windowId ?? '')
+  if (windowId === null) return null
+  const appBundleId = nonEmpty(approval.appBundleId ?? '')
+  if (appBundleId === null) return null
+  const live = snapshot.sessions.some(
+    (session) =>
+      session.key.clientId === approval.clientId && session.key.sessionId === approval.sessionId,
+  )
+  if (!live) return null
+
+  const frame = hudThumbnailForOwner(
+    view,
+    {
+      clientId: approval.clientId,
+      sessionId: approval.sessionId,
+      appBundleId,
+      windowId,
+    },
+    snapshot.snapshotId,
+  )
+  if (frame === null) return null
+  const src = hudThumbnailImage(frame)
+  if (src === null) return null
+  if (
+    !Number.isFinite(frame.width) ||
+    frame.width <= 0 ||
+    !Number.isFinite(frame.height) ||
+    frame.height <= 0
+  ) {
+    return null
+  }
+  return {
+    src,
+    width: frame.width,
+    height: frame.height,
+    appName: nonEmpty(frame.appName ?? '') ?? nonEmpty(approval.appBundleId ?? ''),
+    windowTitle: nonEmpty(frame.windowTitle ?? '') ?? windowId,
+  }
+}
+
+/**
+ * The current control owner's frame, with metadata from that exact frame.
+ *
+ * A running phase is not enough: the owner must still be present in the broker
+ * snapshot, and the frame must belong to the same client, session, and snapshot.
+ */
+export function hudControlOwnerThumbnail(view: HudSnapshot | null): HudThumbnailFrame | null {
+  if (!hudActivityFramesVisible(view) || view?.phase !== 'running') return null
+  const snapshot = view?.snapshot
+  const owner = snapshot?.controlOwner
+  if (snapshot === null || snapshot === undefined || owner === null || owner === undefined) {
+    return null
+  }
+  const live = snapshot.sessions.some(
+    (session) =>
+      session.key.clientId === owner.clientId && session.key.sessionId === owner.sessionId,
+  )
+  if (!live) return null
+
+  const frame = hudThumbnailForOwner(
+    view,
+    {
+      clientId: owner.clientId,
+      sessionId: owner.sessionId,
+    },
+    snapshot.snapshotId,
+  )
+  if (frame === null) return null
+  const src = hudThumbnailImage(frame)
+  if (src === null) return null
+  if (
+    !Number.isFinite(frame.width) ||
+    frame.width <= 0 ||
+    !Number.isFinite(frame.height) ||
+    frame.height <= 0
+  ) {
+    return null
+  }
+  return {
+    src,
+    width: frame.width,
+    height: frame.height,
+    appName: nonEmpty(frame.appName ?? '') ?? nonEmpty(frame.appBundleId ?? ''),
+    windowTitle: nonEmpty(frame.windowTitle ?? '') ?? nonEmpty(frame.windowId ?? ''),
+  }
+}
+
+/**
+ * A stable key for the logical surface the expanded image belongs to.
+ *
+ * Frame refreshes with the same owner do not reset expansion; changing owner or
+ * losing the owned frame returns a new value so the caller can collapse it.
+ */
+export function hudActivityTargetKey(view: HudSnapshot | null): string | null {
+  if (view === null || !hudActivityVisible(view)) return null
+  if (view.phase === 'awaiting_approval') {
+    const approvals = [...view.pendingApprovals].sort(
+      (left, right) => right.createdAtUnixMs - left.createdAtUnixMs,
+    )
+    for (const approval of approvals) {
+      if (hudApprovalThumbnail(view, approval) === null) continue
+      return JSON.stringify([
+        'approval',
+        approval.clientId,
+        approval.sessionId,
+        approval.appBundleId,
+        approval.windowId,
+      ])
+    }
+    return null
+  }
+  if (view.phase === 'running') {
+    const owner = view.snapshot?.controlOwner
+    const frame = hudControlOwnerThumbnail(view)
+    if (owner === null || owner === undefined || frame === null) return null
+    return JSON.stringify([
+      'running',
+      owner.clientId,
+      owner.sessionId,
+      frame.appName,
+      frame.windowTitle,
+    ])
+  }
+  return null
 }
 
 /**
@@ -350,8 +824,19 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
  * The same answer the settings page reads, plus `thumbnails`: the frames the
  * broker admitted, which this window may draw and which no other window gets.
  */
-export function hudSnapshot(profile: string, auditLimit?: number): Promise<HudSnapshot> {
-  return call<HudSnapshot>('computer_use_hud_snapshot', { profile, auditLimit })
+export function hudSnapshot(profile: string, auditLimit?: number): Promise<HudSnapshot>
+export function hudSnapshot(options?: { auditLimit?: number }): Promise<HudSnapshot | null>
+export function hudSnapshot(
+  profileOrOptions?: string | { auditLimit?: number },
+  auditLimit?: number,
+): Promise<HudSnapshot | HudSnapshot | null> {
+  const args =
+    typeof profileOrOptions === 'string'
+      ? { profile: profileOrOptions, auditLimit }
+      : profileOrOptions?.auditLimit === undefined
+        ? {}
+        : { auditLimit: profileOrOptions.auditLimit }
+  return call<HudSnapshot | null>('computer_use_hud_snapshot', args)
 }
 
 /** Hide the HUD. The window stays alive; showing it is instant afterwards. */

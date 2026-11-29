@@ -155,6 +155,9 @@ pub async fn boot(config: BootConfig) -> anyhow::Result<Booted> {
 
     tracing::debug!("boot: engines built");
     let core = Core::new(engines);
+    #[cfg(target_os = "macos")]
+    core.configure_computer_use_tool_execution_proof_verifier(&plugin_token)
+        .map_err(anyhow::Error::msg)?;
     {
         let dsh_for_notice = Arc::clone(&dsh);
         core.set_remote_notice_sink(Arc::new(move |record, notice_kind| {

@@ -10,7 +10,8 @@ mod unix_bridge {
     use agi_computer_use::error::{CuaError, CuaErrorCode};
     use agi_computer_use::frame::{decode_frame, read_frame, write_frame};
     use agi_computer_use::protocol::{
-        BridgeCommand, BridgeRequest, BridgeResponse, BridgeResult, SidecarUnavailableError,
+        BridgeCommand, BridgeRequest, BridgeResponse, BridgeResult, DshCallProof,
+        SidecarUnavailableError,
     };
     use agi_computer_use::tools::agent_tools;
     use anyhow::{Context, Result};
@@ -24,6 +25,9 @@ mod unix_bridge {
 
     const BROKER_TIMEOUT: Duration = Duration::from_secs(75);
     const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+    /// The only MCP metadata key this bridge reads. The bridge never derives a
+    /// DSH identity from its own random client/session, and never stores one.
+    const DSH_CALL_META_KEY: &str = "agi-mizar/dsh-call";
 
     type PendingResponses =
         Arc<Mutex<HashMap<String, oneshot::Sender<Result<BridgeResponse, String>>>>>;
@@ -415,6 +419,17 @@ mod unix_bridge {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                let dsh_call = match parse_dsh_call(&params) {
+                    Ok(proof) => proof,
+                    Err(message) => {
+                        return rpc_error(
+                            id,
+                            -32602,
+                            message,
+                            json!({ "code": "PROTOCOL_MISMATCH" }),
+                        );
+                    }
+                };
                 if args.dry_run {
                     return sidecar_unavailable_rpc(id, "dry-run has no broker daemon".to_string());
                 }
@@ -426,6 +441,7 @@ mod unix_bridge {
                         session_id: args.session_id.clone(),
                         tool: tool.to_string(),
                         arguments,
+                        dsh_call,
                     },
                 )
                 .await
@@ -441,6 +457,21 @@ mod unix_bridge {
                 json!({ "code": "PROTOCOL_MISMATCH" }),
             ),
         }
+    }
+
+    /// Read the proof only from MCP `params._meta["agi-mizar/dsh-call"]`.
+    /// A missing key is a legacy call; a present-but-malformed value is an
+    /// explicit protocol error rather than a silently unscoped call.
+    fn parse_dsh_call(params: &Value) -> Result<Option<DshCallProof>, String> {
+        let Some(value) = params
+            .get("_meta")
+            .and_then(|meta| meta.get(DSH_CALL_META_KEY))
+        else {
+            return Ok(None);
+        };
+        serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|error| format!("invalid {DSH_CALL_META_KEY}: {error}"))
     }
 
     async fn broker_call(
@@ -541,6 +572,38 @@ mod unix_bridge {
                 json!({ "code": "PROTOCOL_MISMATCH" }),
             ),
         }
+    }
+
+    #[test]
+    fn dsh_proof_is_read_only_from_the_documented_meta_key() {
+        let proof = json!({
+            "identity": {
+                "sessionId": "dsh-session",
+                "turn": 2,
+                "callId": "call-1",
+                "rootCallId": "root-1"
+            },
+            "issuedAtUnixMs": 1_700_000_000_000i64,
+            "nonce": "nonce-1",
+            "mac": "mac-1"
+        });
+        let parsed = parse_dsh_call(&json!({ "_meta": { "agi-mizar/dsh-call": proof } }))
+            .expect("valid metadata");
+        let parsed = parsed.expect("scoped call");
+        assert_eq!(parsed.identity.session_id, "dsh-session");
+        assert_eq!(parsed.identity.turn, 2);
+
+        assert!(parse_dsh_call(&json!({})).unwrap().is_none());
+        assert!(parse_dsh_call(&json!({
+            "_meta": { "agi-mizar/dsh-call": { "identity": {} } }
+        }))
+        .is_err());
+        assert!(parse_dsh_call(&json!({
+            "_meta": { "agi-mizar/dsh-call": proof },
+            "arguments": {}
+        }))
+        .unwrap()
+        .is_some());
     }
 
     #[test]

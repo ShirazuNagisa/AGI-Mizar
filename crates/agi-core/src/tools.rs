@@ -36,6 +36,7 @@ pub(crate) const COMPUTER_USE_ROLLBACK_ENV: &str = "AGI_MIZAR_COMPUTER_USE_PARIT
 pub(crate) const COMPUTER_USE_MIN_MACOS_MAJOR: u32 = 14;
 pub(crate) const CUA_MCP_RESOURCE: &str = "cua-mcp";
 pub(crate) const CUA_BRIDGE_RESOURCE: &str = "agi-cua-bridge";
+pub(crate) const DSH_COMPUTER_USE_ADAPTER_RESOURCE: &str = "dsh-mizar/lib/computer-use.js";
 
 /// Preferences this app owns for its built-in tools.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -430,6 +431,7 @@ async fn disable_computer_use(core: &Core) -> Result<(), String> {
 pub(crate) struct PackagedComputerUseResources {
     pub(crate) cua_mcp: PathBuf,
     pub(crate) bridge: PathBuf,
+    pub(crate) dsh_adapter_module: PathBuf,
 }
 
 fn app_bundle_root(current_exe: &Path) -> Result<&Path, String> {
@@ -532,7 +534,36 @@ pub(crate) fn packaged_computer_use_resources(
     Ok(PackagedComputerUseResources {
         cua_mcp: packaged_resource_path(current_exe, CUA_MCP_RESOURCE)?,
         bridge: packaged_resource_path(current_exe, CUA_BRIDGE_RESOURCE)?,
+        dsh_adapter_module: packaged_relative_resource_path(
+            current_exe,
+            DSH_COMPUTER_USE_ADAPTER_RESOURCE,
+        )?,
     })
+}
+
+fn packaged_relative_resource_path(
+    current_exe: &Path,
+    resource_relative_path: &str,
+) -> Result<PathBuf, String> {
+    if resource_relative_path.is_empty()
+        || resource_relative_path.contains('\\')
+        || resource_relative_path.contains('\0')
+    {
+        return Err(format!("资源相对路径不安全：{resource_relative_path:?}"));
+    }
+    let path = Path::new(resource_relative_path);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(format!("资源相对路径不安全：{resource_relative_path:?}"));
+    }
+    let bundle = app_bundle_root(current_exe)?;
+    let resources = bundle.join("Contents").join("Resources");
+    let resource = resources.join(path);
+    validate_resource_containment(&resources, &resource)?;
+    Ok(resource)
 }
 
 fn current_packaged_computer_use_resources() -> Result<PackagedComputerUseResources, String> {
@@ -1239,6 +1270,12 @@ mod tests {
             resources.bridge,
             PathBuf::from("/Applications/AGI Mizar.app/Contents/Resources/agi-cua-bridge")
         );
+        assert_eq!(
+            resources.dsh_adapter_module,
+            PathBuf::from(
+                "/Applications/AGI Mizar.app/Contents/Resources/dsh-mizar/lib/computer-use.js"
+            )
+        );
 
         for invalid_exe in [
             Path::new("AGI Mizar.app/Contents/MacOS/AGI Mizar"),
@@ -1250,6 +1287,21 @@ mod tests {
                 packaged_resource_path(invalid_exe, CUA_MCP_RESOURCE).is_err(),
                 "{} must be rejected",
                 invalid_exe.display()
+            );
+        }
+
+        for invalid_resource in [
+            "",
+            ".",
+            "../computer-use.js",
+            "dsh-mizar/../computer-use.js",
+            "/dsh-mizar/lib/computer-use.js",
+            r"dsh-mizar\lib\computer-use.js",
+            "nul\0name",
+        ] {
+            assert!(
+                packaged_relative_resource_path(exe, invalid_resource).is_err(),
+                "{invalid_resource:?} must be rejected"
             );
         }
     }

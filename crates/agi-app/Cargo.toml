@@ -44,6 +44,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSResponder",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
 ] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "std",
@@ -55,7 +56,8 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std",
     "CGSession",
 ] }
-objc2-foundation = { version = "0.3", features = ["NSData", "NSString"] }
+objc2-foundation = { version = "0.3", features = ["NSData", "NSString", "block2", "NSOperation"] }
+block2 = "0.6"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

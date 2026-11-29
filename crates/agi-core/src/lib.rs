@@ -2127,6 +2127,19 @@ impl Core {
         &self.computer_use
     }
 
+    /// Configure the Computer Use host with the same boot token DSH received.
+    ///
+    /// This is called by boot before any host start. It rejects empty tokens and
+    /// does not generate a fallback.
+    #[cfg(target_os = "macos")]
+    pub fn configure_computer_use_tool_execution_proof_verifier(
+        &self,
+        plugin_token: &str,
+    ) -> Result<(), &'static str> {
+        self.computer_use
+            .configure_dsh_tool_execution_proof_verifier(plugin_token)
+    }
+
     /// Start the desktop Computer Use host only while the public toolbox switch
     /// is on. The preference is checked under the host lifecycle lock so a
     /// concurrent switch-off either prevents the start or revokes it before the

@@ -18,3 +18,6 @@ target-*/
 
 # Session build cache (cargo target lives here).
 .devcache/
+
+# Local experiment bundles (computer-use sessions build .app copies here).
+/build/

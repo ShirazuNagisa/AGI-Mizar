@@ -306,3 +306,134 @@ async fn initialize_registers_the_mcp_client_session_with_the_broker() {
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     let _ = std::fs::remove_file(socket);
 }
+
+#[tokio::test]
+async fn tools_call_forwards_the_dsh_proof_from_meta_without_touching_connection_identity() {
+    let suffix = Uuid::new_v4().simple().to_string();
+    let socket = std::path::PathBuf::from("/tmp").join(format!(
+        "agi-br-dsh-{}-{}.sock",
+        std::process::id(),
+        &suffix[..8]
+    ));
+    let listener = UnixListener::bind(&socket).expect("bind fake broker");
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("bridge connection");
+        let body = read_frame(&mut stream).await.expect("initialize frame");
+        let initialize: BridgeRequest = decode_frame(&body).expect("initialize JSON");
+        let request_id = initialize.request_id;
+        let (client_id, session_id) = match initialize.command {
+            BridgeCommand::InitializeClient {
+                client_id,
+                session_id,
+                ..
+            } => (client_id, session_id),
+            other => panic!("unexpected initialize command: {other:?}"),
+        };
+        write_frame(
+            &mut stream,
+            &BridgeResponse::ok(
+                request_id,
+                BridgeResult::Initialized {
+                    client_id,
+                    session_id,
+                    state: agi_computer_use::state::ControlState::Ready,
+                },
+            ),
+        )
+        .await
+        .expect("initialize response");
+
+        let body = read_frame(&mut stream).await.expect("tools/call frame");
+        let call: BridgeRequest = decode_frame(&body).expect("tools/call JSON");
+        let proof = match call.command {
+            BridgeCommand::CallTool {
+                client_id,
+                session_id,
+                dsh_call,
+                ..
+            } => {
+                // The bridge's own connection identity is untouched.
+                assert_eq!(client_id, "connection-client");
+                assert_eq!(session_id, "connection-session");
+                dsh_call.expect("proof forwarded from _meta")
+            }
+            other => panic!("unexpected bridge command: {other:?}"),
+        };
+        write_frame(
+            &mut stream,
+            &BridgeResponse::ok(
+                call.request_id,
+                BridgeResult::ToolResult {
+                    content: json!({ "ok": true }),
+                },
+            ),
+        )
+        .await
+        .expect("tools/call response");
+        proof
+    });
+
+    let socket = socket.to_string_lossy().into_owned();
+    let (mut child, mut stdin, mut stdout) = spawn(&[
+        "--uds",
+        &socket,
+        "--client-id",
+        "connection-client",
+        "--session-id",
+        "connection-session",
+    ]);
+    let init = send(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }),
+    )
+    .await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "agi-cua-bridge");
+
+    let call = send(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "list_apps",
+                "arguments": {},
+                "_meta": {
+                    "agi-mizar/dsh-call": {
+                        "identity": {
+                            "sessionId": "dsh-session",
+                            "turn": 4,
+                            "callId": "call-1",
+                            "rootCallId": "root-1"
+                        },
+                        "issuedAtUnixMs": 1_700_000_000_000i64,
+                        "nonce": "nonce-1",
+                        "mac": "mac-1"
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(call["result"]["structuredContent"]["ok"], true);
+
+    let proof = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("fake broker exits")
+        .unwrap();
+    assert_eq!(proof.identity.session_id, "dsh-session");
+    assert_eq!(proof.identity.turn, 4);
+    assert_eq!(proof.identity.call_id, "call-1");
+    assert_eq!(proof.identity.root_call_id, "root-1");
+
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    let _ = std::fs::remove_file(socket);
+}

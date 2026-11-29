@@ -17,9 +17,12 @@ use agi_computer_use::sidecar::StdioSidecar;
 use agi_computer_use::sidecar_events::{default_sidecar_event_run_dir, sidecar_event_socket_path};
 use agi_computer_use::{
     AuditClearAck, AuditTail, AuthorizedBridge, BridgePeer, BridgePeerVerifier, BrokerActor,
-    BrokerHandle, BrokerSnapshot, BrokerSubscription, ControlState, CuaError, FileAuditSink,
-    HostAck, UnixBrokerConfig, UnixBrokerRuntime,
+    BrokerHandle, BrokerSnapshot, BrokerSubscription, ControlState, CuaError,
+    DshCallActivitySnapshot, DshCallIdentity, DshCallProof, FileAuditSink, HostAck,
+    UnixBrokerConfig, UnixBrokerRuntime,
 };
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::computer_use_events::ComputerUseEventHost;
@@ -60,6 +63,7 @@ impl StartOptions {
 pub struct RuntimeInfo {
     pub socket_path: PathBuf,
     pub bridge_executable: PathBuf,
+    pub dsh_adapter_module: PathBuf,
     pub audit_path: PathBuf,
     pub event_socket_path: PathBuf,
     pub event_instance_id: String,
@@ -90,6 +94,7 @@ pub const BROKER_NOT_RUNNING: &str = "the broker is not running";
 pub enum ComputerUseStartError {
     AlreadyRunning,
     ToolDisabled,
+    ProofVerifierUnavailable,
     FeatureDisabled,
     PlatformUnavailable,
     NotPackaged(String),
@@ -111,6 +116,8 @@ impl fmt::Display for ComputerUseStartError {
             Self::ToolDisabled => {
                 formatter.write_str("computer use toolbox preference is disabled")
             }
+            Self::ProofVerifierUnavailable => formatter
+                .write_str("computer use host requires a configured ToolExecution proof verifier"),
             Self::FeatureDisabled => formatter.write_str(
                 "computer use was forced off by AGI_MIZAR_COMPUTER_USE_PARITY_DISABLED=1",
             ),
@@ -156,6 +163,7 @@ impl std::error::Error for ComputerUseStartError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResourceReadiness {
     ExecutableRegularFile,
+    RegularFile,
     Missing,
     NotRegularFile,
     NotExecutable,
@@ -167,6 +175,7 @@ impl ResourceReadiness {
     fn reason(self) -> &'static str {
         match self {
             Self::ExecutableRegularFile => "ready",
+            Self::RegularFile => "ready",
             Self::Missing => "file is missing",
             Self::NotRegularFile => "path is not a regular file",
             Self::NotExecutable => "file is not executable",
@@ -185,6 +194,7 @@ fn startup_gate(
     executable_in_app_bundle: bool,
     cua_mcp: ResourceReadiness,
     bridge: ResourceReadiness,
+    dsh_adapter: ResourceReadiness,
 ) -> Result<(), ComputerUseStartError> {
     if tools::computer_use_rollback_disabled(rollback_value) {
         return Err(ComputerUseStartError::FeatureDisabled);
@@ -209,10 +219,32 @@ fn startup_gate(
             reason: bridge.reason(),
         });
     }
+    if dsh_adapter != ResourceReadiness::RegularFile {
+        return Err(ComputerUseStartError::ResourceUnavailable {
+            resource: tools::DSH_COMPUTER_USE_ADAPTER_RESOURCE,
+            reason: dsh_adapter.reason(),
+        });
+    }
     Ok(())
 }
 
 fn inspect_executable_regular_file(path: &Path) -> ResourceReadiness {
+    match inspect_regular_file(path) {
+        ResourceReadiness::RegularFile => {
+            let permitted = std::fs::symlink_metadata(path)
+                .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false);
+            if permitted {
+                ResourceReadiness::ExecutableRegularFile
+            } else {
+                ResourceReadiness::NotExecutable
+            }
+        }
+        readiness => readiness,
+    }
+}
+
+fn inspect_regular_file(path: &Path) -> ResourceReadiness {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -227,10 +259,7 @@ fn inspect_executable_regular_file(path: &Path) -> ResourceReadiness {
     if !file_type.is_file() {
         return ResourceReadiness::NotRegularFile;
     }
-    if metadata.permissions().mode() & 0o111 == 0 {
-        return ResourceReadiness::NotExecutable;
-    }
-    ResourceReadiness::ExecutableRegularFile
+    ResourceReadiness::RegularFile
 }
 
 fn audit_path_for_home(home: &Path) -> PathBuf {
@@ -279,6 +308,49 @@ fn prepare_private_audit_directory(audit_path: &Path) -> Result<(), ComputerUseS
 /// The protocol fingerprint required by the broker's Unix socket contract.
 pub fn required_protocol_fingerprint() -> Option<String> {
     Some(agi_computer_use::contract::PROTOCOL_FINGERPRINT.to_string())
+}
+
+type DshCallMac = Hmac<Sha256>;
+
+fn verify_dsh_call_mac(keyed_mac: &DshCallMac, proof: &DshCallProof, raw_tool: &str) -> bool {
+    let (hex_pairs, remainder) = proof.mac.as_bytes().as_chunks::<2>();
+    let mut supplied = [0; 32];
+    if hex_pairs.len() != supplied.len() || !remainder.is_empty() {
+        return false;
+    }
+    for (&[high, low], byte) in hex_pairs.iter().zip(&mut supplied) {
+        let (Some(high), Some(low)) = (lowercase_hex_nibble(high), lowercase_hex_nibble(low))
+        else {
+            return false;
+        };
+        *byte = (high << 4) | low;
+    }
+
+    let identity = &proof.identity;
+    let Ok(payload) = serde_json::to_vec(&(
+        1,
+        &identity.session_id,
+        identity.turn,
+        &identity.call_id,
+        &identity.root_call_id,
+        raw_tool,
+        proof.issued_at_unix_ms,
+        &proof.nonce,
+    )) else {
+        return false;
+    };
+    let mut mac = keyed_mac.clone();
+    mac.update(b"agi-mizar/dsh-computer-use\0");
+    mac.update(&payload);
+    mac.verify_slice(&supplied).is_ok()
+}
+
+fn lowercase_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
 }
 
 /// Signature verification boundary. Production wraps
@@ -370,6 +442,7 @@ impl RunningHost {
     fn new(
         runtime: UnixBrokerRuntime,
         bridge_executable: PathBuf,
+        dsh_adapter_module: PathBuf,
         audit_path: PathBuf,
         event_socket_path: PathBuf,
         event_instance_id: String,
@@ -378,6 +451,7 @@ impl RunningHost {
         let info = RuntimeInfo {
             socket_path: runtime.socket_path().to_path_buf(),
             bridge_executable,
+            dsh_adapter_module,
             audit_path,
             event_socket_path,
             event_instance_id,
@@ -397,6 +471,7 @@ impl RunningHost {
 pub struct ComputerUseHost {
     lifecycle: AsyncMutex<()>,
     state: Mutex<Option<RunningHost>>,
+    proof_verifier: Mutex<Option<DshCallMac>>,
 }
 
 impl Default for ComputerUseHost {
@@ -410,7 +485,28 @@ impl ComputerUseHost {
         Self {
             lifecycle: AsyncMutex::const_new(()),
             state: Mutex::new(None),
+            proof_verifier: Mutex::new(None),
         }
+    }
+
+    /// Store or replace the ToolExecution proof verifier from the boot token.
+    ///
+    /// There is deliberately no generated fallback token. An empty token is
+    /// rejected, and the previous verifier remains in place on rejection.
+    pub fn configure_dsh_tool_execution_proof_verifier(
+        &self,
+        plugin_token: &str,
+    ) -> Result<(), &'static str> {
+        if plugin_token.is_empty() {
+            return Err("computer use proof verifier requires a nonempty key");
+        }
+        let verifier = DshCallMac::new_from_slice(plugin_token.as_bytes())
+            .map_err(|_| "computer use proof verifier could not initialize")?;
+        *self
+            .proof_verifier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(verifier);
+        Ok(())
     }
 
     /// Start the broker after all fail-closed preconditions pass.
@@ -440,6 +536,12 @@ impl ComputerUseHost {
         if self.is_running() {
             return Err(ComputerUseStartError::AlreadyRunning);
         }
+        let dsh_call_verifier = self
+            .proof_verifier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(ComputerUseStartError::ProofVerifierUnavailable)?;
 
         let rollback_value = std::env::var_os(tools::COMPUTER_USE_ROLLBACK_ENV);
         let rollback_value = rollback_value.as_deref().and_then(std::ffi::OsStr::to_str);
@@ -449,26 +551,32 @@ impl ComputerUseHost {
         })?;
         let resources = tools::packaged_computer_use_resources(&current_exe);
         let executable_in_app_bundle = resources.is_ok();
-        let (cua_mcp_path, bridge_path, cua_mcp, bridge) = match resources {
-            Ok(resources) => (
-                Some(resources.cua_mcp.clone()),
-                Some(resources.bridge.clone()),
-                inspect_executable_regular_file(&resources.cua_mcp),
-                inspect_executable_regular_file(&resources.bridge),
-            ),
-            Err(_) => (
-                None,
-                None,
-                ResourceReadiness::Missing,
-                ResourceReadiness::Missing,
-            ),
-        };
+        let (cua_mcp_path, bridge_path, dsh_adapter_module, cua_mcp, bridge, dsh_adapter) =
+            match resources {
+                Ok(resources) => (
+                    Some(resources.cua_mcp.clone()),
+                    Some(resources.bridge.clone()),
+                    Some(resources.dsh_adapter_module.clone()),
+                    inspect_executable_regular_file(&resources.cua_mcp),
+                    inspect_executable_regular_file(&resources.bridge),
+                    inspect_regular_file(&resources.dsh_adapter_module),
+                ),
+                Err(_) => (
+                    None,
+                    None,
+                    None,
+                    ResourceReadiness::Missing,
+                    ResourceReadiness::Missing,
+                    ResourceReadiness::Missing,
+                ),
+            };
         startup_gate(
             rollback_value,
             tools_available,
             executable_in_app_bundle,
             cua_mcp,
             bridge,
+            dsh_adapter,
         )?;
 
         let enrollment_ids = enrollment_allowlist(options.enrollment_ids())?;
@@ -477,6 +585,11 @@ impl ComputerUseHost {
         })?;
         let cua_mcp_path = cua_mcp_path.ok_or_else(|| {
             ComputerUseStartError::NotPackaged("cua-mcp resource path is unavailable".to_string())
+        })?;
+        let dsh_adapter_module = dsh_adapter_module.ok_or_else(|| {
+            ComputerUseStartError::NotPackaged(
+                "DSH Computer Use adapter path is unavailable".to_string(),
+            )
         })?;
         let peer_verifier = ComputerUsePeerVerifier::new(bridge_path).map_err(|error| {
             ComputerUseStartError::SecurityUnavailable(format!("{:?}: {error}", error.kind()))
@@ -509,7 +622,10 @@ impl ComputerUseHost {
         config.required_protocol_fingerprint = required_protocol_fingerprint();
         let sidecar = StdioSidecar::new(cua_mcp_path).with_event_socket(event_socket_config);
         let actor = BrokerActor::new(ControlState::Ready, sidecar)
-            .with_audit_sink(FileAuditSink::new(audit_path.clone()));
+            .with_audit_sink(FileAuditSink::new(audit_path.clone()))
+            .with_dsh_call_verifier(move |proof, raw_tool| {
+                verify_dsh_call_mac(&dsh_call_verifier, proof, raw_tool)
+            });
         let runtime = match UnixBrokerRuntime::start(actor, config) {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -528,6 +644,7 @@ impl ComputerUseHost {
         let running = RunningHost::new(
             runtime,
             bridge_executable,
+            dsh_adapter_module,
             audit_path,
             event_socket_path,
             event_instance_id,
@@ -624,6 +741,11 @@ impl ComputerUseHost {
         handle.snapshot().await.map(Some)
     }
 
+    /// Read the scoped DSH registry without waiting for the broker actor.
+    pub fn activity_snapshot(&self) -> Result<Option<DshCallActivitySnapshot>, CuaError> {
+        Ok(self.handle()?.map(|handle| handle.activity_snapshot()))
+    }
+
     /// Subscribe to broker events. A closed host has no event source.
     pub fn subscribe(&self) -> Result<BrokerSubscription, CuaError> {
         self.handle()?
@@ -666,6 +788,17 @@ impl ComputerUseHost {
             .await
     }
 
+    pub async fn takeover_for(
+        &self,
+        identity: DshCallIdentity,
+        reason: Option<String>,
+    ) -> Result<HostAck, CuaError> {
+        self.handle()?
+            .ok_or_else(stopped_error)?
+            .takeover_for(identity, reason)
+            .await
+    }
+
     pub async fn stop(&self, reason: Option<String>) -> Result<HostAck, CuaError> {
         self.handle()?.ok_or_else(stopped_error)?.stop(reason).await
     }
@@ -702,6 +835,7 @@ impl ComputerUseHost {
         let running = RunningHost::new(
             runtime,
             PathBuf::from("/tmp/test-bridge"),
+            PathBuf::from("/tmp/test-adapter.js"),
             audit_path,
             PathBuf::from("/tmp/test-events.sock"),
             "test-event-instance".to_string(),
@@ -744,8 +878,8 @@ mod tests {
         BridgeCommand, BridgeEventKind, BridgeRequest, BridgeResponse,
     };
     use agi_computer_use::{
-        AuditRecord, AuditResult, AuditSink, AuditToolMetadata, CuaErrorCode, FileAuditSink,
-        SidecarClient,
+        AuditRecord, AuditResult, AuditSink, AuditToolMetadata, CuaErrorCode, DshCallIdentity,
+        FileAuditSink, SidecarClient,
     };
     use serde_json::json;
     use tempfile::tempdir;
@@ -856,6 +990,25 @@ mod tests {
         })
     }
 
+    const TEST_PLUGIN_TOKEN: &str = "plugin-token-vector";
+    const TEST_ISSUED_AT_UNIX_MS: i64 = 1_700_000_000_000;
+    const TEST_RAW_TOOL: &str = "get_app_state";
+    const TEST_MAC: &str = "64b38ad83f168df3dade17cdc6784fd578a514c13de5950e35b60d9c42b07b6d";
+
+    fn test_dsh_call_proof() -> DshCallProof {
+        DshCallProof {
+            identity: DshCallIdentity {
+                session_id: "session-vector".to_string(),
+                turn: 7,
+                call_id: "call-vector".to_string(),
+                root_call_id: "root-vector".to_string(),
+            },
+            issued_at_unix_ms: TEST_ISSUED_AT_UNIX_MS,
+            nonce: "nonce-vector".to_string(),
+            mac: TEST_MAC.to_string(),
+        }
+    }
+
     fn peer(client_id: &str, session_id: &str) -> BridgePeer {
         BridgePeer {
             pid: Some(42),
@@ -952,6 +1105,53 @@ mod tests {
     }
 
     #[test]
+    fn tool_execution_proof_verifier_checks_the_cross_language_vector() {
+        let mut proof = test_dsh_call_proof();
+        let verifier = DshCallMac::new_from_slice(TEST_PLUGIN_TOKEN.as_bytes()).unwrap();
+        let wrong_key = DshCallMac::new_from_slice(b"wrong-key").unwrap();
+
+        assert!(verify_dsh_call_mac(&verifier, &proof, TEST_RAW_TOOL));
+        assert!(!verify_dsh_call_mac(&verifier, &proof, "list_apps"));
+        assert!(!verify_dsh_call_mac(&wrong_key, &proof, TEST_RAW_TOOL));
+        proof.identity.call_id.push_str("-tampered");
+        assert!(!verify_dsh_call_mac(&verifier, &proof, TEST_RAW_TOOL));
+
+        for invalid_mac in [
+            TEST_MAC.to_uppercase(),
+            TEST_MAC[..63].into(),
+            "z".repeat(64),
+        ] {
+            let mut proof = test_dsh_call_proof();
+            proof.mac = invalid_mac;
+            assert!(!verify_dsh_call_mac(&verifier, &proof, TEST_RAW_TOOL));
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_execution_proof_verifier_host_is_fail_closed_and_replaceable() {
+        let host = ComputerUseHost::new();
+        assert_eq!(
+            host.start(StartOptions::default()).await.unwrap_err(),
+            ComputerUseStartError::ProofVerifierUnavailable
+        );
+        host.configure_dsh_tool_execution_proof_verifier(TEST_PLUGIN_TOKEN)
+            .unwrap();
+        assert!(host
+            .configure_dsh_tool_execution_proof_verifier("")
+            .is_err());
+
+        let proof = test_dsh_call_proof();
+        let verifies = || {
+            let verifier = host.proof_verifier.lock().unwrap();
+            verify_dsh_call_mac(verifier.as_ref().unwrap(), &proof, TEST_RAW_TOOL)
+        };
+        assert!(verifies());
+        host.configure_dsh_tool_execution_proof_verifier("replacement-key")
+            .unwrap();
+        assert!(!verifies());
+    }
+
+    #[test]
     fn audit_path_is_the_private_application_support_location() {
         assert_eq!(
             audit_path_for_home(Path::new("/Users/example")),
@@ -964,42 +1164,69 @@ mod tests {
     #[test]
     fn startup_gate_requires_os_bundle_and_executable_resources_but_no_env_opt_in() {
         let ready = ResourceReadiness::ExecutableRegularFile;
+        let adapter_ready = ResourceReadiness::RegularFile;
         // No environment variable at all: a machine that can run the tool is
         // allowed to start it; the toolbox preference is checked separately.
-        assert_eq!(startup_gate(None, true, true, ready, ready), Ok(()));
-        assert_eq!(startup_gate(Some("0"), true, true, ready, ready), Ok(()));
+        assert_eq!(
+            startup_gate(None, true, true, ready, ready, adapter_ready),
+            Ok(())
+        );
+        assert_eq!(
+            startup_gate(Some("0"), true, true, ready, ready, adapter_ready),
+            Ok(())
+        );
         // The rollback switch is the only value that still forces the gate shut.
         assert_eq!(
-            startup_gate(Some("1"), true, true, ready, ready),
+            startup_gate(Some("1"), true, true, ready, ready, adapter_ready),
             Err(ComputerUseStartError::FeatureDisabled)
         );
         assert_eq!(
-            startup_gate(Some("1"), false, true, ready, ready),
+            startup_gate(Some("1"), false, true, ready, ready, adapter_ready),
             Err(ComputerUseStartError::FeatureDisabled)
         );
         assert_eq!(
-            startup_gate(None, false, true, ready, ready),
+            startup_gate(None, false, true, ready, ready, adapter_ready),
             Err(ComputerUseStartError::PlatformUnavailable)
         );
         assert!(matches!(
-            startup_gate(None, true, false, ready, ready),
+            startup_gate(None, true, false, ready, ready, adapter_ready),
             Err(ComputerUseStartError::NotPackaged(_))
         ));
         assert_eq!(
-            startup_gate(None, true, true, ResourceReadiness::Missing, ready),
+            startup_gate(
+                None,
+                true,
+                true,
+                ResourceReadiness::Missing,
+                ready,
+                adapter_ready
+            ),
             Err(ComputerUseStartError::ResourceUnavailable {
                 resource: tools::CUA_MCP_RESOURCE,
                 reason: "file is missing",
             })
         );
         assert_eq!(
-            startup_gate(None, true, true, ready, ResourceReadiness::NotExecutable),
+            startup_gate(
+                None,
+                true,
+                true,
+                ready,
+                ResourceReadiness::NotExecutable,
+                adapter_ready
+            ),
             Err(ComputerUseStartError::ResourceUnavailable {
                 resource: tools::CUA_BRIDGE_RESOURCE,
                 reason: "file is not executable",
             })
         );
-        assert_eq!(startup_gate(None, true, true, ready, ready), Ok(()));
+        assert_eq!(
+            startup_gate(None, true, true, ready, ready, ResourceReadiness::Missing),
+            Err(ComputerUseStartError::ResourceUnavailable {
+                resource: tools::DSH_COMPUTER_USE_ADAPTER_RESOURCE,
+                reason: "file is missing",
+            })
+        );
     }
 
     #[test]
@@ -1014,6 +1241,7 @@ mod tests {
         );
 
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(inspect_regular_file(&file), ResourceReadiness::RegularFile);
         assert_eq!(
             inspect_executable_regular_file(&file),
             ResourceReadiness::NotExecutable
@@ -1276,6 +1504,7 @@ mod tests {
                     session_id: "session".to_string(),
                     tool: "list_apps".to_string(),
                     arguments: json!({}),
+                    dsh_call: None,
                 },
             ),
         )
