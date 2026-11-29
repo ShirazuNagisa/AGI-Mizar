@@ -13,7 +13,7 @@
         var query = new URLSearchParams(location.search)
         var choice = query.get('theme')
         var systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-        var dark = choice === 'dark' || (choice !== 'light' && systemDark)
+        var dark = choice === 'dark' || choice === 'oled' || (choice !== 'light' && systemDark)
         document.documentElement.classList.toggle('dark', dark)
         document.documentElement.style.colorScheme = dark ? 'dark' : 'light'
 
@@ -31,6 +31,12 @@
               : 'linux'
         }
         document.documentElement.dataset.platform = platform
+
+        // The shell names the material behind the sidebar (`vibrancy`, `mica`
+        // or `none`); only then may the page leave its background transparent.
+        var material = query.get('material')
+        document.documentElement.dataset.material =
+          material === 'vibrancy' || material === 'mica' ? material : 'none'
       })()
     </script>
   </head>

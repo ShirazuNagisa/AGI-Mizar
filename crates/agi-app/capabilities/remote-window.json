@@ -10,6 +10,7 @@
   "local": false,
   "windows": [
     "main",
+    "settings",
     "tray-panel",
     "computer-use-hud"
   ],
@@ -24,6 +25,7 @@
     "allow-app-export-text",
     "allow-tray-panel-resize",
     "allow-tray-panel-open-settings",
+    "allow-settings-window-open",
     "allow-computer-use-dsh-status",
     "allow-computer-use-dsh-configure",
     "allow-computer-use-session-approval-get",

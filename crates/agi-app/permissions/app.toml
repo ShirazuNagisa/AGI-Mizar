@@ -124,3 +124,8 @@ commands.allow = ["computer_use_hud_toggle"]
 identifier = "allow-computer-use-hud-snapshot"
 description = "Read the active DSH-owned Computer Use broker snapshot for the indicator window; the command delegates to the main-window snapshot after its own caller check."
 commands.allow = ["computer_use_hud_snapshot"]
+
+[[permission]]
+identifier = "allow-settings-window-open"
+description = "Open the settings window, or bring it forward on one of its tabs."
+commands.allow = ["settings_window_open"]

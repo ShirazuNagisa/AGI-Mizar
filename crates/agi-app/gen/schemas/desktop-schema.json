@@ -291,6 +291,12 @@
           "markdownDescription": "Turn the per-session approval shortcut on or off; the Rust command requires the exact kernel origin and an enabled Computer Use tool, and discards the in-memory approvals when turned off."
         },
         {
+          "description": "Open the settings window, or bring it forward on one of its tabs.",
+          "type": "string",
+          "const": "allow-settings-window-open",
+          "markdownDescription": "Open the settings window, or bring it forward on one of its tabs."
+        },
+        {
           "description": "Toggle the login item directly.",
           "type": "string",
           "const": "allow-shell-login-item",

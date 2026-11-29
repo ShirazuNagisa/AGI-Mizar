@@ -50,6 +50,8 @@ mod computer_use_hud;
 mod ipc;
 mod kernel;
 mod login_item;
+mod material;
+mod settings_window;
 mod shell;
 mod startup;
 mod tray;
@@ -105,27 +107,17 @@ mod dock_icon {
     }
 }
 
-/// The window's fixed width: the heat map's 53 columns plus the sidebar, which
-/// is the narrowest the window can be without hiding a week of the year.
-const WINDOW_WIDTH: f64 = 1034.0;
+/// The narrowest the window may get: the 240-point sidebar plus a 720-point
+/// content column, which is where the dashboard's cards still sit three abreast.
+const WINDOW_MIN_WIDTH: f64 = 960.0;
 
-/// The tallest the window may get.
-///
-/// A maximum exists only because the width is fixed through `max_inner_size`,
-/// which has no width-only variant; the height itself is a preference. It must
-/// be finite: on Windows, tao converts the logical size to physical pixels
-/// with a saturating cast to `u32`, so an infinite height becomes `u32::MAX`
-/// and then `MINMAXINFO::ptMaxTrackSize.y == -1`. Every native resize drag
-/// (the custom 3px edge handles and the DWM shadow's own borders alike) then
-/// clamps the window to zero height: the window vanishes and only a restart
-/// brings it back. Ten thousand logical pixels never binds on a real monitor
-/// and still fits in the `i32` Windows wants.
-const WINDOW_MAX_HEIGHT: f64 = 10_000.0;
+/// The shortest the window may get. A 1080p laptop at 150% has about 672
+/// logical pixels of work area; 600 leaves room for the taskbar.
+const WINDOW_MIN_HEIGHT: f64 = 600.0;
 
-/// The shortest the window may get: the dashboard and the guide were drawn for
-/// this floor, and Windows only enforces it once the invisible frame is added
-/// to it (see the Windows-only `compensate_window_frame` below).
-const WINDOW_MIN_HEIGHT: f64 = 480.0;
+/// The size the window opens at when the screen has room for it.
+const WINDOW_DEFAULT_WIDTH: f64 = 1180.0;
+const WINDOW_DEFAULT_HEIGHT: f64 = 820.0;
 
 /// The kernel this process booted, for the run loop's shutdown.
 ///
@@ -190,10 +182,8 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 ///
 /// tao builds `WM_GETMINMAXINFO` from the *inner* size it was given and does not
 /// add the frame back for a borderless window — but Windows applies the result
-/// to the *outer* window. Left alone, an east-edge drag shrinks the page by the
-/// invisible frame (about 15 logical pixels at 150%) and a south-edge drag stops
-/// at 707 instead of the 480 floor. Measure the frame once the window exists and
-/// add it to both limits, so the page keeps its exact width and its floor.
+/// to the *outer* window. Measure the frame once the window exists and add it to
+/// the minimum, so the south-edge drag respects the floor.
 #[cfg(windows)]
 fn compensate_window_frame(window: &tauri::WebviewWindow) {
     let (Ok(outer), Ok(inner), Ok(scale)) = (
@@ -212,12 +202,8 @@ fn compensate_window_frame(window: &tauri::WebviewWindow) {
         return;
     }
     let _ = window.set_min_size(Some(tauri::LogicalSize::new(
-        WINDOW_WIDTH + inset_width,
+        WINDOW_MIN_WIDTH + inset_width,
         WINDOW_MIN_HEIGHT + inset_height,
-    )));
-    let _ = window.set_max_size(Some(tauri::LogicalSize::new(
-        WINDOW_WIDTH + inset_width,
-        WINDOW_MAX_HEIGHT + inset_height,
     )));
 }
 
@@ -228,33 +214,27 @@ fn compensate_window_frame(window: &tauri::WebviewWindow) {
 /// this one opens is the placeholder in `placeholder/` — a few lines that say the
 /// kernel is starting — and [`attach_kernel`] replaces it with the real one.
 fn build_main_window(app: &tauri::App, background: bool) -> tauri::Result<tauri::WebviewWindow> {
-    // 802 logical pixels is the height the dashboard and the guide were drawn
-    // for, but it is a preference: a 1080p laptop at 150% scaling has about 672
-    // logical pixels of work area, and a first screen whose footer is off the
-    // bottom is broken before it is used. Ask the monitor, keep 80 logical
-    // pixels of breathing room, and never go below the 480 floor or above the
-    // design height.
-    let height = app
+    let (width, height) = app
         .handle()
         .primary_monitor()
         .ok()
         .flatten()
         .map(|monitor| {
             let area = monitor.work_area();
-            let logical = area.size.height as f64 / monitor.scale_factor();
-            (logical - 80.0).clamp(WINDOW_MIN_HEIGHT, 802.0)
+            let scale = monitor.scale_factor();
+            let logical_w = area.size.width as f64 / scale;
+            let logical_h = area.size.height as f64 / scale;
+            let width = (logical_w - 80.0).clamp(WINDOW_MIN_WIDTH, WINDOW_DEFAULT_WIDTH);
+            let height = (logical_h - 80.0).clamp(WINDOW_MIN_HEIGHT, WINDOW_DEFAULT_HEIGHT);
+            (width, height)
         })
-        .unwrap_or(802.0);
+        .unwrap_or((WINDOW_DEFAULT_WIDTH, WINDOW_DEFAULT_HEIGHT));
 
     let builder =
         tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
             .title("AGI Mizar")
-            .inner_size(WINDOW_WIDTH, height)
-            // The dashboard's year of squares is the widest thing the window ever
-            // draws; at any narrower size the last weeks are cut off. The width is
-            // therefore not a preference — the height still is, and keeps its own floor.
-            .min_inner_size(WINDOW_WIDTH, WINDOW_MIN_HEIGHT)
-            .max_inner_size(WINDOW_WIDTH, WINDOW_MAX_HEIGHT)
+            .inner_size(width, height)
+            .min_inner_size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
             .visible(!background);
 
     // The window draws its own chrome: on macOS the page reserves a strip for
@@ -265,7 +245,13 @@ fn build_main_window(app: &tauri::App, background: bool) -> tauri::Result<tauri:
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(18.0, 20.0));
+        .traffic_light_position(tauri::LogicalPosition::new(18.0, 20.0))
+        .transparent(true)
+        .effects(tauri::utils::config::WindowEffectsConfig {
+            effects: vec![tauri::window::Effect::Sidebar],
+            state: Some(tauri::window::EffectState::FollowsWindowActiveState),
+            ..Default::default()
+        });
 
     // Borderless on Windows: no caption, but `shadow(true)` gives the DWM drop
     // shadow and frame insets back, and tao still resizes the window from its
@@ -273,6 +259,18 @@ fn build_main_window(app: &tauri::App, background: bool) -> tauri::Result<tauri:
     // monitor work area).
     #[cfg(windows)]
     let builder = builder.decorations(false).shadow(true);
+
+    #[cfg(windows)]
+    let builder = if material::main_window_material() == "mica" {
+        builder
+            .transparent(true)
+            .effects(tauri::utils::config::WindowEffectsConfig {
+                effects: vec![tauri::window::Effect::Mica],
+                ..Default::default()
+            })
+    } else {
+        builder
+    };
 
     let window = builder.build()?;
 
@@ -302,10 +300,15 @@ fn attach_kernel(
     // it) has been fetched.
     let url = format!("{kernel_url}&platform={}", agi_platform::platform());
 
+    // Only the main window shows a material; the tray page and the settings
+    // window are opaque and keep the plain URL.
+    let main_url = format!("{url}&material={}", material::main_window_material());
+    settings_window::remember_url(&url);
+
     let window = app
         .get_webview_window("main")
         .ok_or("the main window is gone before the kernel answered")?;
-    let parsed: tauri::Url = url.parse().map_err(|error| format!("{error}"))?;
+    let parsed: tauri::Url = main_url.parse().map_err(|error| format!("{error}"))?;
     #[cfg(target_os = "macos")]
     computer_use_dsh::attach_kernel(&parsed, core)?;
     window.navigate(parsed).map_err(|error| error.to_string())?;
@@ -432,6 +435,7 @@ fn main() {
             ipc::app_export_text,
             ipc::tray_panel_resize,
             ipc::tray_panel_open_settings,
+            ipc::settings_window_open,
             #[cfg(target_os = "macos")]
             computer_use_control::computer_use_control_snapshot,
             #[cfg(target_os = "macos")]
@@ -640,11 +644,16 @@ fn main() {
             // own ⌘W has nothing to close once the window's close button is
             // intercepted, and a shortcut that silently does nothing is worse
             // than no shortcut.
+            let settings = MenuItemBuilder::with_id("settings", "Settings…")
+                .accelerator("CmdOrCtrl+Comma")
+                .build(handle)?;
             let close = MenuItemBuilder::with_id("close", "Close Window")
                 .accelerator("CmdOrCtrl+W")
                 .build(handle)?;
             let app = SubmenuBuilder::new(handle, "AGI Mizar")
                 .about(None)
+                .separator()
+                .item(&settings)
                 .separator()
                 .item(&close)
                 .separator()
@@ -666,10 +675,22 @@ fn main() {
         })
         .on_menu_event(|app, event| {
             use tauri::Manager;
-            if event.id().as_ref() == "close" {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
+            match event.id().as_ref() {
+                "settings" => {
+                    let _ = settings_window::open(app, None);
                 }
+                "close" => {
+                    if let Some(window) = app.get_webview_window(settings_window::LABEL) {
+                        if window.is_focused().unwrap_or(false) {
+                            let _ = window.close();
+                            return;
+                        }
+                    }
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                }
+                _ => {}
             }
         });
 
@@ -723,23 +744,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{WINDOW_MAX_HEIGHT, WINDOW_MIN_HEIGHT, WINDOW_WIDTH};
+    use super::{
+        WINDOW_DEFAULT_HEIGHT, WINDOW_DEFAULT_WIDTH, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH,
+    };
 
-    /// Windows turns the limits into `MINMAXINFO` track sizes in `i32` pixels,
-    /// after multiplying by the monitor scale. An infinite cap saturates to
-    /// `u32::MAX` on the way in and reads back as `-1`, and every resize drag
-    /// then clamps the window to no height at all — the window vanishes until
-    /// the app is restarted.
     #[test]
     fn the_height_limits_survive_the_trip_to_a_windows_track_size() {
-        assert!(WINDOW_WIDTH.is_finite() && WINDOW_WIDTH > 0.0);
-        assert!(WINDOW_MIN_HEIGHT.is_finite() && WINDOW_MIN_HEIGHT > 0.0);
-        assert!(WINDOW_MAX_HEIGHT.is_finite() && WINDOW_MAX_HEIGHT > WINDOW_MIN_HEIGHT);
-        // Windows caps display scaling at 500%; leave room for future ones.
-        let tallest = WINDOW_MAX_HEIGHT * 8.0;
-        assert!(
-            tallest < f64::from(i32::MAX),
-            "{WINDOW_MAX_HEIGHT} logical pixels * 8 = {tallest} does not fit in an i32"
-        );
+        assert!(WINDOW_MIN_WIDTH.is_finite() && WINDOW_MIN_WIDTH > 0.0);
+        assert!(WINDOW_MIN_HEIGHT < WINDOW_DEFAULT_HEIGHT);
+        assert!(WINDOW_MIN_WIDTH < WINDOW_DEFAULT_WIDTH);
     }
 }
