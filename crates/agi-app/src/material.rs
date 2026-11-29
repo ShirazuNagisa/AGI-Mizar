@@ -12,7 +12,11 @@ pub fn main_window_material() -> &'static str {
     }
     #[cfg(windows)]
     {
-        if windows_supports_mica() { "mica" } else { "none" }
+        if windows_supports_mica() {
+            "mica"
+        } else {
+            "none"
+        }
     }
     #[cfg(all(not(target_os = "macos"), not(windows)))]
     {

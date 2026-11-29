@@ -130,6 +130,7 @@ impl KernelOrigin {
     ///
     /// Mirrors `computer_use_dsh::KernelOrigin`: the same strictness is what
     /// keeps a HUD from being pointed at a page that merely looks local.
+    #[cfg(test)]
     fn parse(url: &tauri::Url) -> Option<Self> {
         if url.scheme() != "http"
             || url.host_str() != Some("127.0.0.1")

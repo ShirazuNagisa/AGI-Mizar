@@ -13,7 +13,14 @@ pub const LABEL: &str = "settings";
 /// The tabs a caller may ask for. Anything else is dropped, never put in a URL
 /// or a script.
 const TABS: [&str; 8] = [
-    "account", "server", "devices", "approval", "appearance", "startup", "privacy", "about",
+    "account",
+    "server",
+    "devices",
+    "approval",
+    "appearance",
+    "startup",
+    "privacy",
+    "about",
 ];
 
 /// The kernel page's URL (token, theme and platform included), known once the

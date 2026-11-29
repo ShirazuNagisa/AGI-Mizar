@@ -746,9 +746,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        WINDOW_DEFAULT_HEIGHT, WINDOW_DEFAULT_WIDTH, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH,
-    };
+    use super::{WINDOW_DEFAULT_HEIGHT, WINDOW_DEFAULT_WIDTH, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
 
     #[test]
     fn the_height_limits_survive_the_trip_to_a_windows_track_size() {
