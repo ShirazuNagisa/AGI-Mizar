@@ -235,6 +235,16 @@ export function windowClose(): Promise<void> {
   return call<void>('plugin:window|close')
 }
 
+/**
+ * Match the window's native appearance to an explicit choice.
+ *
+ * `null` follows the system. The page's colors already do; this is what the
+ * sidebar material follows, so the two stay on the same side.
+ */
+export function windowSetTheme(theme: 'light' | 'dark' | null): Promise<void> {
+  return call<void>('plugin:window|set_theme', { value: theme })
+}
+
 /** Start a resize drag from the given edge or corner. */
 export function windowStartResize(edge: ResizeEdge): Promise<void> {
   return call<void>('plugin:window|start_resize_dragging', { value: edge })

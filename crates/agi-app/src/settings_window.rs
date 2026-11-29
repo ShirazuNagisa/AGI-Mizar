@@ -60,7 +60,9 @@ pub fn open(app: &AppHandle, tab: Option<&str>) -> Result<(), String> {
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(14.0, 10.0));
+        // Same gaps as the main window's lights. This window's previous
+        // (14, 10) put them against the top edge.
+        .traffic_light_position(tauri::LogicalPosition::new(21.4, 23.6));
 
     builder.build().map_err(|error| error.to_string())?;
     Ok(())

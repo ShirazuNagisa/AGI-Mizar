@@ -58,8 +58,10 @@ function motionAllowed(): boolean {
 export function applyTheme(preference: ThemePreference, { animate = false } = {}): void {
   const paint = () => {
     const root = document.documentElement
-    root.classList.toggle('dark', resolvedTheme(preference) === 'dark')
-    root.style.colorScheme = resolvedTheme(preference)
+    const resolved = resolvedTheme(preference)
+    root.dataset.theme = preference
+    root.classList.toggle('dark', resolved === 'dark')
+    root.style.colorScheme = resolved
   }
 
   if (!animate || !motionAllowed()) {

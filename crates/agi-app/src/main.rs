@@ -245,7 +245,10 @@ fn build_main_window(app: &tauri::App, background: bool) -> tauri::Result<tauri:
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true)
-        .traffic_light_position(tauri::LogicalPosition::new(18.0, 20.0))
+        // Top-left of the close button, in points. Measured so the gap to the
+        // window's top and left edges matches the reference crop (about 16pt
+        // down, 19pt in). The previous (18, 20) sat the lights too high.
+        .traffic_light_position(tauri::LogicalPosition::new(20.8, 26.5))
         .transparent(true)
         .effects(tauri::utils::config::WindowEffectsConfig {
             effects: vec![tauri::window::Effect::Sidebar],
@@ -314,12 +317,11 @@ fn attach_kernel(
     window.navigate(parsed).map_err(|error| error.to_string())?;
     startup::note("window: kernel page loaded");
 
-    // The Computer Use HUD must load the same kernel origin, which is only
-    // knowable once this navigation has landed. `attach` finds it, and keeps
-    // the launch from blocking on a page that has not drawn yet.
+    // `attach` used to open the always-on-top Computer Use indicator. It now
+    // returns without creating that window.
     #[cfg(target_os = "macos")]
     if let Err(error) = computer_use_hud::attach(app) {
-        startup::note(&format!("hud: 悬浮指示器未创建 — {error}"));
+        startup::note(&format!("hud: {error}"));
     }
 
     // Register the toolbox's Computer Use lifecycle hooks and, when the switch

@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { EngineStatus, ServerMode } from '../api'
 import { AGENT_TABS, inToolbox, type AgentTab, type Page, samePage } from '../navigation'
+import { openSettings } from '../lib/settings-window'
 import { ENGINE_MARKS, GearIcon, RingMark, ToolboxIcon } from '../icons'
 import { cn } from '../lib/utils'
 import { isMac, isWindows } from '../platform'
@@ -122,12 +123,18 @@ export function Sidebar({
           const status = engines.find((candidate) => candidate.engine === tab.engine)
           const engaged = status?.engaged === true
           const installed = status?.available ?? true
-          const active = samePage(page, { kind: 'agent', tab: tab.id })
+          const active = samePage(page, {
+            kind: 'agent',
+            engine: tab.engine,
+            surface: tab.surface,
+          })
           const lamp = engaged ? '已连接' : installed ? '未连接' : '本机未安装'
           return (
             <HoverButton
               key={tab.id}
-              onClick={() => onNavigate({ kind: 'agent', tab: tab.id })}
+              onClick={() =>
+                onNavigate({ kind: 'agent', engine: tab.engine, surface: tab.surface })
+              }
               className={cn('flex h-9 items-center text-left', active && 'bg-primary text-primary-foreground')}
               contentClassName={ROW_LABEL}
             >
@@ -165,11 +172,8 @@ export function Sidebar({
         </HoverButton>
 
         <HoverButton
-          onClick={() => onNavigate({ kind: 'settings' })}
-          className={cn(
-            'flex h-9 items-center text-left text-[12px]',
-            page.kind === 'settings' && 'bg-primary text-primary-foreground',
-          )}
+          onClick={() => void openSettings()}
+          className="flex h-9 items-center text-left text-[12px]"
           contentClassName={ROW_LABEL}
         >
           <GearIcon size={17} />

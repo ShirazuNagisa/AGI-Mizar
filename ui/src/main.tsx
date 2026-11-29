@@ -1,7 +1,11 @@
-import { StrictMode } from 'react'
+import { StrictMode, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { App } from './App'
-import { ComputerUseHud } from './components/computer-use/ComputerUseHud'
+import { MotionConfig } from 'motion/react'
+import { MainWindow } from './app/MainWindow'
+import { SettingsWindow } from './app/SettingsWindow'
+import { TrayPanel } from './components/TrayPanel.next'
+import { Providers } from './components/shell/Providers'
+import { kernel } from './lib/kernel'
 import { applyPlatformFromLocation, isWindows } from './platform'
 import './styles.css'
 
@@ -56,13 +60,35 @@ function tameWebViewOnWindows(): void {
 const root = document.getElementById('root')
 if (root === null) throw new Error('the page has no root element')
 
-// The same bundle serves two windows: the main one, and the Computer Use
-// indicator the shell opens with `?hud=1` on the kernel page. The indicator is
-// a page of its own — a borderless, always-on-top card stack — so the split is
-// here rather than a branch inside the app that would have to hide the sidebar,
-// the toolbar and the onboarding.
-const hud = new URLSearchParams(window.location.search).get('hud') === '1'
+/** HUD and the tray have no toasts. Motion still follows the system setting. */
+function MotionOnly({ children }: { children: ReactNode }) {
+  return <MotionConfig reducedMotion="user">{children}</MotionConfig>
+}
+
+// One bundle, three windows. The query string picks the root so a window never
+// mounts another window's chrome. The Computer Use indicator used to be a
+// fourth window (`?hud=1`); that window is no longer created.
+function WindowRoot() {
+  const params = new URLSearchParams(window.location.search)
+  if (params.get('panel') === 'tray') {
+    return (
+      <MotionOnly>
+        <TrayPanel kernel={kernel} />
+      </MotionOnly>
+    )
+  }
+  if (params.get('window') === 'settings') {
+    return (
+      <Providers>
+        <SettingsWindow />
+      </Providers>
+    )
+  }
+  return <MainWindow />
+}
 
 createRoot(root).render(
-  <StrictMode>{hud ? <ComputerUseHud /> : <App />}</StrictMode>,
+  <StrictMode>
+    <WindowRoot />
+  </StrictMode>,
 )

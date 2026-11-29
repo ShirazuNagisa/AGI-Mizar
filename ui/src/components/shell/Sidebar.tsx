@@ -1,0 +1,181 @@
+import { House, Search, Settings, Wrench } from 'lucide-react'
+import type { EngineId, EngineStatus, Session, ServerMode, AccountUser } from '@/api'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Kbd } from '@/components/ui/kbd'
+import { StatusDot } from '@/components/mizar/status-dot'
+import { AGENTS, inToolbox, type Page } from '@/navigation'
+import { ENGINE_MARKS, RingMark } from '@/icons'
+import { cn } from '@/lib/utils'
+import type { SettingsTabId } from '@/lib/settings-window'
+import { desktopPlatform, isMac, isWindows } from '@/platform'
+import { AccountChip } from './AccountChip'
+import { NavItem } from './NavItem'
+
+interface SidebarProps {
+  engines: EngineStatus[]
+  sessions: Session[]
+  page: Page
+  serverConnected: boolean
+  serverMode: ServerMode
+  serverOrigin: string | null
+  relayUrl: string | null
+  account: AccountUser | null
+  onNavigate: (page: Page) => void
+  onOpenCommandPalette: () => void
+  openSettings: (tab?: SettingsTabId) => void | Promise<void>
+  onRerunOnboarding: () => Promise<void>
+}
+
+const ENGINE_LABEL: Record<EngineId, string> = {
+  dsh: 'DSH',
+  claude: 'Claude Code',
+  codex: 'Codex',
+}
+
+function runningCount(sessions: Session[], engine: EngineId): number {
+  return sessions.filter(
+    (session) => session.key.startsWith(`${engine}:`) && session.running && session.origin === null,
+  ).length
+}
+
+function engineLamp(status: EngineStatus | undefined): { state: 'on' | 'off' | 'absent'; label: string } {
+  const engaged = status?.engaged === true
+  const installed = status?.available ?? true
+  if (engaged) return { state: 'on', label: '已连接' }
+  if (installed) return { state: 'off', label: '未连接' }
+  return { state: 'absent', label: '本机未安装' }
+}
+
+function agentEngineActive(page: Page, engine: EngineId): boolean {
+  return page.kind === 'agent' && page.engine === engine
+}
+
+function modKbd(): string {
+  return isMac() ? '⌘K' : 'Ctrl K'
+}
+
+export function Sidebar({
+  engines,
+  sessions,
+  page,
+  serverConnected,
+  serverMode,
+  serverOrigin,
+  relayUrl,
+  account,
+  onNavigate,
+  onOpenCommandPalette,
+  openSettings,
+  onRerunOnboarding,
+}: SidebarProps) {
+  const topDrag = isMac() || isWindows() ? { 'data-tauri-drag-region': true as const } : {}
+  const showBrand = isWindows() || desktopPlatform() === 'linux'
+
+  return (
+    <aside className="flex h-full w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
+      <div className={cn('flex h-(--header-h) shrink-0 items-center', showBrand && 'px-4')} {...topDrag}>
+        {showBrand && (
+          <span className="flex items-center gap-2">
+            <RingMark size={16} />
+            <span className="text-sm font-semibold">AGI Mizar</span>
+          </span>
+        )}
+      </div>
+
+      <div className="flex flex-1 flex-col px-3 pb-3">
+        <button
+          type="button"
+          onClick={onOpenCommandPalette}
+          className="mt-1 flex h-8 w-full items-center gap-2 rounded-lg bg-sidebar-foreground/5 px-2.5 text-footnote text-muted-foreground transition-colors duration-120 hover:bg-sidebar-foreground/8"
+        >
+          <Search className="size-3.5 shrink-0 opacity-70" aria-hidden />
+          <span className="min-w-0 flex-1 truncate text-left">搜索或跳转…</span>
+          <Kbd>{modKbd()}</Kbd>
+        </button>
+
+        <nav className="mt-3 flex flex-col gap-0.5">
+          <NavItem
+            active={page.kind === 'home'}
+            icon={<House />}
+            label="主页"
+            onClick={() => onNavigate({ kind: 'home' })}
+          />
+        </nav>
+
+        <p className="mb-1 mt-5 px-2.5 text-xs font-medium text-muted-foreground">Agent</p>
+        <nav className="flex flex-col gap-0.5">
+          {AGENTS.map(({ engine }) => {
+            const status = engines.find((row) => row.engine === engine)
+            const lamp = engineLamp(status)
+            const running = runningCount(sessions, engine)
+            const Mark = ENGINE_MARKS[engine]
+            return (
+              <NavItem
+                key={engine}
+                active={agentEngineActive(page, engine)}
+                icon={<Mark size={18} />}
+                label={ENGINE_LABEL[engine]}
+                badge={
+                  engine === 'dsh' ? undefined : (
+                    <Badge variant="outline" size="sm">
+                      实验性
+                    </Badge>
+                  )
+                }
+                trailing={
+                  <>
+                    {running > 0 && (
+                      <span className="text-xs tabular-nums text-muted-foreground">{running}</span>
+                    )}
+                    <StatusDot
+                      state={lamp.state}
+                      label={lamp.label}
+                      pulse={lamp.state === 'on'}
+                    />
+                  </>
+                }
+                onClick={() => onNavigate({ kind: 'agent', engine, surface: null })}
+              />
+            )
+          })}
+        </nav>
+
+        <p className="mb-1 mt-5 px-2.5 text-xs font-medium text-muted-foreground">工具</p>
+        <nav className="flex flex-col gap-0.5">
+          <NavItem
+            active={inToolbox(page)}
+            icon={<Wrench />}
+            label="工具箱"
+            onClick={() => onNavigate({ kind: 'toolbox' })}
+          />
+        </nav>
+
+        <div className="flex-1" />
+
+        <div className="flex items-center gap-1">
+          <div className="min-w-0 flex-1">
+            <AccountChip
+              account={account}
+              serverConnected={serverConnected}
+              serverMode={serverMode}
+              serverOrigin={serverOrigin}
+              relayUrl={relayUrl}
+              openSettings={openSettings}
+              rerunOnboarding={onRerunOnboarding}
+            />
+          </div>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="打开设置"
+            title="设置（⌘,）"
+            onClick={() => void openSettings()}
+          >
+            <Settings className="size-[18px]" aria-hidden />
+          </Button>
+        </div>
+      </div>
+    </aside>
+  )
+}

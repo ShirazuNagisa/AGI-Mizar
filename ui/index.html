@@ -13,7 +13,9 @@
         var query = new URLSearchParams(location.search)
         var choice = query.get('theme')
         var systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-        var dark = choice === 'dark' || choice === 'oled' || (choice !== 'light' && systemDark)
+        var preference = choice === 'light' ? 'light' : choice === 'dark' || choice === 'oled' ? 'dark' : 'system'
+        var dark = preference === 'dark' || (preference === 'system' && systemDark)
+        document.documentElement.dataset.theme = preference
         document.documentElement.classList.toggle('dark', dark)
         document.documentElement.style.colorScheme = dark ? 'dark' : 'light'
 
