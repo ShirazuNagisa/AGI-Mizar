@@ -775,7 +775,7 @@ const RUNTIME_LABELS: Record<ModelRuntime['state'], string> = {
 
 const RUNTIME_DOTS: Record<ModelRuntime['state'], string> = {
   stopped: 'mz-border',
-  starting: 'mz-border dither-50',
+  starting: 'bg-warning/40',
   ready: 'bg-primary',
   failed: 'bg-primary',
 }

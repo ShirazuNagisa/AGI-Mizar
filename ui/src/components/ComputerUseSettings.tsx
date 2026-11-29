@@ -4,7 +4,7 @@ import { useComputerUseEnrollment } from '../lib/computer-use-enrollment'
 import { useComputerUseSessionApproval } from '../lib/computer-use-session-approval-hook'
 import { ComputerUseControlPanel } from './ComputerUseControlPanel'
 import { ComputerUseSetupWizard } from './computer-use/ComputerUseSetupWizard'
-import { PanelGroup } from './ui/panel'
+import { PanelGroup } from './mizar/panel'
 import { Switch } from './ui/switch'
 
 export function ComputerUseSettings({

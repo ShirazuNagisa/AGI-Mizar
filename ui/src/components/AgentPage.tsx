@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type {
   Balance,
   DependencyReport,
@@ -17,9 +17,7 @@ import { Toolbar } from './Toolbar'
 import { DshPluginHint } from './DshPluginHint'
 import { ENGINE_MARKS, Spinner } from '../icons'
 import { cn, failureMessage } from '../lib/utils'
-import { computerUseDshDesktopAvailable } from '../lib/computer-use-desktop'
 import { isWindows } from '../platform'
-import { ComputerUsePipHost } from './computer-use/ComputerUsePip'
 
 interface AgentPageProps {
   tab: AgentTab
@@ -41,7 +39,14 @@ interface AgentPageProps {
  * never configured" are different problems with different fixes: one is a trip to
  * a terminal, the other is one click.
  */
-export function AgentPage({ tab, status, kernel, plugin, sessions, onReconnect }: AgentPageProps) {
+export function AgentPage({
+  tab,
+  status,
+  kernel,
+  plugin,
+  sessions,
+  onReconnect,
+}: AgentPageProps) {
   const { engine, name, surface } = tab
   const connected = status?.connected ?? false
   const engaged = status?.engaged === true
@@ -671,7 +676,7 @@ function DependencySection({
                       item.status === 'ok'
                         ? 'bg-primary'
                         : item.status === 'outdated'
-                          ? 'bg-primary dither-50'
+                          ? 'bg-warning/40'
                           : 'mz-border',
                     )}
                     aria-hidden

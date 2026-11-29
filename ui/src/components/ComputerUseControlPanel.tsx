@@ -19,7 +19,7 @@ import {
 } from '../lib/computer-use-control-view'
 import { shellFailure } from '../shell'
 import { Button } from './ui/button'
-import { PanelGroup } from './ui/panel'
+import { PanelGroup } from './mizar/panel'
 
 type ControlAction = 'pause' | 'resume' | 'takeover' | 'stop'
 

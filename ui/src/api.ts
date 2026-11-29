@@ -563,7 +563,7 @@ export type Command =
   | { op: 'reconnect'; engine: EngineId }
   | { op: 'pairing'; refresh: boolean }
   | { op: 'usage_overview' }
-  | { op: 'set_theme'; theme: 'system' | 'light' | 'dark' | 'oled' }
+  | { op: 'set_theme'; theme: 'system' | 'light' | 'dark' }
   | { op: 'relay_status' }
   | { op: 'server_prefs' }
   | { op: 'set_server_prefs'; mode: ServerMode; origin: string; pin?: string }

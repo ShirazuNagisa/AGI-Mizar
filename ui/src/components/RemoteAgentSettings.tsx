@@ -22,7 +22,7 @@ import { cn, failureMessage } from '../lib/utils'
 import { desktopPlatform } from '../platform'
 import { exportText, shellAvailable } from '../shell'
 import { Button } from './ui/button'
-import { PanelGroup } from './ui/panel'
+import { PanelGroup } from './mizar/panel'
 import { Switch } from './ui/switch'
 
 export function RemoteAgentSettings({
@@ -381,7 +381,7 @@ function HealthReport({
                 item.status === 'ok'
                   ? 'bg-primary'
                   : item.status === 'outdated'
-                    ? 'bg-primary dither-50'
+                    ? 'bg-warning/40'
                     : 'mz-border',
               )}
               aria-hidden

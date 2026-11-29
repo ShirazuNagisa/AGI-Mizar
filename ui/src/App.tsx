@@ -13,8 +13,7 @@ import {
 } from './api'
 import { agentTab, type Page } from './navigation'
 import { applyPlatform, platformOf, isWindows } from './platform'
-import { applyTheme, onSystemThemeChange, storeTheme, storedTheme, type ThemePreference } from './theme'
-import { OledScope } from './lib/oled'
+import { applyTheme, hasRetiredTheme, onSystemThemeChange, storeTheme, storedTheme, type ThemePreference } from './theme'
 import { Sidebar } from './components/Sidebar'
 import { HomePage } from './components/HomePage'
 import { AgentPage } from './components/AgentPage'
@@ -43,6 +42,7 @@ export function App() {
   // What is painted right now, so the first render does not animate and a real
   // change does.
   const painted = useRef<ThemePreference | null>(null)
+  const retiredOnce = useRef(false)
   const [account, setAccount] = useState<AccountUser | null>(null)
   const [accountBusy, setAccountBusy] = useState(false)
   const [accountError, setAccountError] = useState<string | null>(null)
@@ -68,6 +68,15 @@ export function App() {
   // The window's appearance is a class; following the system means listening for
   // macOS changing its mind while this window stays open.
   useEffect(() => {
+    if (!retiredOnce.current && hasRetiredTheme()) {
+      retiredOnce.current = true
+      storeTheme('dark')
+      void kernel.send({ op: 'set_theme', theme: 'dark' }).catch(() => {})
+      if (theme !== 'dark') {
+        setTheme('dark')
+        return
+      }
+    }
     const animate = painted.current !== null && painted.current !== theme
     painted.current = theme
     applyTheme(theme, { animate })
@@ -586,7 +595,6 @@ export function App() {
   // no route around it — the snapshot says whether it is still owed.
   if (snapshot !== null && snapshot.onboarding?.done === false) {
     return (
-      <OledScope oled={theme === 'oled'}>
       <Onboarding
         kernel={kernel}
         account={account}
@@ -606,12 +614,11 @@ export function App() {
         onRefreshState={refreshState}
         onFinished={finishOnboarding}
       />
-      </OledScope>
     )
   }
 
   return (
-    <OledScope oled={theme === 'oled'}>
+    <>
     <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
       <WindowControls />
       <WindowResizeHandles />
@@ -740,6 +747,6 @@ export function App() {
         onUpdated={pluginUpdated}
       />
     )}
-    </OledScope>
+    </>
   )
 }

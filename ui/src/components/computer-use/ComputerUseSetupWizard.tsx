@@ -26,7 +26,7 @@ import {
 } from '../../lib/computer-use-setup'
 import { failureMessage } from '../../lib/utils'
 import { Button } from '../ui/button'
-import { PanelGroup } from '../ui/panel'
+import { PanelGroup } from '../mizar/panel'
 import { DependencyReport } from './DependencyReport'
 import { DshEnrollmentForm } from './DshEnrollmentForm'
 import { StatusMark } from './StatusMark'

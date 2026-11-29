@@ -24,7 +24,6 @@ import { Progress } from './ui/progress'
 import { CheckIcon, ENGINE_MARKS, RingMark, Spinner } from '../icons'
 import { DshPluginHint } from './DshPluginHint'
 import { ServerChoice } from './ServerChoice'
-import { useIsOled } from '../lib/oled'
 import { ShellSettingsList } from './ShellSettingsList'
 import { WindowControls } from './WindowControls'
 import { WindowResizeHandles } from './WindowResizeHandles'
@@ -869,7 +868,6 @@ interface AgentStepProps {
 
 /** Which agents this computer can actually reach, and the install for the rest. */
 function AgentStep({ kernel, engines, selected, onToggle, onRefreshState }: AgentStepProps) {
-  const oled = useIsOled()
   const [rescanning, setRescanning] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -926,22 +924,12 @@ function AgentStep({ kernel, engines, selected, onToggle, onRefreshState }: Agen
               disabled={!available}
               onClick={() => onToggle(engine)}
               className={cn(
-                'flex flex-col gap-2 border p-3 text-left outline-none',
-                // The one-bit card is an outline that thickens on hover and goes
-                // dashed when the agent is not installed. The classic card is a
-                // surface that lifts instead — there is a border width to spare.
-                oled ? 'rounded-none' : 'rounded-xl transition-colors',
+                'flex flex-col gap-2 rounded-xl border p-3 text-left outline-none transition-colors',
                 available
                   ? chosen
-                    ? oled
-                      ? 'border-primary bg-primary text-primary-foreground'
-                      : 'border-primary bg-primary/10 text-foreground ring-1 ring-ring'
-                    : oled
-                      ? 'border-primary hover:border-2'
-                      : 'border-border bg-card hover:bg-muted'
-                  : oled
-                    ? 'cursor-not-allowed border-dashed border-primary'
-                    : 'cursor-not-allowed border-dashed border-border bg-muted/50 opacity-60',
+                    ? 'border-primary bg-primary/10 text-foreground ring-1 ring-ring'
+                    : 'border-border bg-card hover:bg-muted'
+                  : 'cursor-not-allowed border-dashed border-border bg-muted/50 opacity-60',
               )}
             >
               <span className="flex w-full items-center justify-between">

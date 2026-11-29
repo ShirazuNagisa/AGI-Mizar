@@ -3,7 +3,6 @@ import type { DshPluginView, Kernel } from '../api'
 import { Button } from './ui/button'
 import { Spinner } from '../icons'
 import { cn, failureMessage } from '../lib/utils'
-import { useIsOled } from '../lib/oled'
 
 interface DshPluginUpdateDialogProps {
   plugin: DshPluginView
@@ -28,7 +27,6 @@ export function DshPluginUpdateDialog({
   onDismiss,
   onUpdated,
 }: DshPluginUpdateDialogProps) {
-  const oled = useIsOled()
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -61,10 +59,7 @@ export function DshPluginUpdateDialog({
 
   return (
     <div
-      className={cn(
-        'fixed inset-0 z-50 flex items-center justify-center px-6',
-        oled ? 'bg-background' : 'bg-black/40',
-      )}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-6"
       role="presentation"
       onClick={() => {
         if (!busy) onDismiss()
