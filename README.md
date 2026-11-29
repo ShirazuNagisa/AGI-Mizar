@@ -25,6 +25,23 @@ DSH、Claude Code、Codex 都在这一台机器上干活；会话、审批和进
 
 </div>
 
+<table>
+  <tr>
+    <td align="center"><img src="media/desktop-home.png" width="300" alt="主页：三个 Agent 的运行状态，以及这段时间的会话数、消息数、token 用量"></td>
+    <td align="center"><img src="media/desktop-agents.png" width="300" alt="Claude Code 的最近会话：电脑上已经有的会话直接读进来，标着「只读」"></td>
+    <td align="center"><img src="media/desktop-devices.png" width="222" alt="设备与连接：桌面端和手机端都在同一个账户下"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>主页是账本</sub></td>
+    <td align="center"><sub>已有的会话直接读进来</sub></td>
+    <td align="center"><sub>手机就在同一个账户下</sub></td>
+  </tr>
+</table>
+
+<p align="center"><sub>摄于 macOS；Windows 上是同一份界面代码。</sub></p>
+
+<br>
+
 <a id="start"></a>
 
 ## 开始之前

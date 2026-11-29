@@ -25,6 +25,23 @@ DSH, Claude Code and Codex all work on this one machine; the sessions, approvals
 
 </div>
 
+<table>
+  <tr>
+    <td align="center"><img src="media/desktop-home.png" width="300" alt="Home: three agents and their state, plus turns, messages and token usage"></td>
+    <td align="center"><img src="media/desktop-agents.png" width="300" alt="Claude Code recent sessions: sessions already on the machine are read in and marked read-only"></td>
+    <td align="center"><img src="media/desktop-devices.png" width="222" alt="Devices & connections: desktop and phone on the same account"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>The home page is a ledger</sub></td>
+    <td align="center"><sub>Existing sessions are read in</sub></td>
+    <td align="center"><sub>The phone is on the same account</sub></td>
+  </tr>
+</table>
+
+<p align="center"><sub>Captured on macOS; Windows runs the same interface code.</sub></p>
+
+<br>
+
 <a id="start"></a>
 
 ## Before you start
