@@ -13,6 +13,10 @@
 
 use std::path::{Path, PathBuf};
 
+mod gateway;
+#[cfg(windows)]
+pub use gateway::default_ipv4_gateway;
+
 /// `macos`, `windows` or `linux` — the spelling the window shows and the relay
 /// records.
 pub fn platform() -> &'static str {
