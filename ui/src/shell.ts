@@ -192,6 +192,11 @@ export function panelOpenSettings(): Promise<void> {
   return call<void>('tray_panel_open_settings')
 }
 
+/** Open the settings window, or bring it forward on `tab`. */
+export function settingsWindowOpen(tab: string | null): Promise<void> {
+  return call('settings_window_open', { tab })
+}
+
 // ── The window's own chrome ────────────────────────────────────────────────
 //
 // On macOS the system draws the traffic lights over the page's reserved strip.
@@ -228,6 +233,16 @@ export function windowIsMaximized(): Promise<boolean> {
 /** Close the window; the shell's close-requested hook decides tray vs quit. */
 export function windowClose(): Promise<void> {
   return call<void>('plugin:window|close')
+}
+
+/**
+ * Match the window's native appearance to an explicit choice.
+ *
+ * `null` follows the system. The page's colors already do; this is what the
+ * sidebar material follows, so the two stay on the same side.
+ */
+export function windowSetTheme(theme: 'light' | 'dark' | null): Promise<void> {
+  return call<void>('plugin:window|set_theme', { value: theme })
 }
 
 /** Start a resize drag from the given edge or corner. */

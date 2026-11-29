@@ -1,62 +1,26 @@
 #![cfg(target_os = "macos")]
 
-//! The Computer Use floating indicator.
+//! Computer Use broker frames for the in-app status surfaces.
 //!
-//! A small window that stays above everything else and says which windows the
-//! computer-use broker is looking at right now. It is deliberately not part of
-//! the main window: a person watching an agent drive their desktop usually has
-//! another application in front, and a status line inside a window they cannot
-//! see is not an indicator.
+//! This module used to open a second webview, a borderless always-on-top window
+//! titled “AGI Mizar — Computer Use”, parked at the top-right of the work area.
+//! That window is retired. `attach` does not create it, and nothing else in the
+//! launch path does either. Status stays inside the main window.
 //!
-//! ### Why it is a second webview of the same page
+//! The React entry no longer has a `?hud=1` root, so a leftover navigation to
+//! that query cannot paint the indicator either. `computer_use_hud_snapshot`
+//! still refuses every caller except the retired window label. The toolbox
+//! reads the broker through `computer_use_control_snapshot`.
 //!
-//! The HUD draws the same React bundle the main window draws, with `?hud=1`:
-//! the entry point in `ui/src/main.tsx` switches on that parameter. Reading the
-//! broker through a Tauri command is the only route to that data — it is not on
-//! the kernel's HTTP surface — so the page needs the same shell it always has.
-//! The page itself comes from the kernel's loopback origin, which is where the
-//! main window already lives; no port is assumed here, and a missing origin is
-//! an error rather than a guess.
+//! ### Why `attach` still exists
 //!
-//! ### Why the switch owns its visibility
-//!
-//! A panel that reports on a tool nobody turned on can only say "不可用" (or, on
-//! a bad day, "读取失败"): it is noise that reads as a fault. So
-//! [`HudVisibility`] maps the toolbox switch `tools.computer_use` to exactly one
-//! of two states, the launch path presents the window only when it is `Shown`,
-//! and the switch's setup/teardown hooks call [`show`]/[`hide`] as it changes.
-//!
-//! ### Why it joins every Space and full-screen applications
-//!
-//! Raising the window level keeps it above ordinary windows, but AppKit also
-//! has to put it in the *space* of whatever is in front: an application in full
-//! screen gets its own space, and a window that does not join it is simply not
-//! there. [`follow_every_space_and_full_screen`] adds the three collection
-//! behavior bits that make the panel follow the person — which is also what
-//! every "always visible" overlay on macOS does.
-//!
-//! ### Why it must never steal focus
-//!
-//! Clicking a status window that brings the application forward would interrupt
-//! exactly the work it is reporting on. Three things keep that from happening:
-//! the window is built unfocused and unfocusable (`tao` overrides
-//! `canBecomeKeyWindow` with that flag), its `NSWindow.level` is raised to
-//! `.floating` so it stays above ordinary windows, and every command it can
-//! call only shows, hides or reads — none of them activate anything.
-//!
-//! ### Why the window is built from a helper thread
-//!
-//! [`attach`](crate::computer_use_hud::attach) runs while the main window is
-//! still navigating to the kernel. Its URL is therefore not readable yet, and
-//! blocking the main thread until it is would freeze the launch: reading the URL
-//! itself dispatches to the event loop, so waiting here would wait on the very
-//! loop that is blocked. A helper thread does the waiting, and hands the actual
-//! creation to the main thread, where the AppKit calls that follow it are safe.
-//! That is the whole reason this module needs no second hook in the launch code.
+//! Launch calls [`attach`](crate::computer_use_hud::attach) after the main
+//! window has a kernel origin. The function returns immediately and does not
+//! build a window. [`show`] and [`hide`] stay for the toolbox switch; with no
+//! window they do nothing.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use agi_computer_use::ThumbnailView;
 use objc2_app_kit::NSWindowCollectionBehavior;
@@ -79,12 +43,6 @@ const HUD_HEIGHT: f64 = 360.0;
 
 /// Distance from the work area's top and right edges, in logical pixels.
 const HUD_MARGIN: f64 = 16.0;
-
-/// How long to wait for the main window to reach the kernel.
-const ORIGIN_WAIT: Duration = Duration::from_secs(20);
-
-/// How often that wait looks again.
-const ORIGIN_POLL: Duration = Duration::from_millis(100);
 
 // A status panel, not a page: big enough to hold four cards and small enough to
 // sit over the window it describes. Checked at compile time so a later tweak
@@ -125,13 +83,10 @@ impl HudVisibility {
     }
 }
 
-/// The panel's current intent, shared by the launch thread and the switch hooks.
+/// The panel's current intent, shared by the switch hooks.
 ///
-/// The launch thread waits for the kernel origin for up to [`ORIGIN_WAIT`], and
-/// the result of that wait is applied whenever it arrives. Reading this at the
-/// moment of the build — rather than capturing the switch's state when the wait
-/// started — is what keeps a slow launch from re-showing a panel the switch has
-/// since hidden.
+/// The floating window is no longer built, so this only records whether the
+/// toolbox switch last asked to show or hide it.
 #[derive(Debug)]
 struct DesiredVisibility(AtomicBool);
 
@@ -235,68 +190,13 @@ fn resolved_profile() -> Option<String> {
         .map(str::to_string)
 }
 
-/// Create the HUD window, once the main window knows its kernel origin.
+/// Do not create the Computer Use indicator window.
 ///
-/// `enabled` is the toolbox switch at launch (`tools.computerUse`). It decides
-/// whether the window that gets built is presented: a launch with the switch off
-/// creates nothing on screen, and no later step of this module can override that
-/// on its own — only [`show`] can, and only when the switch has actually been
-/// turned on.
-///
-/// Safe to call once per launch from `attach_kernel`; a second call finds the
-/// window and returns without building another.
-pub fn attach(app: &tauri::AppHandle, enabled: bool) -> tauri::Result<()> {
-    // The switch speaks before anything is built: a helper thread that finishes
-    // its wait later reads this value, not the one the launch started with.
-    DESIRED.set_enabled(enabled);
-    if app.get_webview_window(HUD_LABEL).is_some() {
-        return Ok(());
-    }
-    let Some(main) = app.get_webview_window(MAIN_LABEL) else {
-        return Err(tauri::Error::InvalidWebviewUrl(
-            "the main window is gone, so the kernel origin is unknown",
-        ));
-    };
-
-    // The usual launch order reaches here before the navigation has landed, but
-    // a caller that runs later (or a future explicit "show the HUD") should not
-    // pay for a helper thread it does not need.
-    let origin = main.url().ok().and_then(|url| KernelOrigin::parse(&url));
-    if let Some(origin) = origin {
-        return build(app, &origin).map(|_| ());
-    }
-
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let deadline = Instant::now() + ORIGIN_WAIT;
-        loop {
-            // Reading a webview's URL dispatches to the event loop, which is
-            // exactly why this wait lives on its own thread: blocking the main
-            // thread here would stop the event loop and deadlock on itself.
-            let origin = app
-                .get_webview_window(MAIN_LABEL)
-                .and_then(|window| window.url().ok())
-                .and_then(|url| KernelOrigin::parse(&url));
-            if let Some(origin) = origin {
-                // The window is built on the main thread: the AppKit calls that
-                // follow creation (`ns_window`) are main-thread APIs, and the
-                // event loop answers inline dispatch from here.
-                let handle = app.clone();
-                let _ = app.run_on_main_thread(move || match build(&handle, &origin) {
-                    Ok(_) => crate::startup::note("hud: Computer Use 悬浮指示器已创建"),
-                    Err(error) => {
-                        crate::startup::note(&format!("hud: 悬浮指示器创建失败 — {error}"));
-                    }
-                });
-                return;
-            }
-            if Instant::now() >= deadline {
-                crate::startup::note("hud: 等待内核 origin 超时，悬浮指示器未创建");
-                return;
-            }
-            std::thread::sleep(ORIGIN_POLL);
-        }
-    });
+/// `enabled` is the toolbox switch at launch. It used to decide whether the
+/// floating panel was presented. The panel is retired, so the flag is ignored
+/// and nothing is built. [`show`] and [`hide`] still record the switch for a
+/// window that is not there.
+pub fn attach(_app: &tauri::AppHandle, _enabled: bool) -> tauri::Result<()> {
     Ok(())
 }
 
@@ -304,6 +204,12 @@ pub fn attach(app: &tauri::AppHandle, enabled: bool) -> tauri::Result<()> {
 ///
 /// Main thread only: the AppKit calls right after `build` read the window's
 /// `NSWindow`, which is not safe from anywhere else.
+///
+/// Not called. `attach` used to build this window on every launch; it no
+/// longer does. The function stays so the geometry and the “never steal focus”
+/// rules are still in the file, and so a show/hide command cannot grow a new
+/// window by calling something that was deleted.
+#[allow(dead_code)]
 fn build(app: &AppHandle, origin: &KernelOrigin) -> tauri::Result<WebviewWindow> {
     if let Some(existing) = app.get_webview_window(HUD_LABEL) {
         return Ok(existing);

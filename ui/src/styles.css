@@ -1,384 +1,367 @@
 /* Only the app's own sources are scanned for classes. Tailwind's automatic
    detection also walks the committed `ui/dist`, so every build would inherit
    every class the *previous* build emitted: the stylesheet could never settle
-   and CI's `git diff --exit-code -- ui/dist` would keep finding differences.
-   `index.html` has no classes of its own; `src/` holds all of them. */
+   and CI's `git diff --exit-code -- ui/dist` would keep finding differences. */
 @import "tailwindcss" source(none);
+@import "tw-animate-css";
 @source "./**/*.{ts,tsx}";
 
-/* The window's theme is a class on <html>, set by src/theme.ts: following the
-   system means the class is rewritten when the desktop changes appearance. */
+/* The window's theme is a class on <html>, set by src/theme.ts. */
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Two appearances, one stylesheet.
- *
- * "Classic" is the default and the one that was here first: soft surfaces, a
- * system font, rounded corners. `1-Bit OLED` is opt-in (`data-theme="oled"` on
- * <html>, set by src/theme.ts) and is two colours per mode, a pixel font, and
- * nothing rounded or shadowed.
- *
- * The tokens are named the same in both, so every utility (`bg-surface`,
- * `border-ink`, `text-muted`) keeps compiling and resolves per theme.
+/* ── Tokens ────────────────────────────────────────────────────────────────
+ * shadcn names, so generated components resolve without edits. The accent is
+ * the brand's cyan-blue in light mode and white in dark mode, the same pair as
+ * the iOS app's AccentColor.
  */
 :root {
-  --bg: #f6f6f7;
-  --surface: #ffffff;
-  --surface-2: #f0f0f2;
-  --border: #e2e2e6;
-  --fg: #16171a;
-  --muted: #6b6f76;
-  /* The accent is ink: a filled action is black with a paper label, the same
-     inversion dark mode does with white. Colour is reserved for the 1-Bit
-     theme, which draws its own blue. */
-  --accent: #16171a;
-  --accent-soft: rgb(22 23 26 / 0.08);
-  /* What sits on an accent fill. Every filled control (buttons, switches,
-     selected rows, lamps) reads its label from here, so the pair inverts
-     together instead of one side turning unreadable. */
-  --on-accent: #f6f6f7;
-  --heat-0: #ececef;
-  /* The 1-bit token name, mapped onto the classic palette so a component that
-     says `border-ink` is outlined in the accent colour here. */
-  --ink: var(--accent);
+  --radius: 0.625rem;
+  --header-h: 52px;
+
+  --background: oklch(0.985 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0 / 0.86);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: oklch(0.545 0.12 239.1);
+  --primary-foreground: oklch(1 0 0);
+  --secondary: oklch(0.955 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.955 0 0);
+  --muted-foreground: oklch(0.52 0 0);
+  --accent: oklch(0.95 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.9 0 0);
+  --ring: oklch(0.545 0.12 239.1 / 0.5);
+
+  --sidebar: oklch(0.965 0 0);
+  --sidebar-foreground: oklch(0.145 0 0);
+  --sidebar-primary: oklch(0.545 0.12 239.1);
+  --sidebar-primary-foreground: oklch(1 0 0);
+  --sidebar-accent: oklch(0.545 0.12 239.1 / 0.14);
+  --sidebar-accent-foreground: oklch(0.47 0.11 239.1);
+  --sidebar-border: oklch(0 0 0 / 0.08);
+  --sidebar-ring: oklch(0.545 0.12 239.1 / 0.5);
+
+  --success: oklch(0.73 0.194 147.4);
+  --warning: oklch(0.765 0.175 62.6);
+  --heat-0: oklch(0.93 0 0);
+  --heat-1: oklch(0.545 0.12 239.1 / 0.25);
+  --heat-2: oklch(0.545 0.12 239.1 / 0.45);
+  --heat-3: oklch(0.545 0.12 239.1 / 0.7);
+  --heat-4: oklch(0.545 0.12 239.1);
+  --scrim: oklch(0 0 0 / 0.28);
+  --shadow-float: 0 0 0 1px oklch(0 0 0 / 0.06), 0 12px 32px -8px oklch(0 0 0 / 0.24);
+
+  --duration-snappy: 400ms;
+  --duration-pop: 510ms;
+  --duration-exit: 140ms;
+  --duration-page: 180ms;
+
   --ui-font:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue",
-    "PingFang SC", "Hiragino Sans GB", sans-serif;
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB",
+    sans-serif;
+  --ui-mono: ui-monospace, "SF Mono", Menlo, monospace;
 }
 
 .dark {
-  --bg: #0f1012;
-  --surface: #17181a;
-  --surface-2: #1d1f22;
-  --border: #2a2c30;
-  --fg: #f2f3f5;
-  --muted: #9aa0a8;
-  /* Dark mode's accent is ink-white: selected rows and primary actions are
-     white with a dark label, not a blue fill. */
-  --accent: #ffffff;
-  --accent-soft: rgb(255 255 255 / 0.14);
-  --on-accent: #08161c;
-  --heat-0: #1c1e21;
-  --ink: var(--accent);
+  --background: #1a1a1a;
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.185 0 0);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.215 0 0 / 0.86);
+  --popover-foreground: oklch(0.985 0 0);
+  --primary: oklch(1 0 0);
+  --primary-foreground: oklch(0.182 0.033 237.6);
+  --secondary: oklch(0.26 0 0);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.26 0 0);
+  --muted-foreground: oklch(0.72 0 0);
+  --accent: oklch(0.27 0 0);
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 0.1);
+  --input: oklch(1 0 0 / 0.14);
+  --ring: oklch(1 0 0 / 0.45);
+
+  --sidebar: #1a1a1a;
+  --sidebar-foreground: oklch(0.985 0 0);
+  --sidebar-primary: oklch(1 0 0);
+  --sidebar-primary-foreground: oklch(0.182 0.033 237.6);
+  --sidebar-accent: oklch(1 0 0 / 0.12);
+  --sidebar-accent-foreground: oklch(1 0 0);
+  --sidebar-border: oklch(1 0 0 / 0.08);
+  --sidebar-ring: oklch(1 0 0 / 0.45);
+
+  --success: oklch(0.756 0.208 147);
+  --warning: oklch(0.782 0.171 67.2);
+  --heat-0: oklch(0.24 0 0);
+  --heat-1: oklch(1 0 0 / 0.18);
+  --heat-2: oklch(1 0 0 / 0.38);
+  --heat-3: oklch(1 0 0 / 0.62);
+  --heat-4: oklch(1 0 0);
+  --scrim: oklch(0 0 0 / 0.5);
+  --shadow-float: 0 0 0 1px oklch(1 0 0 / 0.08), 0 16px 40px -8px oklch(0 0 0 / 0.6);
 }
 
-/* 1-Bit OLED: two colours and nothing in between — no grey, no alpha, no
-   gradient. "surface" is simply the background. */
-html[data-theme="oled"] {
-  --bg: #ffffff;
-  --ink: #0a78ae;
-
-  --surface: var(--bg);
-  --surface-2: transparent;
-  --border: var(--ink);
-  --fg: var(--ink);
-  --muted: var(--ink);
-  --accent: var(--ink);
-  --accent-soft: transparent;
-  --on-accent: var(--bg);
-  --heat-0: transparent;
-  --ui-font: "Fusion Pixel", ui-monospace, SFMono-Regular, Menlo, monospace;
+/* Windows and Linux: no traffic lights to make room for, and their own faces. */
+html[data-platform="windows"],
+html[data-platform="linux"] {
+  --header-h: 48px;
 }
 
-html[data-theme="oled"].dark {
-  --bg: #000000;
-  --ink: #ffffff;
-}
-
-/* Windows names its own UI face: the stack in `:root` starts with `-apple-system`
-   and ends in Chinese Mac fonts, none of which a Windows WebView has. The
-   1-Bit theme keeps its pixel font, which this must not override. */
-html[data-platform="windows"]:not([data-theme="oled"]) {
+html[data-platform="windows"] {
   --ui-font:
-    "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
-    "Microsoft YaHei", system-ui, sans-serif;
+    "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui,
+    sans-serif;
+  --ui-mono: "Cascadia Mono", Consolas, monospace;
+}
+
+html[data-platform="linux"] {
+  --ui-font: system-ui, "Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Micro Hei", sans-serif;
+  --ui-mono: ui-monospace, "DejaVu Sans Mono", monospace;
+}
+
+/* The sidebar shows the window's material only while the window is following
+   a light system. Dark mode paints #1a1a1a itself. An explicit light or dark
+   choice also paints itself: the material stays on the system appearance, so
+   a transparent sidebar would stay light after a switch to dark, and dark
+   after a switch to light. */
+html[data-material="vibrancy"][data-theme="system"]:not(.dark),
+html[data-material="mica"][data-theme="system"]:not(.dark) {
+  --sidebar: transparent;
+}
+
+html[data-material="vibrancy"][data-theme="system"]:not(.dark) body,
+html[data-material="mica"][data-theme="system"]:not(.dark) body {
+  background: transparent;
+}
+
+/* Continuous corners where the engine can draw them. A squircle reads smaller
+   than a circular arc of the same radius, hence the larger base. */
+@supports (corner-shape: squircle) {
+  :root {
+    --radius: 0.875rem;
+  }
+
+  [class*="rounded-"]:not([class*="rounded-full"]) {
+    corner-shape: squircle;
+  }
 }
 
 @theme inline {
-  --color-bg: var(--bg);
-  --color-surface: var(--surface);
-  --color-surface-2: var(--surface-2);
-  --color-border: var(--border);
-  --color-fg: var(--fg);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
   --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
   --color-accent: var(--accent);
-  --color-accent-soft: var(--accent-soft);
-  --color-on-accent: var(--on-accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
   --color-heat-0: var(--heat-0);
-  --color-ink: var(--ink);
+  --color-heat-1: var(--heat-1);
+  --color-heat-2: var(--heat-2);
+  --color-heat-3: var(--heat-3);
+  --color-heat-4: var(--heat-4);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
   --font-sans: var(--ui-font);
+  --font-mono: var(--ui-mono);
 }
 
-/* Fusion Pixel 12px — the font only reads as pixels at 12px and its integer
-   multiples (24, 36). Licence: OFL-1.1 + MIT, see assets/fonts/OFL.txt. */
-@font-face {
-  font-family: "Fusion Pixel";
-  src: url("./assets/fonts/fusion-pixel-12px-monospaced-zh_hans.ttf.woff2") format("woff2");
-  font-weight: 400;
-  font-style: normal;
-  font-display: block;
+@theme {
+  --text-footnote: 13px;
+  --text-footnote--line-height: 18px;
+  --text-headline: 15px;
+  --text-headline--line-height: 20px;
+  --text-headline--font-weight: 600;
+  --text-xl--font-weight: 600;
+  --text-2xl--font-weight: 600;
+  --text-display: 28px;
+  --text-display--line-height: 34px;
+  --text-display--font-weight: 600;
+
+  /* SwiftUI springs, sampled: spring(duration: 0.3, bounce: 0) over 400 ms, and
+     spring(duration: 0.35, bounce: 0.3) over 510 ms. */
+  --ease-snappy: linear(0, 0.05, 0.158, 0.286, 0.413, 0.527, 0.626, 0.707, 0.774, 0.826, 0.868, 0.9, 0.925, 0.943, 0.958, 0.969, 0.977, 0.983, 0.987, 0.991, 0.993, 0.995, 0.996, 0.997, 1);
+  --ease-pop: linear(0, 0.061, 0.201, 0.373, 0.544, 0.695, 0.817, 0.909, 0.973, 1.014, 1.036, 1.045, 1.045, 1.04, 1.033, 1.025, 1.017, 1.011, 1.006, 1.003, 1, 0.999, 0.998, 0.998, 1);
+  --ease-out-quick: cubic-bezier(0.2, 0, 0, 1);
+  --ease-in-quick: cubic-bezier(0.4, 0, 1, 1);
 }
 
-/* The two rules that make it 1-bit: square everything, and never cast a shadow.
-   `ring-*` is a box-shadow in Tailwind, so focus is drawn as an outline below. */
-html[data-theme="oled"] *,
-html[data-theme="oled"] *::before,
-html[data-theme="oled"] *::after {
-  border-radius: 0 !important;
-  box-shadow: none !important;
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 20px;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-synthesis: none;
+    overflow: hidden;
+    /* A window, not a document: text is selectable only where it is content. */
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .selectable,
+  input,
+  textarea,
+  [contenteditable="true"] {
+    user-select: text;
+    -webkit-user-select: text;
+  }
 }
 
-html,
-body,
-#root {
-  height: 100%;
-}
-
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--fg);
-  font-family: var(--font-sans);
-  -webkit-font-smoothing: antialiased;
-  font-synthesis: none;
-  overflow: hidden;
-  user-select: none;
-}
-
-html[data-theme="oled"] body {
-  font-size: 12px;
-  line-height: 16px;
-  /* No anti-aliasing is the point: 12px text is drawn as 2×2 blocks. */
-  -webkit-font-smoothing: none;
-  font-variant-ligatures: none;
-}
-
-/* Text that a person may want to copy keeps the normal selection behaviour. */
-.selectable {
-  user-select: text;
-}
-
-html[data-theme="oled"] ::selection {
-  background: var(--ink);
-  color: var(--bg);
-}
-
-html[data-theme="oled"] :focus-visible {
-  outline: 2px dotted var(--ink);
-  outline-offset: 2px;
-}
-
-/* Numbers line up down a column even as their digits change. */
-.tabular {
-  font-variant-numeric: tabular-nums;
-}
-
-/* On macOS and Windows the window has no system title bar; its top edge moves
-   it. That is Tauri's `data-tauri-drag-region` (see Toolbar and the sidebar's
-   first strip), not the old Electron `-webkit-app-region`, which WebView2/WKWebView
-   ignore. Windows paints the traffic lights in that strip; macOS gets them from
-   the system overlay. */
-
+/* ── Scrollbars: thin, and only as dark as they need to be ─────────────── */
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;
-}
-
-::-webkit-scrollbar-thumb {
-  background: color-mix(in oklab, var(--muted) 35%, transparent);
-  border-radius: 999px;
-  border: 3px solid transparent;
-  background-clip: content-box;
-}
-
-html[data-theme="oled"] ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-
-html[data-theme="oled"] ::-webkit-scrollbar-thumb {
-  background: var(--ink);
-  border-radius: 0;
-  border: 0;
 }
 
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 
-/* Dither is the only "grey" this theme has. The tile has to divide the box it
-   fills, or the last row of the pattern is clipped into a visible seam. */
-@layer utilities {
-  .dither-dot {
-    background-image: linear-gradient(var(--ink), var(--ink));
-    background-size: 2px 2px;
-    background-position: center;
-    background-repeat: no-repeat;
-  }
-
-  .dither-25 {
-    background-image: repeating-conic-gradient(var(--ink) 0 25%, transparent 0 50%);
-    background-size: 4px 4px;
-  }
-
-  .dither-50 {
-    background-image: repeating-conic-gradient(
-      var(--ink) 0 25%,
-      transparent 0 50%,
-      var(--ink) 0 75%,
-      transparent 0
-    );
-    background-size: 4px 4px;
-  }
-
-  .dither-75 {
-    background-image: repeating-conic-gradient(transparent 0 25%, var(--ink) 0 50%);
-    background-size: 4px 4px;
-  }
+::-webkit-scrollbar-thumb {
+  background: color-mix(in oklch, var(--muted-foreground) 35%, transparent);
+  background-clip: content-box;
+  border: 3px solid transparent;
+  border-radius: 9999px;
 }
 
-/* ── The hover sweep ──────────────────────────────────────────────────────
- *
- * A button that fills on hover paints its content twice: once in the resting
- * colours, and once in the inverted ones on top of the incoming fill. The
- * second copy is clipped to exactly where the fill has arrived, so a glyph
- * flips colour the moment the edge crosses it — which is the only way to keep
- * the label readable while the background is half filled.
- *
- * The fill and the clip share one duration and one curve, so the two edges
- * stay together. Leaving the button runs the same transition backwards.
+/* ── Floating layers grow out of what opened them ───────────────────────
+ * Every popover, menu, tooltip, dialog and scrim carries `data-mz-float`; the
+ * generated components' own `animate-in` classes are removed so these are the
+ * only entrance and exit. Radix waits for the exit animation before unmounting.
  */
-.wipe {
-  position: relative;
-  isolation: isolate;
-  overflow: hidden;
+@keyframes mz-pop-in {
+  from { opacity: 0; transform: scale(0.9); }
+  to { opacity: 1; transform: scale(1); }
 }
 
-.wipe-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  transform: scaleX(0);
-  transform-origin: left center;
-  transition: transform var(--wipe-ms, 240ms) var(--wipe-ease, cubic-bezier(0.4, 0, 0.2, 1));
+@keyframes mz-dialog-in {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
 }
 
-.wipe-content {
-  position: relative;
-  z-index: 1;
+@keyframes mz-pop-out {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(0.96); }
 }
 
-.wipe-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 2;
-  display: flex;
-  pointer-events: none;
-  clip-path: inset(0 100% 0 0);
-  transition: clip-path var(--wipe-ms, 240ms) var(--wipe-ease, cubic-bezier(0.4, 0, 0.2, 1));
+@keyframes mz-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
-.wipe:hover > .wipe-layer,
-.wipe:focus-visible > .wipe-layer {
-  transform: scaleX(1);
+@keyframes mz-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
 }
 
-.wipe:hover > .wipe-overlay,
-.wipe:focus-visible > .wipe-overlay {
-  clip-path: inset(0 0 0 0);
+[data-mz-float][data-state="open"] {
+  animation: mz-pop-in var(--duration-pop) var(--ease-pop) both;
 }
 
-/* The inverted copy inherits the page colour from `.wipe-overlay`, but a label
-   that spells its own colour out — the `（实验性）` stamp is `text-muted` —
-   keeps it, and in this theme muted *is* ink. The stamp then sits in ink on the
-   incoming ink fill and vanishes mid-sweep instead of inverting. */
-html[data-theme="oled"] .wipe-overlay .text-muted {
-  color: var(--bg);
+[data-mz-float][data-state="closed"] {
+  animation: mz-pop-out var(--duration-exit) var(--ease-in-quick) both;
 }
 
-
-@media (prefers-reduced-motion: reduce) {
-  .wipe-layer,
-  .wipe-overlay {
-    transition-duration: 1ms;
-  }
+[data-mz-float="dialog"][data-state="open"] {
+  animation-name: mz-dialog-in;
 }
 
-/* ── The outlined box, per theme ──────────────────────────────────────────
- *
- * The 1-bit window draws every container, input and row as a one-pixel outline
- * with nothing inside. The classic window wants a soft surface, a rounded
- * corner and a quieter line. Components say `mz-border` and get whichever the
- * current appearance means, instead of spelling `border border-ink` out again.
- */
-.mz-border {
-  border: 1px solid var(--border);
-  border-radius: 0.5rem;
-  background: var(--surface);
+[data-mz-float="tooltip"][data-state="delayed-open"],
+[data-mz-float="tooltip"][data-state="instant-open"] {
+  animation: mz-fade-in 120ms var(--ease-out-quick) both;
 }
 
-html[data-theme="oled"] .mz-border {
-  border-color: var(--ink);
-  border-radius: 0;
-  background: transparent;
+[data-mz-float="tooltip"][data-state="closed"] {
+  animation: mz-fade-out 100ms var(--ease-in-quick) both;
 }
 
-.mz-divide-b { border-bottom: 1px solid var(--border); }
-.mz-divide-t { border-top: 1px solid var(--border); }
-.mz-divide-r { border-right: 1px solid var(--border); }
-
-html[data-theme="oled"] .mz-divide-b { border-bottom-color: var(--ink); }
-html[data-theme="oled"] .mz-divide-t { border-top-color: var(--ink); }
-html[data-theme="oled"] .mz-divide-r { border-right-color: var(--ink); }
-
-/* ── The selected pill, per theme ─────────────────────────────────────────
- *
- * `bg-ink text-bg` is an inversion: the one-bit theme has only the two colours
- * to swap. The classic window has a filled accent instead, because accent-on-
- * background is the pairing its palette was built around.
- */
-html:not([data-theme="oled"]) .bg-ink {
-  background-color: var(--accent);
+[data-mz-float="scrim"][data-state="open"] {
+  animation: mz-fade-in 200ms var(--ease-out-quick) both;
 }
 
-html:not([data-theme="oled"]) .text-bg {
-  color: var(--on-accent);
+[data-mz-float="scrim"][data-state="closed"] {
+  animation: mz-fade-out var(--duration-exit) var(--ease-in-quick) both;
 }
 
-/* Icons and lamps that use the foreground colour would disappear on the white
-   accent fill, so invert them while they sit inside `.bg-ink`. */
-html:not([data-theme="oled"]) .bg-ink .bg-fg {
-  background-color: var(--bg);
+/* ── Small motions with a meaning ──────────────────────────────────────── */
+/* A connected lamp breathes: a ring of its own colour widens and fades. */
+@keyframes mz-breathe {
+  from { opacity: 0.55; transform: scale(1); }
+  to { opacity: 0; transform: scale(2.4); }
 }
 
-html:not([data-theme="oled"]) .bg-ink .border-fg {
-  border-color: var(--bg);
+.mz-breathe {
+  animation: mz-breathe 2.4s var(--ease-out-quick) infinite;
 }
 
-html:not([data-theme="oled"]) .bg-ink .text-muted {
-  color: color-mix(in srgb, var(--on-accent) 68%, transparent);
+/* The year of squares arrives from the left, a column at a time. */
+@keyframes mz-heat-in {
+  from { opacity: 0; transform: scale(0.6); }
+  to { opacity: 1; transform: scale(1); }
 }
 
-/* ── Type size, per theme ─────────────────────────────────────────────────
- *
- * The one-bit window is set at 12px because that is where the pixel font reads
- * as pixels; the classic one was 13px. Components name the 12px size directly,
- * so the size is remapped here rather than in two dozen class strings — and
- * only in the appearance that wants the larger type.
- */
-html:not([data-theme="oled"]) .text-\[12px\] {
-  font-size: 13px;
-  line-height: 18px;
+.mz-heat-in {
+  animation: mz-heat-in 240ms var(--ease-out-quick) both;
+}
+
+/* The welcome ring draws itself once. Paths carry pathLength="1". */
+@keyframes mz-draw {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+
+.mz-draw {
+  stroke-dasharray: 1;
+  animation: mz-draw 600ms var(--ease-out-quick) both;
 }
 
 /* ── Changing the appearance ──────────────────────────────────────────────
- *
- * The cross-fade is the browser's own View Transition where it exists: the old
- * window is a snapshot that dissolves into the new one, which is the only way to
- * move between two typefaces and two corner radii in one gesture.
- *
- * Where it does not exist, `.themeFade` fades the colours instead and the type
- * snaps. It is removed as soon as the change lands, so hover and focus keep
- * their own timing.
+ * The cross-fade is the browser's own View Transition where it exists. Where
+ * it does not, `data-theme-fade` fades the colours for 220 ms.
  */
 ::view-transition-old(root),
 ::view-transition-new(root) {
@@ -411,7 +394,28 @@ html[data-theme-fade] *::after {
     color 180ms cubic-bezier(0.4, 0, 0.2, 1) !important;
 }
 
+/* ── Reduce motion: fades only ─────────────────────────────────────────── */
 @media (prefers-reduced-motion: reduce) {
+  [data-mz-float][data-state] {
+    animation-name: mz-fade-in !important;
+    animation-duration: 120ms !important;
+    animation-timing-function: linear !important;
+  }
+
+  [data-mz-float][data-state="closed"] {
+    animation-name: mz-fade-out !important;
+  }
+
+  .mz-breathe,
+  .mz-heat-in,
+  .mz-draw {
+    animation: none !important;
+  }
+
+  .mz-draw {
+    stroke-dasharray: none;
+  }
+
   ::view-transition-old(root),
   ::view-transition-new(root) {
     animation: none;
@@ -423,3 +427,28 @@ html[data-theme-fade] *::after {
     transition: none !important;
   }
 }
+
+/* LEGACY — the old utility classes, pointed at the new tokens so components not
+   yet migrated stay legible between B0 and B9. Deleted, whole, in B10. */
+.mz-border {
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 0.8);
+  background: var(--card);
+}
+
+.mz-divide-b {
+  border-bottom: 1px solid var(--border);
+}
+
+.mz-divide-t {
+  border-top: 1px solid var(--border);
+}
+
+.mz-divide-r {
+  border-right: 1px solid var(--border);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+/* END LEGACY */

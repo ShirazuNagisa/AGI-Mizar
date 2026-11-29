@@ -160,3 +160,9 @@ pub fn tray_panel_open_settings(app: AppHandle) -> Result<(), String> {
     tray::show_settings(&app);
     Ok(())
 }
+
+/// Open the settings window, or bring it forward on `tab`.
+#[tauri::command]
+pub fn settings_window_open(app: AppHandle, tab: Option<String>) -> Result<(), String> {
+    crate::settings_window::open(&app, tab.as_deref())
+}

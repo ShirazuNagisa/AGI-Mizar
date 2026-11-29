@@ -40,8 +40,8 @@ export function ToolSettingsPage({
             onClick={onBack}
             aria-label="返回工具箱"
             className={cn(
-              'mr-1 flex size-7 items-center justify-center rounded-full text-muted outline-none',
-              'hover:bg-surface-2 hover:text-fg focus-visible:ring-2 focus-visible:ring-accent/50',
+              'mr-1 flex size-7 items-center justify-center rounded-full text-muted-foreground outline-none',
+              'hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50',
             )}
           >
             <ChevronRightIcon size={16} className="rotate-180" />
@@ -57,7 +57,7 @@ export function ToolSettingsPage({
             <ComputerUseSettings tool={tool} kernel={kernel} busy={busy} onToggle={onToggle} />
           ) : null}
           {tool.id !== 'interconnect' && tool.id !== 'computer-use' ? (
-            <p className="text-[12px] text-muted">这个工具还没有设置页。</p>
+            <p className="text-[12px] text-muted-foreground">这个工具还没有设置页。</p>
           ) : null}
         </div>
       </div>

@@ -11,17 +11,15 @@ import {
   type ToolView,
   type UsageOverview,
 } from './api'
-import { agentTab, type Page } from './navigation'
+import { agentTabOf, type Page } from './navigation'
+import { openSettings } from './lib/settings-window'
 import { applyPlatform, platformOf, isWindows } from './platform'
-import { applyTheme, onSystemThemeChange, storeTheme, storedTheme, type ThemePreference } from './theme'
-import { OledScope } from './lib/oled'
+import { applyTheme, hasRetiredTheme, onSystemThemeChange, storeTheme, storedTheme, type ThemePreference } from './theme'
 import { Sidebar } from './components/Sidebar'
 import { HomePage } from './components/HomePage'
 import { AgentPage } from './components/AgentPage'
 import { DshPluginUpdateDialog } from './components/DshPluginUpdateDialog'
-import { LoginPage } from './components/LoginPage'
 import { Onboarding } from './components/Onboarding'
-import { SettingsPage } from './components/SettingsPage'
 import { ToolboxPage } from './components/ToolboxPage'
 import { ToolSettingsPage } from './components/ToolSettingsPage'
 import { TrayPanel } from './components/TrayPanel'
@@ -43,6 +41,7 @@ export function App() {
   // What is painted right now, so the first render does not animate and a real
   // change does.
   const painted = useRef<ThemePreference | null>(null)
+  const retiredOnce = useRef(false)
   const [account, setAccount] = useState<AccountUser | null>(null)
   const [accountBusy, setAccountBusy] = useState(false)
   const [accountError, setAccountError] = useState<string | null>(null)
@@ -58,7 +57,6 @@ export function App() {
   // from the stored preference: a failed dial still leaves the preference in
   // place, and the status row should name what is running, not what was chosen.
   const [relayUrl, setRelayUrl] = useState<string | null>(null)
-  const [onlineDesktops, setOnlineDesktops] = useState<Set<string>>(new Set())
   // The DSH plugin update popup. The release it was dismissed for is kept in a
   // ref, not state: forgetting it on the next snapshot poll would reopen the
   // dialog every five seconds.
@@ -68,6 +66,15 @@ export function App() {
   // The window's appearance is a class; following the system means listening for
   // macOS changing its mind while this window stays open.
   useEffect(() => {
+    if (!retiredOnce.current && hasRetiredTheme()) {
+      retiredOnce.current = true
+      storeTheme('dark')
+      void kernel.send({ op: 'set_theme', theme: 'dark' }).catch(() => {})
+      if (theme !== 'dark') {
+        setTheme('dark')
+        return
+      }
+    }
     const animate = painted.current !== null && painted.current !== theme
     painted.current = theme
     applyTheme(theme, { animate })
@@ -83,7 +90,7 @@ export function App() {
   useEffect(() => {
     const onNavigate = (event: Event) => {
       const detail = (event as CustomEvent<string>).detail
-      if (detail === 'settings') setPage({ kind: 'settings' })
+      if (detail === 'settings') void openSettings()
       if (detail === 'home') setPage({ kind: 'home' })
     }
     window.addEventListener('mizar:navigate', onNavigate)
@@ -103,28 +110,6 @@ export function App() {
   useEffect(() => {
     void refreshAccount()
   }, [refreshAccount])
-
-  // Which computers of the account are reachable right now. Read when the
-  // settings page is opened, and every half minute while it is on screen.
-  useEffect(() => {
-    if (page.kind !== 'settings' || account === null) {
-      setOnlineDesktops(new Set())
-      return
-    }
-    const read = () => {
-      void kernel
-        .send<{ desktops: { deviceId: string; online: boolean }[] }>({ op: 'account_desktops' })
-        .then((answer) =>
-          setOnlineDesktops(
-            new Set(answer.desktops.filter((desk) => desk.online).map((desk) => desk.deviceId)),
-          ),
-        )
-        .catch(() => setOnlineDesktops(new Set()))
-    }
-    read()
-    const timer = window.setInterval(read, 30_000)
-    return () => window.clearInterval(timer)
-  }, [page.kind, account])
 
   // The tunnel comes and goes without the window asking; reading it on a slow
   // timer is enough for a status light.
@@ -586,7 +571,6 @@ export function App() {
   // no route around it — the snapshot says whether it is still owed.
   if (snapshot !== null && snapshot.onboarding?.done === false) {
     return (
-      <OledScope oled={theme === 'oled'}>
       <Onboarding
         kernel={kernel}
         account={account}
@@ -606,13 +590,12 @@ export function App() {
         onRefreshState={refreshState}
         onFinished={finishOnboarding}
       />
-      </OledScope>
     )
   }
 
   return (
-    <OledScope oled={theme === 'oled'}>
-    <div className="flex h-full w-full overflow-hidden bg-bg text-fg">
+    <>
+    <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
       <WindowControls />
       <WindowResizeHandles />
       <Sidebar
@@ -631,7 +614,7 @@ export function App() {
           // page-drawn caption. Reserving the same 144px as the toolbar keeps a
           // long error string out from behind the three buttons.
           <div
-            className={`border-b border-ink bg-surface px-6 py-1.5 text-[12px] text-muted${isWindows() ? ' pr-[144px]' : ''}`}
+            className={`border-b border-primary bg-card px-6 py-1.5 text-[12px] text-muted-foreground${isWindows() ? ' pr-[144px]' : ''}`}
           >
             {banner}
           </div>
@@ -640,32 +623,13 @@ export function App() {
           <HomePage overview={usage} loading={usageLoading} error={usageError} />
         ) : null}
         {page.kind === 'agent' ? (
-          (() => {
-            const tab = agentTab(page.tab)
-            return (
-              <AgentPage
-                tab={tab}
-                status={snapshot?.engines.find((entry) => entry.engine === tab.engine)}
-                kernel={kernel}
-                plugin={snapshot?.dshPlugin ?? null}
-                sessions={snapshot?.sessions ?? []}
-                onReconnect={reconnect}
-              />
-            )
-          })()
-        ) : null}
-        {page.kind === 'login' ? (
-          <LoginPage
-            account={account}
-            serverConnected={serverConnected}
-            busy={accountBusy}
-            error={accountError}
-            onLogin={login}
-            onLogout={logout}
-            onGithubStart={githubStart}
-            onGithubExchange={githubExchange}
-            onAppleStart={appleStart}
-            onAppleExchange={appleExchange}
+          <AgentPage
+            tab={agentTabOf(page.engine, page.surface)}
+            status={snapshot?.engines.find((entry) => entry.engine === page.engine)}
+            kernel={kernel}
+            plugin={snapshot?.dshPlugin ?? null}
+            sessions={snapshot?.sessions ?? []}
+            onReconnect={reconnect}
           />
         ) : null}
         {page.kind === 'toolbox' ? (
@@ -686,7 +650,7 @@ export function App() {
               // A stale link (the tool was removed from this build): send the
               // window back rather than drawing an empty page.
               return (
-                <div className="flex h-full flex-1 items-center justify-center text-[12px] text-muted">
+                <div className="flex h-full flex-1 items-center justify-center text-[12px] text-muted-foreground">
                   这个工具不在当前版本里。
                 </div>
               )
@@ -703,33 +667,6 @@ export function App() {
             )
           })()
         ) : null}
-        {page.kind === 'settings' ? (
-          <SettingsPage
-            version={snapshot?.version ?? ''}
-            platform={platform}
-            account={account}
-            onlineDesktops={onlineDesktops}
-            devices={snapshot?.devices ?? []}
-            running={(snapshot?.sessions ?? []).some((session) => session.running)}
-            serverConnected={serverConnected}
-            server={serverView}
-            onServerChanged={serverChanged}
-            onRemoveDevice={removeDevice}
-            theme={theme}
-            onThemeChange={chooseTheme}
-            kernel={kernel}
-            model={snapshot?.model ?? null}
-            dataset={snapshot?.dataset ?? { enabled: false, policyVersion: 0, since: null, excludedProjects: [] }}
-            accountBusy={accountBusy}
-            accountError={accountError}
-            onLogin={login}
-            onLogout={logout}
-            onGithubStart={githubStart}
-            onGithubExchange={githubExchange}
-            onAppleStart={appleStart}
-            onAppleExchange={appleExchange}
-          />
-        ) : null}
       </main>
     </div>
     {pluginPrompt === null ? null : (
@@ -740,6 +677,6 @@ export function App() {
         onUpdated={pluginUpdated}
       />
     )}
-    </OledScope>
+    </>
   )
 }

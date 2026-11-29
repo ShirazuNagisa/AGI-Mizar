@@ -26,7 +26,7 @@ import {
 } from '../../lib/computer-use-setup'
 import { failureMessage } from '../../lib/utils'
 import { Button } from '../ui/button'
-import { PanelGroup } from '../ui/panel'
+import { PanelGroup } from '../mizar/panel'
 import { DependencyReport } from './DependencyReport'
 import { DshEnrollmentForm } from './DshEnrollmentForm'
 import { StatusMark } from './StatusMark'
@@ -76,7 +76,7 @@ function ReadinessView({
       <p className="text-[12px] leading-5">{readiness.headline}</p>
       {readiness.canDo.length === 0 ? null : (
         <div className="flex flex-col gap-1">
-          <span className="text-[11px] text-muted">现在可以做的事</span>
+          <span className="text-[11px] text-muted-foreground">现在可以做的事</span>
           <ul className="flex flex-col gap-1">
             {readiness.canDo.map((line, index) => (
               <li key={`${index}:${line}`} className="text-[11px] leading-5">
@@ -88,7 +88,7 @@ function ReadinessView({
       )}
       {readiness.missing.length === 0 ? null : (
         <div className="flex flex-col gap-1">
-          <span className="text-[11px] text-muted">还差什么</span>
+          <span className="text-[11px] text-muted-foreground">还差什么</span>
           <ul className="flex flex-col gap-1">
             {readiness.missing.map((line, index) => (
               <li key={`${index}:${line}`} className="break-words text-[11px] leading-5">
@@ -237,7 +237,7 @@ export function ComputerUseSetupWizard({
 
   return (
     <div className="flex flex-col gap-4">
-      <p className="max-w-[52ch] text-[12px] leading-5 text-muted">
+      <p className="max-w-[52ch] text-[12px] leading-5 text-muted-foreground">
         按顺序完成 3 步。任何一步有致命项时，这里不会显示「已就绪」；浏览器预览里没有 DSH 接入的写入入口。
       </p>
 
@@ -254,7 +254,7 @@ export function ComputerUseSetupWizard({
             {checking ? <Spinner /> : null}
             {checking ? '正在检查…' : '检查依赖和权限'}
           </Button>
-          <span className="text-[11px] leading-5 text-muted">
+          <span className="text-[11px] leading-5 text-muted-foreground">
             检查只读取状态，不会改动机器。
           </span>
         </div>
@@ -269,7 +269,7 @@ export function ComputerUseSetupWizard({
             writeBlockedReason={fatalReason}
           />
         ) : (
-          <p className="text-[12px] leading-5 text-muted">
+          <p className="text-[12px] leading-5 text-muted-foreground">
             当前窗口没有桌面 shell，DSH 接入不可用；这里不提供读取或保存入口。请在 macOS 桌面窗口里打开这个设置页。
           </p>
         )}
@@ -288,7 +288,7 @@ export function ComputerUseSetupWizard({
             {verifying ? <Spinner /> : null}
             {verifying ? '正在校验…' : '重新校验'}
           </Button>
-          <span className="text-[11px] leading-5 text-muted">
+          <span className="text-[11px] leading-5 text-muted-foreground">
             用当前 profile 重新读取接入状态、依赖诊断和执行层报告。
           </span>
         </div>

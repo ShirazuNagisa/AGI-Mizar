@@ -3,10 +3,9 @@ import type { UsageDay, UsageOverview } from '../api'
 import { formatCount } from '../format'
 import { hourLabel, heatmapWindow, RANGES, type Range, daysInRange, summarize } from '../usage'
 import { Toolbar } from './Toolbar'
-import { Panel } from './ui/panel'
-import { WipeButton } from './ui/wipe'
+import { Panel } from './mizar/panel'
+import { HoverButton } from './mizar/hover-button'
 import { cn } from '../lib/utils'
-import { useIsOled } from '../lib/oled'
 
 interface HomePageProps {
   overview: UsageOverview | null
@@ -41,19 +40,19 @@ export function HomePage({ overview, loading, error }: HomePageProps) {
       <Toolbar title="主页">
         <div className="flex">
           {RANGES.map((entry, index) => (
-            <WipeButton
+            <HoverButton
               key={entry.id}
               onClick={() => setRange(entry.id)}
               aria-pressed={range === entry.id}
               className={cn(
                 'flex h-7 items-stretch mz-border text-[12px]',
                 index === 0 ? '' : '-ml-px',
-                range === entry.id && 'bg-ink text-bg',
+                range === entry.id && 'bg-primary text-primary-foreground',
               )}
               contentClassName="flex items-center justify-center px-2.5"
             >
               {entry.label}
-            </WipeButton>
+            </HoverButton>
           ))}
         </div>
       </Toolbar>
@@ -61,19 +60,19 @@ export function HomePage({ overview, loading, error }: HomePageProps) {
         <div className="mx-auto w-full max-w-[1180px] px-6 py-5">
           <div className="flex">
             {TABS.map((entry, index) => (
-              <WipeButton
+              <HoverButton
                 key={entry.id}
                 onClick={() => setTab(entry.id)}
                 aria-pressed={tab === entry.id}
                 className={cn(
                   'flex h-7 items-stretch mz-border text-[12px]',
                   index === 0 ? '' : '-ml-px',
-                  tab === entry.id && 'bg-ink text-bg',
+                  tab === entry.id && 'bg-primary text-primary-foreground',
                 )}
                 contentClassName="flex items-center justify-center px-3"
               >
                 {entry.label}
-              </WipeButton>
+              </HoverButton>
             ))}
           </div>
 
@@ -131,7 +130,7 @@ function Metric({
         className={cn(
           'mt-1 truncate text-[24px] leading-8 tabular',
           text && 'tracking-[-0.5px]',
-          loading && value === '—' && 'text-muted',
+          loading && value === '—' && 'text-muted-foreground',
         )}
       >
         {value}
@@ -143,7 +142,6 @@ function Metric({
 
 /** The year at a glance: one square per day, shaded by how much happened. */
 function Heatmap({ days }: { days: UsageDay[] }) {
-  const oled = useIsOled()
   const max = Math.max(1, ...days.map((day) => day.messages))
   const columns = useMemo(() => {
     const firstDay = days[0]
@@ -167,7 +165,7 @@ function Heatmap({ days }: { days: UsageDay[] }) {
         <div className="flex items-center gap-1.5 text-[12px]">
           <span>少</span>
           {[0, 1, 2, 3, 4].map((level) => (
-            <span key={level} className={cn('size-3', heatClass(level, oled))} />
+            <span key={level} className={cn('size-3', heatClass(level))} />
           ))}
           <span>多</span>
         </div>
@@ -182,11 +180,7 @@ function Heatmap({ days }: { days: UsageDay[] }) {
             {week.map((day, row) => (
               <span
                 key={row}
-                className={cn(
-                  'size-3',
-                  oled ? '' : 'rounded-[2px]',
-                  day !== null && heatClass(level(day.messages, max), oled),
-                )}
+                className={cn('size-3 rounded-[2px]', day !== null && heatClass(level(day.messages, max)))}
                 title={
                   day === null ? undefined : `${day.date} · ${formatCount(day.messages)} 条消息`
                 }
@@ -205,21 +199,10 @@ function level(messages: number, max: number): number {
   return Math.max(1, Math.min(4, Math.ceil((Math.log1p(messages) / Math.log1p(max)) * 4)))
 }
 
-/**
- * The five steps of the heat map, drawn as dither density rather than five
- * shades of one colour. A cell with nothing at all would be invisible on both
- * the white and the black background, so "empty" is still a dot.
- */
-function heatClass(level: number, oled: boolean): string {
-  if (!oled) {
-    // The classic window has shades to spend: the same four steps in the accent
-    // colour, on a quiet empty cell.
-    return (
-      ['bg-surface-2', 'bg-accent/20', 'bg-accent/45', 'bg-accent/70', 'bg-accent'][level] ??
-      'bg-surface-2'
-    )
-  }
-  return ['dither-dot', 'dither-25', 'dither-50', 'dither-75', 'bg-ink'][level] ?? 'dither-dot'
+function heatClass(level: number): string {
+  return (
+    ['bg-muted', 'bg-primary/20', 'bg-primary/45', 'bg-primary/70', 'bg-primary'][level] ?? 'bg-muted'
+  )
 }
 
 /** Models, ranked by how much of the conversation they carried. */
@@ -259,7 +242,7 @@ function ModelTable({
             </span>
             <span className="h-2 mz-border">
               <span
-                className="block h-full bg-ink"
+                className="block h-full bg-primary"
                 style={{ width: `${Math.max(2, (model.messages / top) * 100)}%` }}
               />
             </span>

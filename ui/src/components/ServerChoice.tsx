@@ -27,7 +27,7 @@ export function ServerChoice({
       onClick={onClick}
       className={cn(
         'flex flex-col gap-1 p-3 text-left outline-none mz-border transition-colors',
-        selected ? 'bg-ink text-bg' : 'hover:bg-surface-2',
+        selected ? 'bg-primary text-primary-foreground' : 'hover:bg-muted',
       )}
     >
       <span className="flex w-full items-center justify-between">
@@ -37,12 +37,12 @@ export function ServerChoice({
       <span
         className={cn(
           'break-all font-mono text-[11px] leading-4',
-          selected ? 'text-bg/80' : 'text-muted',
+          selected ? 'text-primary-foreground/80' : 'text-muted-foreground',
         )}
       >
         {detail}
       </span>
-      <span className={cn('text-[11px] leading-4', selected ? 'text-bg/80' : 'text-muted')}>
+      <span className={cn('text-[11px] leading-4', selected ? 'text-primary-foreground/80' : 'text-muted-foreground')}>
         {hint}
       </span>
     </button>

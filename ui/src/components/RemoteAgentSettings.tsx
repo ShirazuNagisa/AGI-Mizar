@@ -22,7 +22,7 @@ import { cn, failureMessage } from '../lib/utils'
 import { desktopPlatform } from '../platform'
 import { exportText, shellAvailable } from '../shell'
 import { Button } from './ui/button'
-import { PanelGroup } from './ui/panel'
+import { PanelGroup } from './mizar/panel'
 import { Switch } from './ui/switch'
 
 export function RemoteAgentSettings({
@@ -156,7 +156,7 @@ export function RemoteAgentSettings({
 
   return (
     <div className="flex flex-col gap-4">
-      <p className="text-[12px] leading-6 text-muted">
+      <p className="text-[12px] leading-6 text-muted-foreground">
         Agent 互联让一个 Agent 把任务交给 DSH 子代理执行：可以在本机，也可以在另一台同账户的电脑上。
         在 Agent 中使用本功能提供的 skill（agi-mizar-remote）即可，支持 DSH、Claude Code 与 Codex。
         参考教程：
@@ -168,7 +168,7 @@ export function RemoteAgentSettings({
               url: 'https://dsh-mizar.shirazu-nagisa.com/docs/',
             })
           }
-          className="cursor-pointer break-all text-accent underline underline-offset-2 hover:opacity-80"
+          className="cursor-pointer break-all text-primary underline underline-offset-2 hover:opacity-80"
         >
           https://dsh-mizar.shirazu-nagisa.com/docs/
         </button>
@@ -178,10 +178,10 @@ export function RemoteAgentSettings({
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <h2 className="flex items-center gap-2 text-[12px] tracking-[1px]">
-              <span className="h-0.5 w-3 shrink-0 bg-ink" aria-hidden />
+              <span className="h-0.5 w-3 shrink-0 bg-primary" aria-hidden />
               依赖完整性
             </h2>
-            <p className="mt-1 text-[12px] leading-5 text-muted">
+            <p className="mt-1 text-[12px] leading-5 text-muted-foreground">
               检查 agi-remote 工具、各 Agent（DSH / Claude Code / Codex）里的 MCP 条目与 skill、账户和两条线路；能修的部分会一并修好。
             </p>
           </div>
@@ -205,7 +205,7 @@ export function RemoteAgentSettings({
       <PanelGroup title="派出的子代理">
         <div className="flex flex-col gap-3">
           {prefs === null ? (
-            <p className="text-[12px] text-muted">读取中…</p>
+            <p className="text-[12px] text-muted-foreground">读取中…</p>
           ) : (
             <>
               <Row
@@ -214,7 +214,7 @@ export function RemoteAgentSettings({
                 checked={prefs.autoArchive}
                 onChange={(autoArchive) => void save({ ...prefs, autoArchive })}
               />
-              <p className="text-[11px] leading-5 text-muted">
+              <p className="text-[11px] leading-5 text-muted-foreground">
                 开启时每个子代理任务是一次性的：任务结束即归档，之后不能再向该会话追加；需要多轮追加就把这里关掉。
                 归档只影响 DSH 的会话列表，不删除内容。
               </p>
@@ -227,7 +227,7 @@ export function RemoteAgentSettings({
 
       {prefs === null ? (
         <PanelGroup title="被远程使用（这台电脑）">
-          <p className="text-[12px] text-muted">{error === null ? '读取中…' : '没有读到这台电脑的设置'}</p>
+          <p className="text-[12px] text-muted-foreground">{error === null ? '读取中…' : '没有读到这台电脑的设置'}</p>
         </PanelGroup>
       ) : (
         <PanelGroup title="被远程使用（这台电脑）">
@@ -266,15 +266,15 @@ export function RemoteAgentSettings({
               onChange={(allowAllWorkspaces) => void save({ ...prefs, allowAllWorkspaces })}
             />
             {prefs.allowAllWorkspaces ? (
-              <p className="border-l-2 border-accent/50 pl-3 text-[11px] leading-5 text-muted">
+              <p className="border-l-2 border-primary/50 pl-3 text-[11px] leading-5 text-muted-foreground">
                 已开放全部工作区。委派机将直接看到本机 DSH 的现有工作区，不再使用下面的白名单。
               </p>
             ) : (
               <>
             <label className="flex flex-col gap-1.5">
-              <span className="text-[12px] text-fg">可远程使用的工作区</span>
+              <span className="text-[12px] text-foreground">可远程使用的工作区</span>
               <textarea
-                className="min-h-24 w-full resize-y border border-border bg-transparent px-2 py-1.5 font-mono text-[12px] text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+                className="min-h-24 w-full resize-y border border-border bg-transparent px-2 py-1.5 font-mono text-[12px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
                 value={workspaces}
                 spellCheck={false}
                 onChange={(event) => setWorkspaces(event.target.value)}
@@ -282,22 +282,22 @@ export function RemoteAgentSettings({
                   desktopPlatform() === 'macos' ? '/Users/you/project' : 'C:\\Users\\you\\project'
                 }
               />
-              <span className="text-[11px] text-muted">
+              <span className="text-[11px] text-muted-foreground">
                 一行一个绝对路径。远程 peer 只能在这些目录里创建会话。
               </span>
             </label>
               </>
             )}
             <label className="flex flex-col gap-1.5">
-              <span className="text-[12px] text-fg">拒绝的设备</span>
+              <span className="text-[12px] text-foreground">拒绝的设备</span>
               <textarea
-                className="min-h-16 w-full resize-y border border-border bg-transparent px-2 py-1.5 font-mono text-[12px] text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+                className="min-h-16 w-full resize-y border border-border bg-transparent px-2 py-1.5 font-mono text-[12px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
                 value={blocked}
                 spellCheck={false}
                 onChange={(event) => setBlocked(event.target.value)}
                 placeholder="device-id"
               />
-              <span className="text-[11px] text-muted">
+              <span className="text-[11px] text-muted-foreground">
                 一行一个 deviceId。即使 token 有效，LAN/WAN 连接也会被拒绝。
               </span>
             </label>
@@ -305,6 +305,7 @@ export function RemoteAgentSettings({
               <Button
                 size="sm"
                 disabled={busy !== null}
+                variant="outline"
                 onClick={() =>
                   void save({
                     ...prefs,
@@ -315,14 +316,14 @@ export function RemoteAgentSettings({
               >
                 {prefs.allowAllWorkspaces ? '保存拒绝列表' : '保存工作区与拒绝列表'}
               </Button>
-              {saved ? <span className="text-[11px] text-muted">已保存</span> : null}
+              {saved ? <span className="text-[11px] text-muted-foreground">已保存</span> : null}
             </div>
           </div>
         </PanelGroup>
       )}
 
       <div className="mz-border flex items-center justify-between gap-4 px-4 py-2.5">
-        <span className="text-[12px] leading-5 text-muted">
+        <span className="text-[12px] leading-5 text-muted-foreground">
           导出 Agent 互联的全部日志：审计记录、委派记录和当时的依赖状态，不含 prompt 与回复正文。
         </span>
         <Button
@@ -338,11 +339,11 @@ export function RemoteAgentSettings({
       </div>
 
       {exported === null ? null : (
-        <p className="selectable text-[11px] leading-5 text-muted">{exported}</p>
+        <p className="selectable text-[11px] leading-5 text-muted-foreground">{exported}</p>
       )}
 
       {error === null ? null : (
-        <p className="mz-border px-3 py-2 text-[11px] leading-5 text-fg">{error}</p>
+        <p className="mz-border px-3 py-2 text-[11px] leading-5 text-foreground">{error}</p>
       )}
     </div>
   )
@@ -359,7 +360,7 @@ function HealthReport({
   if (report === null) {
     return (
       <div className="mz-border px-4 py-3">
-        <p className="text-[12px] text-muted">
+        <p className="text-[12px] text-muted-foreground">
           {failed ? '没有读到依赖状态，点上面的按钮重试。' : '正在读取依赖…'}
         </p>
       </div>
@@ -368,8 +369,8 @@ function HealthReport({
   return (
     <div className="mz-border">
       <div className="flex items-center gap-2 px-4 py-2.5">
-        <span className={cn('size-2 shrink-0', report.ok ? 'bg-ink' : 'mz-border')} />
-        <span className="text-[12px] text-fg">{report.summary}</span>
+        <span className={cn('size-2 shrink-0', report.ok ? 'bg-primary' : 'mz-border')} />
+        <span className="text-[12px] text-foreground">{report.summary}</span>
       </div>
       <div className="mz-divide-t flex flex-col gap-1.5 px-4 py-2.5">
         {report.items.map((item) => (
@@ -378,32 +379,32 @@ function HealthReport({
               className={cn(
                 'mt-[7px] size-2 shrink-0',
                 item.status === 'ok'
-                  ? 'bg-ink'
+                  ? 'bg-primary'
                   : item.status === 'outdated'
-                    ? 'bg-ink dither-50'
+                    ? 'bg-warning/40'
                     : 'mz-border',
               )}
               aria-hidden
             />
             <span className="min-w-0">
-              <span className="text-fg">{item.label}</span>
-              <span className="text-muted"> · {item.detail}</span>
+              <span className="text-foreground">{item.label}</span>
+              <span className="text-muted-foreground"> · {item.detail}</span>
               {item.fix === null || item.status === 'ok' ? null : (
-                <span className="text-muted">（会：{item.fix}）</span>
+                <span className="text-muted-foreground">（会：{item.fix}）</span>
               )}
             </span>
           </div>
         ))}
       </div>
       {report.changed.length === 0 ? null : (
-        <div className="mz-divide-t flex flex-col gap-1 bg-ink px-4 py-2 text-[12px] leading-5 text-bg">
+        <div className="mz-divide-t flex flex-col gap-1 bg-primary px-4 py-2 text-[12px] leading-5 text-primary-foreground">
           {report.changed.map((line) => (
             <p key={line}>{line}</p>
           ))}
         </div>
       )}
       {report.error === null ? null : (
-        <p className="mz-divide-t bg-ink px-4 py-2 text-[12px] leading-5 text-bg">{report.error}</p>
+        <p className="mz-divide-t bg-primary px-4 py-2 text-[12px] leading-5 text-primary-foreground">{report.error}</p>
       )}
     </div>
   )
@@ -425,14 +426,14 @@ function Row({
   return (
     <div className="flex items-start justify-between gap-4">
       <div className="min-w-0">
-        <div className="text-[12px] text-fg">{label}</div>
-        <div className="text-[11px] text-muted">{hint}</div>
+        <div className="text-[12px] text-foreground">{label}</div>
+        <div className="text-[11px] text-muted-foreground">{hint}</div>
       </div>
       <Switch
         checked={checked}
         disabled={disabled}
         onCheckedChange={onChange}
-        label={label}
+        aria-label={label}
       />
     </div>
   )
@@ -606,12 +607,12 @@ function SelfHostedPairing({ kernel }: { kernel: Kernel }) {
     <>
       <PanelGroup title="本机的配对码">
         <div className="flex flex-col gap-2">
-          <p className="text-[11px] leading-5 text-muted">
+          <p className="text-[11px] leading-5 text-muted-foreground">
             在另一台电脑上打开「工具箱 → Agent 互联 → 配对另一台电脑」，选中这台电脑，再输入下面的码。
             码只能用一次。
           </p>
           <div className="flex flex-wrap items-center gap-3">
-            <span className="selectable font-mono text-[22px] leading-8 tracking-[3px] text-fg">
+            <span className="selectable font-mono text-[22px] leading-8 tracking-[3px] text-foreground">
               {pairing?.code ?? '—'}
             </span>
             <Button size="sm" variant="outline" onClick={() => void refreshCode()} disabled={codeBusy}>
@@ -620,9 +621,9 @@ function SelfHostedPairing({ kernel }: { kernel: Kernel }) {
             </Button>
           </div>
           {pairingError === null ? null : (
-            <p className="text-[11px] leading-5 text-muted">{pairingError}</p>
+            <p className="text-[11px] leading-5 text-muted-foreground">{pairingError}</p>
           )}
-          <p className="text-[11px] leading-5 text-muted">
+          <p className="text-[11px] leading-5 text-muted-foreground">
             {pairing === null
               ? '等待这台电脑的远程服务启动…'
               : pairing.uri.includes('u=')
@@ -636,8 +637,8 @@ function SelfHostedPairing({ kernel }: { kernel: Kernel }) {
         <div className="flex flex-col gap-3">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <div className="text-[12px] text-fg">服务器上在线的电脑</div>
-              <div className="text-[11px] text-muted">
+              <div className="text-[12px] text-foreground">服务器上在线的电脑</div>
+              <div className="text-[11px] text-muted-foreground">
                 只显示与当前自建服务器配对的电脑；列表来自服务器的在线目录。
               </div>
             </div>
@@ -654,13 +655,13 @@ function SelfHostedPairing({ kernel }: { kernel: Kernel }) {
           </div>
 
           {directory === null ? (
-            <p className="text-[12px] text-muted">正在读取服务器上的电脑…</p>
+            <p className="text-[12px] text-muted-foreground">正在读取服务器上的电脑…</p>
           ) : directory.error != null ? (
-            <p className="mz-border px-3 py-2 text-[12px] leading-5 text-fg">
+            <p className="mz-border px-3 py-2 text-[12px] leading-5 text-foreground">
               {directoryErrorCopy(directory.error.code)}
             </p>
           ) : directory.desktops.length === 0 ? (
-            <p className="text-[12px] leading-5 text-muted">
+            <p className="text-[12px] leading-5 text-muted-foreground">
               服务器上没有在线的电脑。确认另一台电脑已经连上同一台自建服务器，再刷新。
             </p>
           ) : (
@@ -674,7 +675,7 @@ function SelfHostedPairing({ kernel }: { kernel: Kernel }) {
                     onClick={() => setSelectedRoom(desktop.room)}
                     className={cn(
                       'flex items-center justify-between gap-3 border px-3 py-2 text-left text-[12px]',
-                      active ? 'border-ink bg-ink text-bg' : 'border-border text-fg hover:opacity-80',
+                      active ? 'border-primary bg-primary text-primary-foreground' : 'border-border text-foreground hover:opacity-80',
                     )}
                   >
                     <span className="min-w-0 truncate">{desktop.name}</span>
@@ -690,11 +691,11 @@ function SelfHostedPairing({ kernel }: { kernel: Kernel }) {
 
           <div className="flex flex-wrap items-end gap-2">
             <label className="flex flex-col gap-1">
-              <span className="text-[11px] text-muted">
+              <span className="text-[11px] text-muted-foreground">
                 {chosen === null ? '先在列表里选一台电脑' : `${chosen.name} 上显示的配对码`}
               </span>
               <input
-                className="h-7 w-44 border border-border bg-transparent px-2 font-mono text-[12px] tracking-[1px] text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+                className="h-7 w-44 border border-border bg-transparent px-2 font-mono text-[12px] tracking-[1px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
                 value={code}
                 spellCheck={false}
                 autoComplete="off"
@@ -704,6 +705,7 @@ function SelfHostedPairing({ kernel }: { kernel: Kernel }) {
             </label>
             <Button
               size="sm"
+              variant="outline"
               onClick={() => void pair()}
               disabled={pairingBusy || chosen === null || code.trim() === ''}
             >
@@ -713,10 +715,10 @@ function SelfHostedPairing({ kernel }: { kernel: Kernel }) {
           </div>
 
           {notice === null ? null : (
-            <p className="text-[11px] leading-5 text-muted">{notice}</p>
+            <p className="text-[11px] leading-5 text-muted-foreground">{notice}</p>
           )}
           {error === null ? null : (
-            <p className="mz-border px-3 py-2 text-[11px] leading-5 text-fg">{error}</p>
+            <p className="mz-border px-3 py-2 text-[11px] leading-5 text-foreground">{error}</p>
           )}
         </div>
       </PanelGroup>
@@ -724,11 +726,11 @@ function SelfHostedPairing({ kernel }: { kernel: Kernel }) {
       <PanelGroup title="已配对的电脑">
         <div className="flex flex-col gap-2">
           {peersError !== null ? (
-            <p className="text-[12px] leading-5 text-muted">{peersError}</p>
+            <p className="text-[12px] leading-5 text-muted-foreground">{peersError}</p>
           ) : peers === null ? (
-            <p className="text-[12px] text-muted">正在读取…</p>
+            <p className="text-[12px] text-muted-foreground">正在读取…</p>
           ) : peers.length === 0 ? (
-            <p className="text-[12px] leading-5 text-muted">
+            <p className="text-[12px] leading-5 text-muted-foreground">
               还没有配对。配对之后，这里的电脑就可以通过 Agent 互联接受任务。
             </p>
           ) : (
@@ -738,8 +740,8 @@ function SelfHostedPairing({ kernel }: { kernel: Kernel }) {
                 className="flex items-center justify-between gap-3 border border-border px-3 py-2"
               >
                 <div className="min-w-0">
-                  <div className="truncate text-[12px] text-fg">{peer.name}</div>
-                  <div className="truncate text-[11px] text-muted">{peer.origin}</div>
+                  <div className="truncate text-[12px] text-foreground">{peer.name}</div>
+                  <div className="truncate text-[11px] text-muted-foreground">{peer.origin}</div>
                 </div>
                 <Button
                   size="sm"
@@ -754,7 +756,7 @@ function SelfHostedPairing({ kernel }: { kernel: Kernel }) {
               </div>
             ))
           )}
-          <p className="text-[11px] leading-5 text-muted">
+          <p className="text-[11px] leading-5 text-muted-foreground">
             移除只删除本机的配对记录，不会撤销对方电脑上已经发出的令牌；要彻底撤销，请在对方电脑的「已被远程使用」设备列表里移除这台电脑。
           </p>
         </div>

@@ -437,14 +437,9 @@ fn tray_anchor(app: &AppHandle) -> Option<(i32, i32)> {
     ))
 }
 
-/// Bring the window up on its settings page, from the tray or the tray panel.
+/// Open the settings window, from the tray or the tray panel.
 pub fn show_settings(app: &AppHandle) {
-    show_window(app);
-    if let Some(window) = app.get_webview_window(WINDOW) {
-        let _ = window.eval(
-            "window.dispatchEvent(new CustomEvent('mizar:navigate', { detail: 'settings' }))",
-        );
-    }
+    let _ = crate::settings_window::open(app, None);
 }
 
 /// Bring the window back, from the tray or from a second launch.

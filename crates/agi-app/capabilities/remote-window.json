@@ -10,6 +10,7 @@
   "local": false,
   "windows": [
     "main",
+    "settings",
     "tray-panel",
     "computer-use-hud"
   ],
@@ -24,6 +25,7 @@
     "allow-app-export-text",
     "allow-tray-panel-resize",
     "allow-tray-panel-open-settings",
+    "allow-settings-window-open",
     "allow-computer-use-dsh-status",
     "allow-computer-use-dsh-configure",
     "allow-computer-use-session-approval-get",
@@ -35,6 +37,7 @@
     "allow-computer-use-control-stop",
     "allow-computer-use-control-audit-tail",
     "core:window:allow-start-dragging",
+    "core:window:allow-set-theme",
     "allow-computer-use-hud-show",
     "allow-computer-use-hud-hide",
     "allow-computer-use-hud-toggle",

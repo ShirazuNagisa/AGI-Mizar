@@ -1,26 +1,35 @@
 import type { EngineId } from './api'
 
-/** Which page the content area is showing. */
+/** GUI and CLI are different surfaces of the same engine. */
+export type AgentSurface = 'gui' | 'cli'
+
+/** Which page the content area is showing. Settings and login live in the settings window. */
 export type Page =
   | { kind: 'home' }
-  | { kind: 'agent'; tab: AgentTabId }
-  | { kind: 'login' }
-  | { kind: 'settings' }
-  /** The list of built-in tools and their switches. */
+  | { kind: 'agent'; engine: EngineId; surface: AgentSurface | null }
   | { kind: 'toolbox' }
   /** One tool's own settings surface; `id` is the tool id on the wire. */
   | { kind: 'tool'; id: string }
 
-/** GUI and CLI are different surfaces of the same engine. */
-export type AgentSurface = 'gui' | 'cli'
+/**
+ * The surfaces an engine's page can switch between; `null` when it has one.
+ *
+ * GUI is listed first because the segmented control shows it on the left, and
+ * it is also the surface a first visit opens. A later visit opens whatever
+ * the person last had open.
+ */
+export const ENGINE_SURFACES: Record<EngineId, AgentSurface[] | null> = {
+  dsh: null,
+  claude: ['gui', 'cli'],
+  codex: ['gui', 'cli'],
+}
 
 /**
- * One row in the sidebar.
+ * One row in the sidebar the previous window used, and the shape the session
+ * filter still reads.
  *
- * The backend still has three engines. The window shows five destinations
- * because Claude and Codex each have a GUI transcript surface and a CLI one,
- * and a single page that mixes both makes "can I send here?" depend on which
- * row happens to be on top.
+ * The backend still has three engines. Claude and Codex each have a GUI
+ * transcript surface and a CLI one.
  */
 export interface AgentTab {
   id: string
@@ -42,6 +51,12 @@ export type AgentTabId = (typeof AGENT_TABS)[number]['id']
 /** The tab a page id names. The id is the source of truth on the wire. */
 export function agentTab(id: string): AgentTab {
   return AGENT_TABS.find((tab) => tab.id === id) ?? AGENT_TABS[0]!
+}
+
+/** The tab shape the session filter reads, for one engine and surface. */
+export function agentTabOf(engine: EngineId, surface: AgentSurface | null): AgentTab {
+  const name = AGENTS.find((agent) => agent.engine === engine)?.name ?? engine
+  return { id: surface ? `${engine}-${surface}` : engine, engine, surface, name }
 }
 
 /**
@@ -74,7 +89,9 @@ export const AGENTS: { engine: EngineId; name: string }[] = [
 /** Whether two pages point at the same place. */
 export function samePage(a: Page, b: Page): boolean {
   if (a.kind !== b.kind) return false
-  if (a.kind === 'agent' && b.kind === 'agent') return a.tab === b.tab
+  if (a.kind === 'agent' && b.kind === 'agent') {
+    return a.engine === b.engine && a.surface === b.surface
+  }
   if (a.kind === 'tool' && b.kind === 'tool') return a.id === b.id
   return true
 }

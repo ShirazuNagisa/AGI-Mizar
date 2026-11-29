@@ -31,7 +31,7 @@ export function Toolbar({ title, badge, leading, children }: ToolbarProps) {
       className={'flex h-12 shrink-0 items-center gap-2 mz-divide-b px-6' + reserved}
     >
       {leading}
-      <span className="size-2 shrink-0 bg-ink" aria-hidden />
+      <span className="size-2 shrink-0 bg-primary" aria-hidden />
       <h1 className="text-[12px] tracking-[1px]">{title}</h1>
       {badge}
       <div className="flex-1" />

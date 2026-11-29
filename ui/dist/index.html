@@ -13,7 +13,9 @@
         var query = new URLSearchParams(location.search)
         var choice = query.get('theme')
         var systemDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-        var dark = choice === 'dark' || (choice !== 'light' && systemDark)
+        var preference = choice === 'light' ? 'light' : choice === 'dark' || choice === 'oled' ? 'dark' : 'system'
+        var dark = preference === 'dark' || (preference === 'system' && systemDark)
+        document.documentElement.dataset.theme = preference
         document.documentElement.classList.toggle('dark', dark)
         document.documentElement.style.colorScheme = dark ? 'dark' : 'light'
 
@@ -31,10 +33,16 @@
               : 'linux'
         }
         document.documentElement.dataset.platform = platform
+
+        // The shell names the material behind the sidebar (`vibrancy`, `mica`
+        // or `none`); only then may the page leave its background transparent.
+        var material = query.get('material')
+        document.documentElement.dataset.material =
+          material === 'vibrancy' || material === 'mica' ? material : 'none'
       })()
     </script>
-    <script type="module" crossorigin src="/assets/index-BU6Gt4lq.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-B9Bh8yu0.css">
+    <script type="module" crossorigin src="/assets/index-DLnffRzc.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-C0GLnt0M.css">
   </head>
   <body>
     <div id="root"></div>

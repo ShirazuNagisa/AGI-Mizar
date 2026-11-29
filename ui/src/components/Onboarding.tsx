@@ -24,7 +24,6 @@ import { Progress } from './ui/progress'
 import { CheckIcon, ENGINE_MARKS, RingMark, Spinner } from '../icons'
 import { DshPluginHint } from './DshPluginHint'
 import { ServerChoice } from './ServerChoice'
-import { useIsOled } from '../lib/oled'
 import { ShellSettingsList } from './ShellSettingsList'
 import { WindowControls } from './WindowControls'
 import { WindowResizeHandles } from './WindowResizeHandles'
@@ -312,7 +311,7 @@ export function Onboarding({
           : true
 
   return (
-    <div className="flex h-full w-full flex-col bg-bg text-fg">
+    <div className="flex h-full w-full flex-col bg-background text-foreground">
       {/* The window draws its own chrome on macOS and Windows: this first row
           is the drag strip. macOS overlays its traffic lights here; Windows
           paints its window buttons in the top-right corner instead. Linux
@@ -332,12 +331,12 @@ export function Onboarding({
                 key={id}
                 className={cn(
                   'h-2 flex-1 mz-border',
-                  index <= place ? 'bg-ink' : 'bg-transparent',
+                  index <= place ? 'bg-primary' : 'bg-transparent',
                 )}
               />
             ))}
           </div>
-          <p className="mt-2.5 text-[12px] text-muted">
+          <p className="mt-2.5 text-[12px] text-muted-foreground">
             第 {place + 1} 步 / 共 {visible.length} 步 · {STEP_TITLES[step] ?? ''}
           </p>
 
@@ -411,7 +410,7 @@ export function Onboarding({
           </div>
 
           {error === null ? null : (
-            <p className="mt-4 text-[12px] leading-5 bg-ink px-1.5 text-bg">{error}</p>
+            <p className="mt-4 text-[12px] leading-5 bg-primary px-1.5 text-primary-foreground">{error}</p>
           )}
 
           <footer className="mt-8 flex shrink-0 items-center gap-2 mz-divide-t pt-4">
@@ -420,15 +419,15 @@ export function Onboarding({
             </Button>
             <div className="flex-1" />
             {step === 'server' && server.mode === 'selfHosted' && !serverVerified ? (
-              <span className="text-[12px] text-muted">验证连通性后才能继续</span>
+              <span className="text-[12px] text-muted-foreground">验证连通性后才能继续</span>
             ) : null}
             {step === 'login' && account === null ? (
-              <span className="text-[12px] text-muted">登录后才能继续</span>
+              <span className="text-[12px] text-muted-foreground">登录后才能继续</span>
             ) : null}
             {step === 'choose' && selected.size === 0 ? (
-              <span className="text-[12px] text-muted">至少选一个 Agent</span>
+              <span className="text-[12px] text-muted-foreground">至少选一个 Agent</span>
             ) : null}
-            <Button variant="primary" size="lg" onClick={forward} disabled={!canAdvance || busy}>
+            <Button variant="default" size="lg" onClick={forward} disabled={!canAdvance || busy}>
               {busy ? <Spinner /> : null}
               {step === 'finish' ? '开始使用' : '下一步'}
             </Button>
@@ -476,7 +475,7 @@ function ServerStep({
   return (
     <section>
       <h2 className="text-[24px] leading-8">连接服务器</h2>
-      <p className="mt-1.5 text-[12px] leading-5 text-muted">
+      <p className="mt-1.5 text-[12px] leading-5 text-muted-foreground">
         手机通过一台服务器找到这台电脑。用官方服务器不用设置；有自己的 relay 就选自建，填域名和 PIN。
       </p>
 
@@ -499,15 +498,15 @@ function ServerStep({
 
       {mode === 'official' ? (
         <div className="mt-4 mz-border px-4 py-3">
-          <div className="text-[12px] text-fg">官方服务器</div>
-          <p className="mt-0.5 text-[12px] leading-5 text-muted">
+          <div className="text-[12px] text-foreground">官方服务器</div>
+          <p className="mt-0.5 text-[12px] leading-5 text-muted-foreground">
             手机与这台电脑登录同一个账户后就能互相找到；下一步是登录。
           </p>
         </div>
       ) : (
         <div className="mt-4 mz-border">
           <div className="flex flex-col gap-2 px-4 py-3">
-            <label className="text-[12px] text-muted" htmlFor="onboarding-origin">
+            <label className="text-[12px] text-muted-foreground" htmlFor="onboarding-origin">
               服务器域名
             </label>
             <input
@@ -518,12 +517,12 @@ function ServerStep({
               autoCapitalize="off"
               autoComplete="off"
               spellCheck={false}
-              className="h-9 mz-border bg-transparent px-3 font-mono text-[12px] text-fg outline-none"
+              className="h-9 mz-border bg-transparent px-3 font-mono text-[12px] text-foreground outline-none"
             />
-            <p className="-mt-0.5 text-[11px] leading-4 text-muted">
+            <p className="-mt-0.5 text-[11px] leading-4 text-muted-foreground">
               只填域名或 https://域名；必须使用 https，不能带路径。
             </p>
-            <label className="mt-2 text-[12px] text-muted" htmlFor="onboarding-pin">
+            <label className="mt-2 text-[12px] text-muted-foreground" htmlFor="onboarding-pin">
               服务器 PIN
             </label>
             <input
@@ -533,7 +532,7 @@ function ServerStep({
               onChange={(event) => onPin(event.target.value)}
               autoComplete="off"
               placeholder={hasPin ? '已保存 PIN，留空保持不变' : '服务器没有 PIN 可以留空'}
-              className="h-9 mz-border bg-transparent px-3 font-mono text-[12px] tracking-wider text-fg outline-none"
+              className="h-9 mz-border bg-transparent px-3 font-mono text-[12px] tracking-wider text-foreground outline-none"
             />
           </div>
           <div className="mz-divide-t flex items-center justify-between gap-4 px-4 py-2.5">
@@ -552,7 +551,7 @@ function ServerStep({
               error={probeError}
             />
           </div>
-          <p className="mz-divide-t px-4 py-2 text-[12px] leading-5 text-muted">
+          <p className="mz-divide-t px-4 py-2 text-[12px] leading-5 text-muted-foreground">
             自建服务器：无需登录，也不会启用账户、订阅和匿名数据共享。
           </p>
         </div>
@@ -573,28 +572,28 @@ function ProbeStatus({
 }) {
   if (probing) {
     return (
-      <span className="flex items-center gap-1.5 text-[12px] text-muted">
+      <span className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
         <Spinner size={12} />
         正在验证…
       </span>
     )
   }
   if (error !== null) {
-    return <span className="text-right text-[12px] leading-5 bg-ink px-1.5 text-bg">{error}</span>
+    return <span className="text-right text-[12px] leading-5 bg-primary px-1.5 text-primary-foreground">{error}</span>
   }
   if (probe === null) {
-    return <span className="text-right text-[12px] leading-5 text-muted">先验证再继续</span>
+    return <span className="text-right text-[12px] leading-5 text-muted-foreground">先验证再继续</span>
   }
   if (probe.ok) {
     return (
-      <span className="flex items-start justify-end gap-1.5 text-right text-[12px] leading-5 text-fg">
+      <span className="flex items-start justify-end gap-1.5 text-right text-[12px] leading-5 text-foreground">
         <CheckIcon size={14} />
         <span>{probeSuccessCopy(probe)}</span>
       </span>
     )
   }
   return (
-    <span className="text-right text-[12px] leading-5 bg-ink px-1.5 text-bg">
+    <span className="text-right text-[12px] leading-5 bg-primary px-1.5 text-primary-foreground">
       {probeFailureCopy(probe)}
     </span>
   )
@@ -604,12 +603,12 @@ function WelcomeStep() {
   return (
     <section>
       <RingMark size={48} />
-      <h1 className="mt-5 text-[24px] font-semibold tracking-tight text-fg">欢迎使用 AGI Mizar</h1>
-      <p className="mt-3 text-[12px] leading-6 text-muted">
+      <h1 className="mt-5 text-[24px] font-semibold tracking-tight text-foreground">欢迎使用 AGI Mizar</h1>
+      <p className="mt-3 text-[12px] leading-6 text-muted-foreground">
         这是一台电脑端宿主：它把本机的 agent 交给你的手机。用官方服务器时，手机端 DSH Mizar
         登录同一个账户就能看到并操控这台电脑；也可以把它接到你自己的 relay 上。
       </p>
-      <p className="mt-2 text-[12px] leading-6 text-muted">
+      <p className="mt-2 text-[12px] leading-6 text-muted-foreground">
         接下来先选服务器，再决定用哪些 Agent、准备模型，最后决定这台电脑以后怎么启动。
         已经保存的账户、已安装的 Agent 和模型都会原样带过来。
       </p>
@@ -677,14 +676,14 @@ function LoginStep({
   return (
     <section>
       <h2 className="text-[24px] leading-8">登录账户</h2>
-      <p className="mt-1.5 text-[12px] leading-5 text-muted">
+      <p className="mt-1.5 text-[12px] leading-5 text-muted-foreground">
         手机端与这台电脑登录同一个账户，就能互相找到。这里没有配对码这一步。
       </p>
 
       {account === null ? (
         <form className="mt-4" onSubmit={submit}>
           <div className="flex flex-col gap-2">
-            <label className="text-[12px] text-muted" htmlFor="onboarding-identifier">
+            <label className="text-[12px] text-muted-foreground" htmlFor="onboarding-identifier">
               邮箱或用户名
             </label>
             <input
@@ -694,9 +693,9 @@ function LoginStep({
               autoComplete="username"
               autoCapitalize="off"
               spellCheck={false}
-              className="h-9 mz-border bg-transparent px-3 text-[12px] text-fg outline-none"
+              className="h-9 mz-border bg-transparent px-3 text-[12px] text-foreground outline-none"
             />
-            <label className="mt-2 text-[12px] text-muted" htmlFor="onboarding-password">
+            <label className="mt-2 text-[12px] text-muted-foreground" htmlFor="onboarding-password">
               密码
             </label>
             <input
@@ -705,32 +704,32 @@ function LoginStep({
               value={password}
               onChange={(event) => setPassword(event.target.value)}
               autoComplete="current-password"
-              className="h-9 mz-border bg-transparent px-3 text-[12px] text-fg outline-none"
+              className="h-9 mz-border bg-transparent px-3 text-[12px] text-foreground outline-none"
             />
           </div>
 
           <div className="mt-4 flex items-center gap-3">
             <Button
               type="submit"
-              variant="primary"
+              variant="default"
               disabled={busy || identifier.trim() === '' || password === ''}
             >
               {busy ? <Spinner /> : null}
               登录
             </Button>
-            <span className="text-[12px] text-muted">
+            <span className="text-[12px] text-muted-foreground">
               服务器连接：{serverConnected ? '已连接' : '未连接'}
             </span>
           </div>
 
           {error === null ? null : (
-            <p className="mt-3 text-[12px] leading-5 bg-ink px-1.5 text-bg">{error}</p>
+            <p className="mt-3 text-[12px] leading-5 bg-primary px-1.5 text-primary-foreground">{error}</p>
           )}
 
-          <div className="my-4 flex items-center gap-3 text-[12px] text-muted">
-            <span className="h-px flex-1 bg-ink" />
+          <div className="my-4 flex items-center gap-3 text-[12px] text-muted-foreground">
+            <span className="h-px flex-1 bg-primary" />
             或
-            <span className="h-px flex-1 bg-ink" />
+            <span className="h-px flex-1 bg-primary" />
           </div>
 
           <div className="flex flex-col gap-2">
@@ -758,7 +757,7 @@ function LoginStep({
 
           {codeStarted === null ? null : (
             <div className="mt-3 mz-border p-4">
-              <p className="text-[12px] leading-5 text-muted">
+              <p className="text-[12px] leading-5 text-muted-foreground">
                 浏览器里完成 {codeStarted === 'apple' ? 'Apple' : 'GitHub'} 授权后，页面会给出一个
                 <code>MZ-XXXX-XXXX</code> 代码，粘贴到这里完成登录。
               </p>
@@ -768,10 +767,10 @@ function LoginStep({
                   onChange={(event) => setHandoff(event.target.value.toUpperCase())}
                   placeholder="MZ-XXXX-XXXX"
                   spellCheck={false}
-                  className="h-9 flex-1 mz-border bg-transparent px-3 font-mono text-[12px] tracking-wider text-fg outline-none"
+                  className="h-9 flex-1 mz-border bg-transparent px-3 font-mono text-[12px] tracking-wider text-foreground outline-none"
                 />
                 <Button
-                  variant="primary"
+                  variant="default"
                   disabled={busy || handoff.trim().length < 5}
                   onClick={() =>
                     void (codeStarted === 'apple'
@@ -787,27 +786,27 @@ function LoginStep({
         </form>
       ) : (
         <div className="mt-4 mz-border px-4 py-3">
-          <div className="flex items-center gap-2 text-[12px] text-fg">
+          <div className="flex items-center gap-2 text-[12px] text-foreground">
             <CheckIcon size={14} />
             已登录为 {account.username}
           </div>
-          <p className="mt-1 text-[12px] leading-5 text-muted">
+          <p className="mt-1 text-[12px] leading-5 text-muted-foreground">
             手机端用同一个账户登录后，就能在这台电脑的会话里远程操作。也可以直接点下一步。
           </p>
         </div>
       )}
 
       <div className="mt-5 mz-border px-4 py-3">
-        <div className="text-[12px] text-fg">下载手机端 DSH Mizar 配合使用</div>
-        <p className="mt-0.5 text-[12px] leading-5 text-muted">
+        <div className="text-[12px] text-foreground">下载手机端 DSH Mizar 配合使用</div>
+        <p className="mt-0.5 text-[12px] leading-5 text-muted-foreground">
           手机与这台电脑登录同一个账户后，就能查看并操控这里的会话。iOS 通过 TestFlight
           分发，Android 直接安装 APK。
         </p>
         <div className="mt-3 flex flex-col gap-3">
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">
-              <div className="text-[12px] text-fg">iPhone / iPad</div>
-              <p className="mt-0.5 selectable break-all font-mono text-[11px] leading-4 text-muted">
+              <div className="text-[12px] text-foreground">iPhone / iPad</div>
+              <p className="mt-0.5 selectable break-all font-mono text-[11px] leading-4 text-muted-foreground">
                 {MOBILE_APP_TESTFLIGHT}
               </p>
             </div>
@@ -824,8 +823,8 @@ function LoginStep({
           </div>
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">
-              <div className="text-[12px] text-fg">Android</div>
-              <p className="mt-0.5 selectable break-all font-mono text-[11px] leading-4 text-muted">
+              <div className="text-[12px] text-foreground">Android</div>
+              <p className="mt-0.5 selectable break-all font-mono text-[11px] leading-4 text-muted-foreground">
                 {MOBILE_APP_ANDROID}
               </p>
             </div>
@@ -852,8 +851,8 @@ function LoginStep({
           {quitting ? <Spinner /> : null}
           退出应用
         </Button>
-        {shellAvailable() ? null : <span className="text-[12px] text-muted">仅桌面窗口可用</span>}
-        {quitError === null ? null : <span className="text-[12px] bg-ink px-1.5 text-bg">{quitError}</span>}
+        {shellAvailable() ? null : <span className="text-[12px] text-muted-foreground">仅桌面窗口可用</span>}
+        {quitError === null ? null : <span className="text-[12px] bg-primary px-1.5 text-primary-foreground">{quitError}</span>}
       </div>
     </section>
   )
@@ -869,7 +868,6 @@ interface AgentStepProps {
 
 /** Which agents this computer can actually reach, and the install for the rest. */
 function AgentStep({ kernel, engines, selected, onToggle, onRefreshState }: AgentStepProps) {
-  const oled = useIsOled()
   const [rescanning, setRescanning] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -896,7 +894,7 @@ function AgentStep({ kernel, engines, selected, onToggle, onRefreshState }: Agen
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           <h2 className="text-[24px] leading-8">选择要使用的 Agent</h2>
-          <p className="mt-1.5 text-[12px] leading-5 text-muted">
+          <p className="mt-1.5 text-[12px] leading-5 text-muted-foreground">
             只列出本机已经安装的。没装的可以先跳过，装好之后在对应的 Agent 页面一键配置。
           </p>
         </div>
@@ -926,22 +924,12 @@ function AgentStep({ kernel, engines, selected, onToggle, onRefreshState }: Agen
               disabled={!available}
               onClick={() => onToggle(engine)}
               className={cn(
-                'flex flex-col gap-2 border p-3 text-left outline-none',
-                // The one-bit card is an outline that thickens on hover and goes
-                // dashed when the agent is not installed. The classic card is a
-                // surface that lifts instead — there is a border width to spare.
-                oled ? 'rounded-none' : 'rounded-xl transition-colors',
+                'flex flex-col gap-2 rounded-xl border p-3 text-left outline-none transition-colors',
                 available
                   ? chosen
-                    ? oled
-                      ? 'border-ink bg-ink text-bg'
-                      : 'border-accent bg-accent/10 text-fg ring-1 ring-accent'
-                    : oled
-                      ? 'border-ink hover:border-2'
-                      : 'border-border bg-surface hover:bg-surface-2'
-                  : oled
-                    ? 'cursor-not-allowed border-dashed border-ink'
-                    : 'cursor-not-allowed border-dashed border-border bg-surface-2/50 opacity-60',
+                    ? 'border-primary bg-primary/10 text-foreground ring-1 ring-ring'
+                    : 'border-border bg-card hover:bg-muted'
+                  : 'cursor-not-allowed border-dashed border-border bg-muted/50 opacity-60',
               )}
             >
               <span className="flex w-full items-center justify-between">
@@ -966,14 +954,14 @@ function AgentStep({ kernel, engines, selected, onToggle, onRefreshState }: Agen
       {missing.length === 0 ? null : (
         <div className="mt-4 flex flex-col gap-1">
           {missing.map(({ engine, name }) => (
-            <p key={engine} className="text-[12px] leading-5 text-muted">
+            <p key={engine} className="text-[12px] leading-5 text-muted-foreground">
               {name}：{ENGINE_INSTALL_HINTS[engine]}
             </p>
           ))}
         </div>
       )}
 
-      {error === null ? null : <p className="mt-3 text-[12px] bg-ink px-1.5 text-bg">{error}</p>}
+      {error === null ? null : <p className="mt-3 text-[12px] bg-primary px-1.5 text-primary-foreground">{error}</p>}
     </section>
   )
 }
@@ -1057,40 +1045,40 @@ function ModelStep({ kernel, model, onLater }: ModelStepProps) {
   return (
     <section>
       <h2 className="text-[24px] leading-8">准备模型</h2>
-      <p className="mt-1.5 text-[12px] leading-5 text-muted">
+      <p className="mt-1.5 text-[12px] leading-5 text-muted-foreground">
         Mizarllm 是判断「这一轮做完没有」的本地模型，由这台电脑运行，约 1 GB，只需要下载一次。
       </p>
 
       <div className="mt-4 divide-y divide-ink mz-border">
         <div className="flex items-center justify-between gap-4 px-4 py-2.5 text-[12px]">
-          <span className="shrink-0 text-muted">当前版本</span>
-          <span className="selectable truncate text-fg">
+          <span className="shrink-0 text-muted-foreground">当前版本</span>
+          <span className="selectable truncate text-foreground">
             {active === null ? '未下载' : formatModelVersion(active.version)}
           </span>
         </div>
         <div className="flex items-center justify-between gap-4 px-4 py-2.5 text-[12px]">
-          <span className="shrink-0 text-muted">最新版本</span>
-          <span className="selectable truncate text-fg">
+          <span className="shrink-0 text-muted-foreground">最新版本</span>
+          <span className="selectable truncate text-foreground">
             {checking ? '读取中…' : latest === null ? '未知' : formatModelVersion(latest.version)}
           </span>
         </div>
 
         <div className="px-4 py-3">
           {checking ? (
-            <span className="flex items-center gap-1.5 text-[12px] text-muted">
+            <span className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
               <Spinner size={12} />
               正在检查模型版本…
             </span>
           ) : error !== null ? (
             <div className="flex items-center justify-between gap-4">
-              <span className="text-[12px] leading-5 bg-ink px-1.5 text-bg">{error}</span>
+              <span className="text-[12px] leading-5 bg-primary px-1.5 text-primary-foreground">{error}</span>
               <Button size="sm" variant="outline" onClick={() => void recheck()}>
                 重试
               </Button>
             </div>
           ) : check !== null && check.error !== null ? (
             <div className="flex items-center justify-between gap-4">
-              <span className="text-[12px] leading-5 bg-ink px-1.5 text-bg">{check.error}</span>
+              <span className="text-[12px] leading-5 bg-primary px-1.5 text-primary-foreground">{check.error}</span>
               <Button size="sm" variant="outline" onClick={() => void recheck()}>
                 重试
               </Button>
@@ -1098,24 +1086,24 @@ function ModelStep({ kernel, model, onLater }: ModelStepProps) {
           ) : ready ? (
             <div className="flex items-center gap-2">
               <CheckIcon size={14} />
-              <span className="text-[12px] text-fg">已就绪，无需下载</span>
+              <span className="text-[12px] text-foreground">已就绪，无需下载</span>
             </div>
           ) : latest === null ? (
             <div className="flex items-center justify-between gap-4">
-              <span className="text-[12px] leading-5 text-muted">没有取到最新版本。</span>
+              <span className="text-[12px] leading-5 text-muted-foreground">没有取到最新版本。</span>
               <Button size="sm" variant="outline" onClick={() => void recheck()}>
                 重试
               </Button>
             </div>
           ) : (
             <div className="flex items-center justify-between gap-4">
-              <span className="text-[12px] leading-5 text-fg">
+              <span className="text-[12px] leading-5 text-foreground">
                 可下载 {formatModelVersion(latest.version)}
-                <span className="text-muted"> · {formatGigabytes(latest.size_bytes)}</span>
+                <span className="text-muted-foreground"> · {formatGigabytes(latest.size_bytes)}</span>
               </span>
               <Button
                 size="sm"
-                variant="primary"
+                variant="default"
                 onClick={() => void startDownload(latest.version)}
                 disabled={busy !== null}
               >
@@ -1129,17 +1117,17 @@ function ModelStep({ kernel, model, onLater }: ModelStepProps) {
         {download === null ? null : (
           <div className="px-4 py-3">
             <div className="flex items-center justify-between gap-4 text-[12px]">
-              <span className="text-fg">
+              <span className="text-foreground">
                 {download.state === 'verifying'
                   ? `正在校验 ${download.version}`
                   : download.state === 'failed'
                     ? `下载失败 ${download.version}`
                     : `正在下载 ${download.version}`}
               </span>
-              <span className="tabular shrink-0 text-muted">{percent}%</span>
+              <span className="tabular shrink-0 text-muted-foreground">{percent}%</span>
             </div>
-            <Progress className="mt-2" value={percent} label={`下载模型 ${download.version}`} />
-            <div className="mt-1.5 flex items-center justify-between gap-4 text-[12px] text-muted">
+            <Progress className="mt-2" value={percent} aria-label={`下载模型 ${download.version}`} />
+            <div className="mt-1.5 flex items-center justify-between gap-4 text-[12px] text-muted-foreground">
               <span className="tabular">
                 {formatGigabytes(download.done)} / {formatGigabytes(download.total)}
               </span>
@@ -1165,7 +1153,7 @@ function ModelStep({ kernel, model, onLater }: ModelStepProps) {
               )}
             </div>
             {moving.length === 0 || download.state === 'failed' ? null : (
-              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-muted">
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-muted-foreground">
                 {moving.map((part) => (
                   <span key={part} className="tabular">
                     {part}
@@ -1174,7 +1162,7 @@ function ModelStep({ kernel, model, onLater }: ModelStepProps) {
               </div>
             )}
             {download.error === null ? null : (
-              <p className="mt-1.5 text-[12px] leading-5 bg-ink px-1.5 text-bg">{download.error}</p>
+              <p className="mt-1.5 text-[12px] leading-5 bg-primary px-1.5 text-primary-foreground">{download.error}</p>
             )}
           </div>
         )}
@@ -1184,7 +1172,7 @@ function ModelStep({ kernel, model, onLater }: ModelStepProps) {
         <Button variant="ghost" size="sm" onClick={onLater}>
           稍后再下载
         </Button>
-        <span className="text-[12px] leading-5 text-muted">
+        <span className="text-[12px] leading-5 text-muted-foreground">
           之后可以在「设置 → 模型」里下载。
         </span>
       </div>
@@ -1219,20 +1207,20 @@ function ToolboxStep({ platform }: { platform: DesktopPlatform }) {
   return (
     <section>
       <h2 className="text-[24px] leading-8">工具箱</h2>
-      <p className="mt-1.5 text-[12px] leading-5 text-muted">
+      <p className="mt-1.5 text-[12px] leading-5 text-muted-foreground">
         这个应用把能力做成可以单独开关的工具。进入应用后打开左侧栏的「工具箱」：每个工具一行，
         右边的开关决定用不用它，箭头进入它的设置页。设置页里也有同样的入口。
       </p>
       <div className="mt-4 flex flex-col gap-2">
         {tools.map((tool) => (
           <div key={tool.name} className="mz-border px-4 py-3">
-            <div className="text-[12px] text-fg">{tool.name}</div>
-            <p className="mt-0.5 text-[12px] leading-5 text-muted">{tool.summary}</p>
-            <p className="mt-1 text-[11px] leading-5 text-muted">{tool.detail}</p>
+            <div className="text-[12px] text-foreground">{tool.name}</div>
+            <p className="mt-0.5 text-[12px] leading-5 text-muted-foreground">{tool.summary}</p>
+            <p className="mt-1 text-[11px] leading-5 text-muted-foreground">{tool.detail}</p>
           </div>
         ))}
       </div>
-      <p className="mt-3 text-[11px] leading-5 text-muted">
+      <p className="mt-3 text-[11px] leading-5 text-muted-foreground">
         现在不用选。工具默认是关的，进入应用后随时可以打开或关掉，也可以在这里的设置页里改。
       </p>
     </section>
@@ -1250,7 +1238,7 @@ function PreferenceStep({
   return (
     <section>
       <h2 className="text-[24px] leading-8">这台电脑怎么启动</h2>
-      <p className="mt-1.5 text-[12px] leading-5 text-muted">
+      <p className="mt-1.5 text-[12px] leading-5 text-muted-foreground">
         默认只显示{platform === 'macos' ? '程序坞' : '任务栏'}图标，另外两项是关的；
         随时可以在「设置 → 启动与窗口」里改，改动立即生效。
       </p>
@@ -1281,7 +1269,7 @@ function SharingStep({
   return (
     <section>
       <h2 className="text-[24px] leading-8">共享会话数据</h2>
-      <p className="mt-1.5 text-[12px] leading-5 text-muted">
+      <p className="mt-1.5 text-[12px] leading-5 text-muted-foreground">
         帮助改进 Mizarllm：匿名共享这台电脑上最近 12 个月的会话轮次，包括已归档的对话。
         每个轮次只包含你的指令、用到的工具、失败调用和最后几条回复。
       </p>
@@ -1289,21 +1277,21 @@ function SharingStep({
       <div className="mt-4 mz-border">
         <div className="flex items-start justify-between gap-6 px-4 py-3">
           <div className="min-w-0">
-            <div className="text-[12px] text-fg">匿名共享会话数据以帮助我们改善</div>
-            <p className="mt-0.5 text-[12px] leading-5 text-muted">
+            <div className="text-[12px] text-foreground">匿名共享会话数据以帮助我们改善</div>
+            <p className="mt-0.5 text-[12px] leading-5 text-muted-foreground">
               上传前会在本机去掉账户、设备名、路径、邮箱和密钥；数据不公开、不出售、
               不与你的账户关联，只用于训练 Mizarllm 的轮次判定能力。
             </p>
           </div>
           <Switch
             className="mt-0.5"
-            label="匿名共享会话数据以帮助我们改善"
+            aria-label="匿名共享会话数据以帮助我们改善"
             checked={share}
             onCheckedChange={onChange}
           />
         </div>
         <div className="mz-divide-t flex items-center justify-between gap-4 px-4 py-2">
-          <span className="text-[12px] text-muted">默认开启，之后可以在设置里随时关闭。</span>
+          <span className="text-[12px] text-muted-foreground">默认开启，之后可以在设置里随时关闭。</span>
           <Button
             size="sm"
             variant="ghost"
@@ -1378,7 +1366,7 @@ function DoneStep({
   return (
     <section>
       <h2 className="text-[24px] leading-8">都准备好了</h2>
-      <p className="mt-1.5 text-[12px] leading-5 text-muted">
+      <p className="mt-1.5 text-[12px] leading-5 text-muted-foreground">
         下面这些已经就绪；没准备好的，进主页后也能补。
       </p>
       <div className="mt-4 divide-y divide-ink mz-border">
@@ -1405,8 +1393,8 @@ function DoneStep({
 function DoneRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center justify-between gap-4 px-4 py-2.5 text-[12px]">
-      <span className="shrink-0 text-muted">{label}</span>
-      <span className="truncate text-fg">{value}</span>
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span className="truncate text-foreground">{value}</span>
     </div>
   )
 }
