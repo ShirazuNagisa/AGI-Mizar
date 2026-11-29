@@ -85,6 +85,7 @@ public final class CUAService {
 
     private var sessions: [String: AppSession] = [:]
     private let lock = NSLock()
+    private let previewSession = CUAPreviewSession()
 
     public init(policy: CUAPolicy = .default,
                 approval: CUAApprovalProvider = AllowAllApproval(),
@@ -838,7 +839,21 @@ public final class CUAService {
         return "\(down ? "按住" : "松开") \(key)"
     }
 
+    /// Keep a 4 fps preview of the approved window until `stop` (pause, takeover,
+    /// disconnect). A new call for the same window only rebinds the request id.
+    public func notePreviewWindow(windowId: Int, requestID: String, sender: SidecarEventWriter) {
+        guard brokerMode else { return }
+        try? previewSession.start(
+            windowId: windowId,
+            requestID: requestID,
+            brokerMode: brokerMode,
+            sampler: self,
+            sender: sender
+        )
+    }
+
     public func stop() throws -> String {
+        previewSession.stop()
         lock.lock()
         sessions.removeAll()
         lock.unlock()
@@ -1365,5 +1380,42 @@ public final class CUAService {
         }) { return exact.id }
         if let title, !title.isEmpty, let byTitle = windows.first(where: { ($0.title ?? "") == title }) { return byTitle.id }
         return windows.max { $0.frame.area < $1.frame.area }?.id
+    }
+}
+
+extension CUAService: CUAPreviewSampling {
+    public func previewSample(windowId: Int) -> CUAPreviewSample {
+        guard brokerMode else { return .failed }
+        guard let window = CGWindowCatalog.all().first(where: { $0.id == windowId }),
+              window.ownerPID > 0 else {
+            return .failed
+        }
+        guard let ax = exactAXWindow(
+            pid: window.ownerPID,
+            windowId: windowId,
+            frame: window.frame,
+            title: window.title
+        ) else {
+            return .incomplete
+        }
+        let scan = CUASecureFieldScanner.scan(window: ax)
+        guard scan.complete else { return .incomplete }
+        do {
+            let shot = try CUACapture.captureWindow(
+                pid: window.ownerPID,
+                windowNumber: windowId,
+                frameHint: window.frame,
+                checkpoint: nil
+            )
+            guard let image = CUAScreenshotRedaction.image(from: shot.pngData) else { return .failed }
+            return .ready(
+                image: image,
+                windowFrame: window.frame,
+                scale: shot.scale,
+                secureFrames: scan.frames
+            )
+        } catch {
+            return .failed
+        }
     }
 }

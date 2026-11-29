@@ -31,6 +31,18 @@ fn native_progress_request_id(event_id: &str) -> Option<u64> {
     request_id.parse().ok()
 }
 
+fn native_frame_request_id(event_id: &str) -> Option<u64> {
+    let rest = event_id.strip_prefix("cua-frame:")?;
+    let (request_id, sequence) = rest.rsplit_once(':')?;
+    if sequence.parse::<u64>().is_err() {
+        return None;
+    }
+    if !request_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    request_id.parse().ok()
+}
+
 #[derive(Default)]
 struct EventBindings {
     by_native_request: HashMap<u64, String>,
@@ -47,7 +59,8 @@ impl EventBindings {
     }
 
     fn bridge_request_for_event(&self, event_id: &str) -> Option<String> {
-        let native_request_id = native_progress_request_id(event_id)?;
+        let native_request_id = native_progress_request_id(event_id)
+            .or_else(|| native_frame_request_id(event_id))?;
         self.by_native_request.get(&native_request_id).cloned()
     }
 }
@@ -212,7 +225,10 @@ async fn forward_events(
             );
             return;
         };
-        if !matches!(event.event, SidecarEventKind::ToolProgress { .. }) {
+        if !matches!(
+            event.event,
+            SidecarEventKind::ToolProgress { .. } | SidecarEventKind::Frame { .. }
+        ) {
             continue;
         }
         let bridge_request_id = bindings
@@ -372,6 +388,17 @@ mod tests {
             bindings.bridge_request_for_event("cua-progress:7:end:1"),
             None
         );
+    }
+
+    #[test]
+    fn frame_event_ids_use_the_same_bound_stdio_request() {
+        let mut bindings = EventBindings::default();
+        bindings.bind(7, "bridge-request-7");
+        assert_eq!(
+            bindings.bridge_request_for_event("cua-frame:7:3").as_deref(),
+            Some("bridge-request-7")
+        );
+        assert_eq!(bindings.bridge_request_for_event("cua-frame:8:0"), None);
     }
 
     #[test]

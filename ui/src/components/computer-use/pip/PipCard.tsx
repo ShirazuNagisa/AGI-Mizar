@@ -1,0 +1,115 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  PIP_CARD_W,
+  PIP_RADIUS,
+  pipCardHeight,
+  type PipWindow,
+} from '../../../lib/computer-use-pip'
+import { PipPointer } from './PipPointer'
+
+const warnedFrames = new Set<string>()
+
+/**
+ * One controlled window, or the dashed placeholder when that window has no
+ * frame of its own. The parent writes the fan transform; this component does
+ * not animate its position.
+ */
+export function PipCard({
+  card,
+  isFront,
+  cardRef,
+}: {
+  card: PipWindow
+  isFront: boolean
+  cardRef: (node: HTMLElement | null) => void
+}) {
+  const height = pipCardHeight(card.frame)
+  const imgRef = useRef<HTMLImageElement>(null)
+  const [broken, setBroken] = useState(false)
+  const [badge, setBadge] = useState(false)
+  const frame = broken ? null : card.frame
+  const label = card.appName ?? '画面尚未就绪'
+
+  useEffect(() => {
+    setBroken(false)
+  }, [card.frame?.src])
+
+  useEffect(() => {
+    const img = imgRef.current
+    if (img === null) return
+    if (frame === null) {
+      img.removeAttribute('src')
+      return
+    }
+    img.src = frame.src
+  }, [frame])
+
+  useEffect(() => {
+    if (card.action !== 'ok' && card.action !== 'failed') {
+      setBadge(false)
+      return
+    }
+    setBadge(true)
+    const timer = window.setTimeout(() => setBadge(false), 1200)
+    return () => window.clearTimeout(timer)
+  }, [card.action, card.actionAtMs, card.key])
+
+  return (
+    <article
+      ref={cardRef}
+      data-pip-card={isFront ? 'front' : 'back'}
+      aria-label={label}
+      className={
+        isFront
+          ? 'absolute z-[1] overflow-hidden border border-border bg-card'
+          : 'absolute z-0 overflow-hidden border border-border/60 bg-card'
+      }
+      style={{
+        width: PIP_CARD_W,
+        height,
+        borderRadius: PIP_RADIUS,
+        left: 0,
+        top: 0,
+        boxShadow: isFront ? undefined : '0 8px 24px rgb(0 0 0 / .28)',
+      }}
+    >
+      {frame === null ? (
+        <div className="absolute inset-[10px] grid place-items-center rounded-md border border-dashed border-border text-muted-foreground">
+          <MonitorIcon />
+        </div>
+      ) : (
+        <img
+          ref={imgRef}
+          data-pip-frame={card.key}
+          alt=""
+          draggable={false}
+          decoding="async"
+          className="h-full w-full object-contain"
+          style={{ imageRendering: 'auto' }}
+          onError={() => {
+            if (!warnedFrames.has(card.key)) {
+              warnedFrames.add(card.key)
+              console.warn('Computer Use PiP 画面无法解码', card.key)
+            }
+            setBroken(true)
+          }}
+        />
+      )}
+      <PipPointer
+        pointer={card.pointer}
+        action={card.action}
+        shown={badge}
+        size={{ w: PIP_CARD_W, h: height }}
+      />
+    </article>
+  )
+}
+
+function MonitorIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden>
+      <rect x="1.5" y="2.5" width="13" height="9" rx="1.5" stroke="currentColor" />
+      <path d="M6 13.5h4M8 11.5v2" stroke="currentColor" strokeLinecap="round" />
+    </svg>
+  )
+}

@@ -89,7 +89,8 @@ build_swift_sidecar() {
   fi
 
   echo "==> computer-use-kernel/scripts/build.sh ${build_args[*]-}" >&2
-  build_output="$(computer-use-kernel/scripts/build.sh "${build_args[@]}")"
+  # macOS bash 3.2 treats "${empty[@]}" as unbound under `set -u`.
+  build_output="$(computer-use-kernel/scripts/build.sh ${build_args[@]+"${build_args[@]}"})"
   printf '%s\n' "$build_output"
 
   source="$(printf '%s\n' "$build_output" \

@@ -142,6 +142,62 @@ public final class SidecarEventWriter {
         }
     }
 
+    /// One redacted preview frame. The event id is `cua-frame:<mcp id>:<sequence>`
+    /// so the broker can bind it to the approved request. `jpeg` is base64 on the
+    /// wire; the broker also accepts a raw byte array.
+    public func sendFrame(
+        requestID: String,
+        windowID: UInt32,
+        width: Int,
+        height: Int,
+        scale: Double,
+        jpeg: Data
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard !failed else { throw SidecarEventWriterError.alreadyFailed }
+        guard connected, fileDescriptor >= 0 else {
+            failed = true
+            throw SidecarEventWriterError.notConnected
+        }
+        guard requestID.allSatisfy(\.isNumber), !requestID.isEmpty else {
+            throw SidecarEventWriterError.encodingFailed("preview request id must be digits")
+        }
+        guard width > 0, height > 0, scale.isFinite, scale > 0, !jpeg.isEmpty else {
+            throw SidecarEventWriterError.encodingFailed("preview frame is empty")
+        }
+
+        let sequence = nextSequence
+        let (next, overflow) = nextSequence.addingReportingOverflow(1)
+        guard !overflow else {
+            failLocked()
+            throw SidecarEventWriterError.sequenceExhausted
+        }
+        nextSequence = next
+
+        do {
+            let body = try encode(FramePayload(
+                eventId: "cua-frame:\(requestID):\(sequence)",
+                event: FramePayload.Event(
+                    type: "frame",
+                    frame: FramePayload.Event.Frame(
+                        windowId: String(windowID),
+                        width: width,
+                        height: height,
+                        scale: scale,
+                        encoding: "jpeg",
+                        data: jpeg.base64EncodedString()
+                    )
+                )
+            ))
+            try transport.send(fileDescriptor: fileDescriptor, bytes: try frame(body))
+        } catch {
+            failLocked()
+            throw normalizedSendError(error)
+        }
+    }
+
     private func failLocked() {
         closeLocked()
         connected = false
@@ -197,6 +253,25 @@ private struct HelloPayload: Encodable {
     let instanceId: String
     let pid: Int32
     let protocolFingerprint: String
+}
+
+private struct FramePayload: Encodable {
+    let eventId: String
+    let event: Event
+
+    struct Event: Encodable {
+        let type: String
+        let frame: Frame
+
+        struct Frame: Encodable {
+            let windowId: String
+            let width: Int
+            let height: Int
+            let scale: Double
+            let encoding: String
+            let data: String
+        }
+    }
 }
 
 private struct ToolProgressPayload: Encodable {

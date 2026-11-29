@@ -305,6 +305,9 @@ export function MainWindow() {
                   kernel={kernel}
                   plugin={snapshot?.dshPlugin ?? null}
                   sessions={snapshot?.sessions ?? []}
+                  computerUseEnabled={(snapshot?.tools ?? []).some(
+                    (tool) => tool.id === 'computer-use' && tool.enabled,
+                  )}
                   onReconnect={reconnect}
                   onSurfaceChange={(surface) =>
                     applyPage({ kind: 'agent', engine: page.engine, surface })

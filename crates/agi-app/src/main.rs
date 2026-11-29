@@ -441,6 +441,8 @@ fn main() {
             #[cfg(target_os = "macos")]
             computer_use_control::computer_use_control_snapshot,
             #[cfg(target_os = "macos")]
+            computer_use_control::computer_use_pip_snapshot,
+            #[cfg(target_os = "macos")]
             computer_use_control::computer_use_control_pause,
             #[cfg(target_os = "macos")]
             computer_use_control::computer_use_control_resume,

@@ -112,6 +112,10 @@ public final class MCPServer {
                 return encode(errorResponse(id: id, code: -32602, message: "未知工具：\(name)"))
             }
             let arguments = params["arguments"]?.objectValue ?? [:]
+            if kernel.brokerMode, let eventWriter, let windowId = positiveWindowId(arguments),
+               let requestID = numericRequestId(id) {
+                kernel.notePreviewWindow(windowId: windowId, requestID: requestID, sender: eventWriter)
+            }
             var progressStarted = false
             if let eventWriter {
                 do {
@@ -175,6 +179,21 @@ public final class MCPServer {
         default:
             return encode(errorResponse(id: id, code: -32601, message: "不支持的方法：\(method)"))
         }
+    }
+
+    private func positiveWindowId(_ arguments: [String: JSONValue]) -> Int? {
+        guard let number = arguments["window_id"]?.numberValue,
+              number.isFinite, number.rounded() == number, number > 0, number <= Double(Int32.max) else {
+            return nil
+        }
+        return Int(number)
+    }
+
+    private func numericRequestId(_ id: JSONValue) -> String? {
+        guard let number = id.numberValue, number.isFinite, number.rounded() == number, number >= 0 else {
+            return nil
+        }
+        return String(UInt64(number))
     }
 
     private func sendBestEffortEndProgress(toolName: String, requestIdJSON: String) {

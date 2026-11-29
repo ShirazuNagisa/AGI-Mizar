@@ -216,6 +216,7 @@ async fn valid_hello_progress_and_frame_reach_the_bounded_receiver() {
     let frame = SidecarEvent::frame(
         "frame-1",
         FrameEvent {
+            window_id: "1".to_string(),
             width: 640,
             height: 480,
             scale: 2.0,

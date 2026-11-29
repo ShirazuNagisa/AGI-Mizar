@@ -1,0 +1,584 @@
+/**
+ * Pure geometry and mapping for the in-page Computer Use picture-in-picture.
+ *
+ * The floating layer is a sibling of the session page's scroller. Everything
+ * that decides where it sits, which windows it draws, and whether it may
+ * appear is a function of the broker snapshot and a page rectangle, so the
+ * frame loop never has to ask React.
+ */
+import type { ComputerUsePhase } from './computer-use-desktop'
+import type { HudSnapshot, HudThumbnail } from './computer-use-hud'
+
+export const PIP_CARD_W = 168
+export const PIP_CARD_MIN_H = 96
+export const PIP_CARD_MAX_H = 132
+export const PIP_CARD_EMPTY_H = 112
+export const PIP_RADIUS = 10
+export const PIP_PAGE_INSET = 8
+export const PIP_STACK_OVERLAP = 12
+export const PIP_CHROME_BTN = 24
+export const PIP_CHROME_ICON = 12
+export const PIP_CHROME_INSET = 6
+export const PIP_POINTER_H = 18
+export const PIP_BADGE = 16
+export const PIP_MAX_CARDS = 4
+export const PIP_Z = 20
+export const PIP_DEFAULT_MARGIN = 16
+export const FRAME_STALE_MS = 1500
+export const PIP_POLL_MS = 250
+export const PIP_APPEAR_MS = 150
+export const PIP_LEAVE_MS = 150
+export const PIP_HOVER_MS = 200
+export const PIP_RECENTER_MS = 260
+export const PIP_DOUBLE_CLICK_MS = 400
+export const PIP_DOUBLE_CLICK_SLOP = 4
+export const PIP_POSITION_PREFIX = 'agi-mizar.cu.pip.position.'
+
+const PNG_SIGNATURE_BASE64 = /^iVBORw0KGgo/
+const JPEG_SIGNATURE_BASE64 = /^\/9j\//
+
+/** One redacted JPEG preview frame from the broker's in-memory store. */
+export interface PipPreviewFrame {
+  clientId: string
+  sessionId: string
+  windowId: string
+  width: number
+  height: number
+  scale: number
+  jpegBase64: string
+  capturedAtUnixMs: number
+}
+
+/** Broker view for PiP polling: control snapshot plus optional preview frames. */
+export type PipSnapshot = HudSnapshot & { frames?: PipPreviewFrame[] }
+
+type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>
+
+function pipBridge(): Invoke | null {
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+    .__TAURI_INTERNALS__
+  const invoke = internals?.invoke
+  return typeof invoke === 'function' ? (invoke as Invoke) : null
+}
+
+/** Broker view with redacted JPEG frames for the in-page PiP (main window). */
+export function pipSnapshot(profile: string, auditLimit?: number): Promise<PipSnapshot> {
+  const invoke = pipBridge()
+  if (invoke === null) return Promise.reject(new Error('仅桌面窗口可用'))
+  return invoke('computer_use_pip_snapshot', { profile, auditLimit }) as Promise<PipSnapshot>
+}
+
+export type PipAction = 'idle' | 'running' | 'ok' | 'failed'
+
+export interface PipFrame {
+  src: string
+  width: number
+  height: number
+  scale: number
+  capturedAtMs: number
+  stale: boolean
+}
+
+export interface PipWindow {
+  key: string
+  appName: string | null
+  windowTitle: string | null
+  frame: PipFrame | null
+  pointer: { x: number; y: number } | null
+  action: PipAction
+  actionAtMs: number | null
+}
+
+export interface PipView {
+  sessionKey: string
+  phase: ComputerUsePhase
+  windows: PipWindow[]
+  overflow: number
+  frontKey: string | null
+  updatedAtMs: number
+}
+
+export interface PageSize {
+  w: number
+  h: number
+}
+
+export interface Point {
+  x: number
+  y: number
+}
+
+export type PipRole = 'front' | 'back'
+export type PipPresence = 'absent' | 'shown' | 'leaving'
+
+const FRONT_REST = { x: 5, y: -5 }
+const FRONT_OPEN = { x: 31, y: -27 }
+const BACK_REST = { x: -7, y: 7 }
+const BACK_OPEN = { x: -37, y: 31 }
+
+export function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.min(1, Math.max(0, value))
+}
+
+export function lerp(from: number, to: number, t: number): number {
+  return from + (to - from) * t
+}
+
+/** Ease-out used for the 150 ms appear and leave. Fan uses the spring instead. */
+export function easeOut(t: number): number {
+  const x = clamp01(t)
+  return 1 - (1 - x) * (1 - x)
+}
+
+export function pipCardHeight(frame: { width: number; height: number } | null): number {
+  if (frame === null || !(frame.width > 0) || !(frame.height > 0)) return PIP_CARD_EMPTY_H
+  if (!Number.isFinite(frame.width) || !Number.isFinite(frame.height)) return PIP_CARD_EMPTY_H
+  return Math.min(PIP_CARD_MAX_H, Math.max(PIP_CARD_MIN_H, (PIP_CARD_W * frame.height) / frame.width))
+}
+
+export function pipShadow(fan: number): string {
+  const t = clamp01(fan)
+  const y = lerp(8, 18, t)
+  const blur = lerp(24, 40, t)
+  const alpha = Math.round(lerp(0.28, 0.46, t) * 1000) / 1000
+  return `0 ${y}px ${blur}px rgb(0 0 0 / ${alpha})`
+}
+
+/**
+ * Where one card sits before the stage is normalized.
+ *
+ * The card under the pointer is the anchor: its rest offset does not move as
+ * the fan opens, and the other cards travel the rest of the way.
+ */
+export function pipRoleOffset(role: PipRole, fan: number, anchor: PipRole): Point & { scale: number } {
+  const t = clamp01(fan)
+  const rest = role === 'front' ? FRONT_REST : BACK_REST
+  const open = role === 'front' ? FRONT_OPEN : BACK_OPEN
+  const anchorRest = anchor === 'front' ? FRONT_REST : BACK_REST
+  const anchorOpen = anchor === 'front' ? FRONT_OPEN : BACK_OPEN
+  const shiftX = lerp(anchorRest.x, anchorOpen.x, t) - anchorRest.x
+  const shiftY = lerp(anchorRest.y, anchorOpen.y, t) - anchorRest.y
+  return {
+    x: lerp(rest.x, open.x, t) - shiftX,
+    y: lerp(rest.y, open.y, t) - shiftY,
+    scale: lerp(1, role === 'front' ? 1.05 : 0.98, t),
+  }
+}
+
+function rawOffset(index: number, fan: number, anchorIndex: number): Point & { scale: number } {
+  const t = clamp01(fan)
+  const role: PipRole = index === 0 ? 'front' : 'back'
+  const anchor: PipRole = anchorIndex === 0 ? 'front' : 'back'
+  const base = pipRoleOffset(role, t, anchor)
+  if (index <= 1) return base
+  const spread = index - 1
+  return { x: base.x - 10 * spread * t, y: base.y + 8 * spread * t, scale: base.scale }
+}
+
+export interface PipPlacement {
+  x: number
+  y: number
+  scale: number
+}
+
+export interface PipStage {
+  w: number
+  h: number
+  place: (index: number, fan: number) => PipPlacement
+}
+
+/**
+ * The box the layer occupies for the whole gesture.
+ *
+ * Width and height stay constant while the fan moves, because the frame loop
+ * is only allowed to write transforms. The box is the union of the closed and
+ * open cards, so `contain: paint` does not clip the open stack.
+ */
+export function pipStage(cardH: number, count: number): PipStage {
+  const height = Number.isFinite(cardH) && cardH > 0 ? cardH : PIP_CARD_EMPTY_H
+  const n = Math.max(1, Math.min(PIP_MAX_CARDS, Math.floor(count) || 1))
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const fan of [0, 1]) {
+    for (let index = 0; index < n; index++) {
+      const card = rawOffset(index, fan, 0)
+      minX = Math.min(minX, card.x)
+      minY = Math.min(minY, card.y)
+      maxX = Math.max(maxX, card.x + PIP_CARD_W * card.scale)
+      maxY = Math.max(maxY, card.y + height * card.scale)
+    }
+  }
+  return {
+    w: maxX - minX,
+    h: maxY - minY,
+    place(index: number, fan: number): PipPlacement {
+      const card = rawOffset(index, fan, 0)
+      return { x: card.x - minX, y: card.y - minY, scale: card.scale }
+    },
+  }
+}
+
+export function clampToPage(x: number, y: number, size: PageSize, page: PageSize): Point {
+  const width = Number.isFinite(size.w) ? size.w : 0
+  const height = Number.isFinite(size.h) ? size.h : 0
+  const pageW = Number.isFinite(page.w) ? page.w : 0
+  const pageH = Number.isFinite(page.h) ? page.h : 0
+  const maxX = Math.max(PIP_PAGE_INSET, pageW - width - PIP_PAGE_INSET)
+  const maxY = Math.max(PIP_PAGE_INSET, pageH - height - PIP_PAGE_INSET)
+  const nx = Number.isFinite(x) ? x : PIP_PAGE_INSET
+  const ny = Number.isFinite(y) ? y : PIP_PAGE_INSET
+  return {
+    x: Math.min(Math.max(nx, PIP_PAGE_INSET), maxX),
+    y: Math.min(Math.max(ny, PIP_PAGE_INSET), maxY),
+  }
+}
+
+export function defaultPosition(page: PageSize, size: PageSize): Point {
+  return clampToPage(page.w - size.w - PIP_DEFAULT_MARGIN, page.h - size.h - PIP_DEFAULT_MARGIN, size, page)
+}
+
+export interface PointerGrab {
+  x: number
+  y: number
+  px: number
+  py: number
+}
+
+/** Pointer delta applied 1:1, then clamped. No interpolation and no release velocity. */
+export function dragPosition(grab: PointerGrab, pointer: Point, size: PageSize, page: PageSize): Point {
+  return clampToPage(grab.x + (pointer.x - grab.px), grab.y + (pointer.y - grab.py), size, page)
+}
+
+export function positionStorageKey(sessionKey: string): string {
+  return `${PIP_POSITION_PREFIX}${sessionKey}`
+}
+
+export interface PositionStore {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+}
+
+export function readPosition(sessionKey: string, store: PositionStore | null): Point | null {
+  if (store === null) return null
+  try {
+    const raw = store.getItem(positionStorageKey(sessionKey))
+    if (raw === null || raw === undefined) return null
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed === null || typeof parsed !== 'object') return null
+    const point = parsed as { x?: unknown; y?: unknown }
+    if (typeof point.x !== 'number' || typeof point.y !== 'number') return null
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return null
+    return { x: point.x, y: point.y }
+  } catch {
+    return null
+  }
+}
+
+export function writePosition(sessionKey: string, point: Point, store: PositionStore | null): void {
+  if (store === null) return
+  try {
+    store.setItem(positionStorageKey(sessionKey), JSON.stringify({ x: point.x, y: point.y }))
+  } catch {
+    // A full or disabled store keeps the position for this page view only.
+  }
+}
+
+export function browserPositionStore(): PositionStore | null {
+  try {
+    if (typeof localStorage === 'undefined') return null
+    return localStorage
+  } catch {
+    return null
+  }
+}
+
+export type PipActivityPhase =
+  | 'awaiting_approval'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'takeover'
+  | 'paused'
+
+/** The live call, when the broker snapshot carries one. Older snapshots omit it. */
+export interface PipActivity {
+  identity: {
+    sessionId: string
+    turn: number
+    callId: string
+    rootCallId: string
+  }
+  tool?: string
+  phase: PipActivityPhase
+  windowId?: string | null
+  pointer?: { x: number; y: number } | null
+}
+
+const ACTIVITY_PHASES: ReadonlySet<string> = new Set([
+  'awaiting_approval',
+  'running',
+  'completed',
+  'failed',
+  'takeover',
+  'paused',
+])
+
+export function pipLivePhase(phase: PipActivityPhase): boolean {
+  return phase === 'awaiting_approval' || phase === 'running' || phase === 'paused'
+}
+
+export function pipDismissToken(sessionKey: string, activity: PipActivity): string {
+  return `${sessionKey}\u0000${activity.identity.turn}\u0000${activity.identity.callId}`
+}
+
+function explicitActivity(snapshot: HudSnapshot): PipActivity | null | undefined {
+  if (!Object.prototype.hasOwnProperty.call(snapshot, 'activity')) return undefined
+  const activity = (snapshot as HudSnapshot & { activity?: PipActivity | null }).activity
+  if (activity == null || activity.identity == null) return null
+  const sessionId = activity.identity.sessionId
+  if (typeof sessionId !== 'string' || sessionId.trim() === '') return null
+  if (!isPipPhase(activity.phase)) return null
+  return activity
+}
+
+/** The broker view has no `activity` field. A live phase plus a pending approval,
+ *  the control owner, or a fresh thumbnail is enough to know which session. */
+function isPipPhase(phase: string): phase is PipActivityPhase {
+  return ACTIVITY_PHASES.has(phase)
+}
+
+function activityFromBroker(snapshot: HudSnapshot): PipActivity | null {
+  const phase = snapshot.phase
+  if (phase === null || !isPipPhase(phase) || !pipLivePhase(phase)) return null
+  const approval = snapshot.pendingApprovals[0]
+  const owner = snapshot.snapshot?.controlOwner
+  const thumbnail = [...(snapshot.thumbnails ?? [])].sort(
+    (left, right) => right.capturedAtUnixMs - left.capturedAtUnixMs,
+  )[0]
+  const sessionId = approval?.sessionId || owner?.sessionId || thumbnail?.sessionId
+  if (sessionId === undefined || sessionId.trim() === '') return null
+  const callId = approval?.approvalId || thumbnail?.snapshotId || 'live'
+  return {
+    identity: {
+      sessionId,
+      turn: 0,
+      callId,
+      rootCallId: callId,
+    },
+    tool: approval?.tool,
+    phase,
+    windowId: approval?.windowId ?? thumbnail?.windowId ?? null,
+  }
+}
+
+function activityOf(snapshot: HudSnapshot): PipActivity | null {
+  const explicit = explicitActivity(snapshot)
+  if (explicit !== undefined) return explicit
+  return activityFromBroker(snapshot)
+}
+
+export function pipActivityForSession(snapshot: HudSnapshot | null, sessionKey: string): PipActivity | null {
+  if (snapshot === null) return null
+  const activity = activityOf(snapshot)
+  if (activity === null) return null
+  if (sessionKey !== `dsh:${activity.identity.sessionId}`) return null
+  return activity
+}
+
+/**
+ * Tool off, no live call, or the call belongs to another page: nothing to mount.
+ *
+ * Completed, failed, and takeover calls are not live. A session missing from
+ * the visible recent list belongs to a different page.
+ */
+export function pipShouldMount(
+  enabled: boolean,
+  snapshot: HudSnapshot | null,
+  sessionKeys: readonly string[],
+): boolean {
+  return enabled && pipVisibleSession(snapshot, sessionKeys) !== null
+}
+
+export function pipVisibleSession(
+  snapshot: HudSnapshot | null,
+  sessionKeys: readonly string[],
+): string | null {
+  if (snapshot === null) return null
+  for (const key of sessionKeys) {
+    const activity = pipActivityForSession(snapshot, key)
+    if (activity !== null && pipLivePhase(activity.phase)) return key
+  }
+  return null
+}
+
+export function nextPipPresence(current: PipPresence, live: boolean, instant: boolean): PipPresence {
+  if (!live && instant) return 'absent'
+  if (!live && current === 'shown') return 'leaving'
+  if (!live && current === 'leaving') return 'leaving'
+  if (live) return 'shown'
+  return 'absent'
+}
+
+function actionOf(phase: PipActivityPhase | null | undefined): PipAction {
+  if (phase === 'running') return 'running'
+  if (phase === 'completed') return 'ok'
+  if (phase === 'failed') return 'failed'
+  return 'idle'
+}
+
+function pointerOf(activity: PipActivity): { x: number; y: number } | null {
+  const pointer = activity.pointer
+  if (pointer === null || pointer === undefined) return null
+  if (typeof pointer.x !== 'number' || typeof pointer.y !== 'number') return null
+  if (!Number.isFinite(pointer.x) || !Number.isFinite(pointer.y)) return null
+  if (pointer.x < 0 || pointer.x > 1 || pointer.y < 0 || pointer.y > 1) return null
+  return { x: pointer.x, y: pointer.y }
+}
+
+function emptyToNull(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed === '' ? null : trimmed
+}
+
+function frameOf(thumbnail: HudThumbnail, now: number): PipFrame | null {
+  if (thumbnail.stale === true) return null
+  if (now - thumbnail.capturedAtUnixMs > FRAME_STALE_MS) return null
+  if (!(thumbnail.width > 0) || !(thumbnail.height > 0)) return null
+  if (!Number.isFinite(thumbnail.width) || !Number.isFinite(thumbnail.height)) return null
+  const payload = thumbnail.pngBase64
+  if (typeof payload !== 'string' || !PNG_SIGNATURE_BASE64.test(payload)) return null
+  const scale = Number.isFinite(thumbnail.scale) && thumbnail.scale > 0 ? thumbnail.scale : 1
+  return {
+    src: `data:image/png;base64,${payload}`,
+    width: thumbnail.width,
+    height: thumbnail.height,
+    scale,
+    capturedAtMs: thumbnail.capturedAtUnixMs,
+    stale: false,
+  }
+}
+
+function previewFrameOf(frame: PipPreviewFrame, now: number): PipFrame | null {
+  if (now - frame.capturedAtUnixMs > FRAME_STALE_MS) return null
+  if (!(frame.width > 0) || !(frame.height > 0)) return null
+  if (!Number.isFinite(frame.width) || !Number.isFinite(frame.height)) return null
+  if (!Number.isFinite(frame.scale) || !(frame.scale > 0)) return null
+  const payload = frame.jpegBase64
+  if (typeof payload !== 'string' || !JPEG_SIGNATURE_BASE64.test(payload)) return null
+  return {
+    src: `data:image/jpeg;base64,${payload}`,
+    width: frame.width,
+    height: frame.height,
+    scale: frame.scale,
+    capturedAtMs: frame.capturedAtUnixMs,
+    stale: false,
+  }
+}
+
+/**
+ * Cards for one session, or `null` when this snapshot has no activity for it.
+ *
+ * A stale or undecodable frame becomes an empty card. It never keeps another
+ * window's pixels. Pointer coordinates are taken only from a field the
+ * activity itself carries.
+ */
+export function toPipView(
+  snapshot: PipSnapshot | null,
+  sessionKey: string,
+  now: number = Date.now(),
+): PipView | null {
+  if (snapshot === null) return null
+  const activity = pipActivityForSession(snapshot, sessionKey)
+  if (activity === null) return null
+  const sessionId = activity.identity.sessionId
+  const pointer = pointerOf(activity)
+  const action = actionOf(activity.phase)
+  const cards: Array<PipWindow & { capturedAtMs: number }> = []
+  if (Object.prototype.hasOwnProperty.call(snapshot, 'frames')) {
+    const newest = new Map<string, PipPreviewFrame>()
+    for (const preview of snapshot.frames ?? []) {
+      if (preview.sessionId !== sessionId) continue
+      const previous = newest.get(preview.windowId)
+      if (previous === undefined || preview.capturedAtUnixMs > previous.capturedAtUnixMs) {
+        newest.set(preview.windowId, preview)
+      }
+    }
+    for (const preview of newest.values()) {
+      const frame = previewFrameOf(preview, now)
+      cards.push({
+        key: `${preview.clientId}/${preview.sessionId}/${preview.windowId}`,
+        appName: null,
+        windowTitle: null,
+        frame,
+        pointer,
+        action,
+        actionAtMs: now,
+        capturedAtMs: preview.capturedAtUnixMs,
+      })
+    }
+  } else {
+    const newest = new Map<string, HudThumbnail>()
+    for (const thumbnail of snapshot.thumbnails ?? []) {
+      if (thumbnail.sessionId !== sessionId) continue
+      const previous = newest.get(thumbnail.windowId)
+      if (previous === undefined || thumbnail.capturedAtUnixMs > previous.capturedAtUnixMs) {
+        newest.set(thumbnail.windowId, thumbnail)
+      }
+    }
+    for (const thumbnail of newest.values()) {
+      const frame = frameOf(thumbnail, now)
+      cards.push({
+        key: `${thumbnail.clientId}/${thumbnail.sessionId}/${thumbnail.windowId}`,
+        appName: emptyToNull(thumbnail.appName),
+        windowTitle: emptyToNull(thumbnail.windowTitle ?? null),
+        frame,
+        pointer,
+        action,
+        actionAtMs: now,
+        capturedAtMs: thumbnail.capturedAtUnixMs,
+      })
+    }
+  }
+  if (cards.length === 0) {
+    cards.push({
+      key: `${sessionKey}/pending`,
+      appName: null,
+      windowTitle: null,
+      frame: null,
+      pointer,
+      action,
+      actionAtMs: now,
+      capturedAtMs: 0,
+    })
+  }
+  cards.sort((left, right) => right.capturedAtMs - left.capturedAtMs)
+  const wanted = emptyToNull(activity.windowId ?? null)
+  const front =
+    wanted === null
+      ? cards[0]
+      : cards.find((card) => card.key.endsWith(`/${wanted}`)) ?? cards[0]
+  const frontKey = front?.key ?? null
+  cards.sort((left, right) => {
+    if (left.key === frontKey) return -1
+    if (right.key === frontKey) return 1
+    return right.capturedAtMs - left.capturedAtMs
+  })
+  const windows = cards.slice(0, PIP_MAX_CARDS).map(({ capturedAtMs: _captured, ...card }) => card)
+  return {
+    sessionKey,
+    phase: snapshot.phase ?? 'unavailable',
+    windows,
+    overflow: Math.max(0, cards.length - PIP_MAX_CARDS),
+    frontKey,
+    updatedAtMs: now,
+  }
+}
+
+/** A double-click resets only when the second release barely moved. */
+export function doubleClickResets(movedPx: number, elapsedMs: number): boolean {
+  return elapsedMs <= PIP_DOUBLE_CLICK_MS && movedPx <= PIP_DOUBLE_CLICK_SLOP
+}

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Plug, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import type { DshPluginView, EngineId, EngineStatus, Kernel, Session } from '@/api'
@@ -14,7 +14,10 @@ import { ENGINE_MARKS } from '@/icons'
 import { failureMessage } from '@/lib/utils'
 import { AGENTS, type AgentSurface } from '@/navigation'
 import { isWindows } from '@/platform'
+import { ComputerUsePipHost } from '@/components/computer-use/ComputerUsePip'
+import { computerUseDshDesktopAvailable } from '@/lib/computer-use-desktop'
 import { AgentEmptyState } from './AgentEmptyState'
+import { visibleAgentSessions } from './RecentSessions'
 import { BalanceCard } from './BalanceCard'
 import { DependencyCard } from './DependencyCard'
 import { PluginCard } from './PluginCard'
@@ -39,6 +42,8 @@ interface AgentPageProps {
   /** Session key from the command palette. Expanded once, then consumed. */
   focusSession?: string
   onFocusSessionConsumed?: () => void
+  /** Toolbox switch. The picture-in-picture stays unmounted while this is off. */
+  computerUseEnabled?: boolean
 }
 
 /**
@@ -59,6 +64,7 @@ export function AgentPage({
   onSurfaceChange,
   focusSession,
   onFocusSessionConsumed,
+  computerUseEnabled = false,
 }: AgentPageProps) {
   const surface = engine === 'dsh' ? null : surfaceProp
   const name = AGENTS.find((agent) => agent.engine === engine)?.name ?? engine
@@ -71,6 +77,11 @@ export function AgentPage({
   const ready = installed && configured
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
+  const pageRef = useRef<HTMLDivElement>(null)
+  const pipSessions =
+    engine === 'dsh' && computerUseEnabled
+      ? visibleAgentSessions(engine, surface, sessions).map((session) => session.key)
+      : []
 
   async function reconnect() {
     setBusy(true)
@@ -130,7 +141,7 @@ export function AgentPage({
   const Mark = ENGINE_MARKS[engine]
 
   return (
-    <div className="relative flex h-full min-w-0 flex-1 flex-col">
+    <div ref={pageRef} className="relative flex h-full min-w-0 flex-1 flex-col">
       <PageHeader
         icon={<Mark size={18} />}
         title={name}
@@ -215,7 +226,14 @@ export function AgentPage({
           </div>
         )}
       </ScrollArea>
-      <div data-slot="agent-page-overlay" className="pointer-events-none fixed inset-0" />
+      {engine === 'dsh' ? (
+        <ComputerUsePipHost
+          enabled={computerUseEnabled}
+          sessionKeys={pipSessions}
+          pageRef={pageRef}
+          controlAvailable={computerUseDshDesktopAvailable()}
+        />
+      ) : null}
     </div>
   )
 }

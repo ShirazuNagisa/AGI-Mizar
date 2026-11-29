@@ -426,11 +426,108 @@ pub struct ToolCompletedEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FrameEvent {
+    /// Approved window this frame claims to show. Empty never matches a grant.
+    #[serde(default)]
+    pub window_id: String,
     pub width: u32,
     pub height: u32,
     pub scale: f64,
     pub encoding: String,
+    /// JPEG bytes. The sidecar sends base64; tests and older frames send a byte array.
+    #[serde(deserialize_with = "bytes_from_json")]
     pub data: Vec<u8>,
+}
+
+fn bytes_from_json<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Bytes;
+
+    impl<'de> serde::de::Visitor<'de> for Bytes {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a byte array or a base64 string")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Vec<u8>, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = Vec::new();
+            while let Some(byte) = seq.next_element::<u64>()? {
+                let byte = u8::try_from(byte).map_err(|_| {
+                    A::Error::custom("frame byte is outside 0..=255")
+                })?;
+                out.push(byte);
+            }
+            Ok(out)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Vec<u8>, E>
+        where
+            E: DeError,
+        {
+            decode_base64(value).map_err(|_| E::custom("frame data is not valid base64"))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Vec<u8>, E>
+        where
+            E: DeError,
+        {
+            self.visit_str(&value)
+        }
+    }
+
+    deserializer.deserialize_any(Bytes)
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer = [0u8; 4];
+    let mut filled = 0usize;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        buffer[filled] = value(byte).ok_or(())?;
+        filled += 1;
+        if filled == 4 {
+            out.push((buffer[0] << 2) | (buffer[1] >> 4));
+            out.push((buffer[1] << 4) | (buffer[2] >> 2));
+            out.push((buffer[2] << 6) | buffer[3]);
+            filled = 0;
+        }
+    }
+    match filled {
+        0 => Ok(out),
+        1 => Err(()),
+        2 => {
+            out.push((buffer[0] << 2) | (buffer[1] >> 4));
+            Ok(out)
+        }
+        3 => {
+            out.push((buffer[0] << 2) | (buffer[1] >> 4));
+            out.push((buffer[1] << 4) | (buffer[2] >> 2));
+            Ok(out)
+        }
+        _ => Err(()),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,6 +593,32 @@ mod tests {
         }))
         .unwrap_err();
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn frame_data_accepts_base64_and_a_byte_array() {
+        let from_base64 = serde_json::from_value::<FrameEvent>(json!({
+            "windowId": "7",
+            "width": 2,
+            "height": 2,
+            "scale": 1.0,
+            "encoding": "jpeg",
+            "data": "/9j/"
+        }))
+        .unwrap();
+        assert_eq!(from_base64.data, vec![0xFF, 0xD8, 0xFF]);
+        assert_eq!(from_base64.window_id, "7");
+
+        let from_array = serde_json::from_value::<FrameEvent>(json!({
+            "width": 1,
+            "height": 1,
+            "scale": 1.0,
+            "encoding": "jpeg",
+            "data": [255, 216, 255]
+        }))
+        .unwrap();
+        assert_eq!(from_array.window_id, "");
+        assert_eq!(from_array.data, vec![0xFF, 0xD8, 0xFF]);
     }
 
     #[test]

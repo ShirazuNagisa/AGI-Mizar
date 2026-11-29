@@ -8,7 +8,8 @@
 //! or mutates the broker's own snapshot through `Core`.
 
 use agi_computer_use::{
-    ApprovalView, AuditTail, BrokerSnapshot, ClientSession, ControlState, HostAck,
+    live_preview_store, ApprovalView, AuditTail, BrokerSnapshot, ClientSession, ControlState,
+    HostAck, PreviewFrameView,
 };
 use agi_core::computer_use::ComputerUseHostStatus;
 use serde::Serialize;
@@ -244,6 +245,43 @@ pub async fn computer_use_control_snapshot(
 ) -> Result<ComputerUseControlView, String> {
     let status = status_for(&webview, &profile).await?;
     load_view(status, crate::KERNEL.get(), clamp_audit_limit(audit_limit)).await
+}
+
+/// What the in-page PiP draws: the same broker view as [`computer_use_control_snapshot`],
+/// plus redacted JPEG preview frames for the sessions in that view.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUsePipSnapshot {
+    #[serde(flatten)]
+    view: ComputerUseControlView,
+    frames: Vec<PreviewFrameView>,
+}
+
+fn pip_preview_frames(view: &ComputerUseControlView) -> Vec<PreviewFrameView> {
+    let Some(snapshot) = view.snapshot.as_ref() else {
+        return Vec::new();
+    };
+    let store = live_preview_store();
+    let guard = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    snapshot
+        .sessions
+        .iter()
+        .flat_map(|session| guard.session_frames(&session.key))
+        .collect()
+}
+
+#[tauri::command]
+pub async fn computer_use_pip_snapshot(
+    webview: WebviewWindow,
+    profile: String,
+    audit_limit: Option<usize>,
+) -> Result<ComputerUsePipSnapshot, String> {
+    let status = status_for(&webview, &profile).await?;
+    let view = load_view(status, crate::KERNEL.get(), clamp_audit_limit(audit_limit)).await?;
+    let frames = pip_preview_frames(&view);
+    Ok(ComputerUsePipSnapshot { view, frames })
 }
 
 async fn run_control(

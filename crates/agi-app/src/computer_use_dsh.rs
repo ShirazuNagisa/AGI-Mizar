@@ -891,13 +891,14 @@ fn spawn_approval_task(
                         // permits acting. The broker still runs its own control
                         // ownership checks when it executes the call; all this
                         // skips is the extra app-level dialog.
-                        Ok(true)
+                        Ok(crate::computer_use_confirmation::ConfirmationDecision::Allow)
                     } else {
-                        crate::computer_use_confirmation::confirm(
+                        crate::computer_use_confirmation::confirm_call(
                             &app,
                             title,
                             message,
                             "允许这一次".to_string(),
+                            true,
                         )
                         .await
                     };
@@ -926,7 +927,7 @@ fn spawn_approval_task(
                         continue;
                     }
                     match decision {
-                        Ok(true) => {
+                        Ok(crate::computer_use_confirmation::ConfirmationDecision::Allow) => {
                             if core
                                 .computer_use()
                                 .approve(&approval.approval_id)
@@ -948,7 +949,23 @@ fn spawn_approval_task(
                                 });
                             }
                         }
-                        Ok(false) | Err(_) => {
+                        Ok(crate::computer_use_confirmation::ConfirmationDecision::Takeover) => {
+                            // Cancels this pending call and rejects later calls
+                            // until Computer Use leaves the takeover state.
+                            if core
+                                .computer_use()
+                                .takeover(Some("user took over this turn".to_string()))
+                                .await
+                                .is_err()
+                            {
+                                let _ = core
+                                    .computer_use()
+                                    .deny(&approval.approval_id)
+                                    .await;
+                            }
+                        }
+                        Ok(crate::computer_use_confirmation::ConfirmationDecision::Deny)
+                        | Err(_) => {
                             let _ = core
                                 .computer_use()
                                 .deny(&approval.approval_id)

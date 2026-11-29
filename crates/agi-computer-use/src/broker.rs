@@ -13,6 +13,10 @@ use crate::audit::{
     AuditToolMetadata, NoopAuditSink, AUDIT_RETENTION_DAYS,
 };
 use crate::error::{CuaError, CuaErrorCode};
+use crate::preview_frames::{
+    frame_is_admissible, live_preview_store, lock_preview, unix_ms_now, PreviewFrameStore,
+    PreviewGrant,
+};
 use crate::protocol::{
     ApprovalRequestedEvent, BridgeCommand, BridgeEvent, BridgeEventKind, BridgeRequest,
     BridgeResponse, BridgeResult, StatusChangedEvent, ToolProgressEvent,
@@ -307,6 +311,12 @@ pub(crate) struct BrokerShared {
     next_event_id: AtomicU64,
     owner_generations: Mutex<HashMap<ClientSessionKey, u64>>,
     active_call: Mutex<Option<ActiveCall>>,
+    /// The approved window whose preview frames may be kept. Cleared when
+    /// control is released. Frames are not published on the broker broadcast:
+    /// that subscription treats a lagged receiver as a dead broker, and 4 fps
+    /// would trip it. The picture-in-picture reads [`PreviewFrameStore`].
+    preview_grant: Mutex<Option<PreviewGrant>>,
+    preview_frames: Arc<Mutex<PreviewFrameStore>>,
     #[cfg(unix)]
     seen_sidecar_event_ids: Mutex<VecDeque<String>>,
 }
@@ -319,6 +329,8 @@ impl BrokerShared {
             next_event_id: AtomicU64::new(1),
             owner_generations: Mutex::new(HashMap::new()),
             active_call: Mutex::new(None),
+            preview_grant: Mutex::new(None),
+            preview_frames: live_preview_store(),
             #[cfg(unix)]
             seen_sidecar_event_ids: Mutex::new(VecDeque::new()),
         }
@@ -447,8 +459,100 @@ impl BrokerShared {
             .is_some()
     }
 
+    fn open_preview_grant(
+        &self,
+        owner: &ClientSessionKey,
+        request_id: &str,
+        window_id: &str,
+        generation: u64,
+    ) {
+        let next = PreviewGrant {
+            owner: owner.clone(),
+            request_id: request_id.to_string(),
+            window_id: window_id.to_string(),
+            generation,
+        };
+        let mut grant = self
+            .preview_grant
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = grant.replace(next);
+        drop(grant);
+        if let Some(previous) = previous {
+            if previous.owner != *owner || previous.window_id != window_id {
+                lock_preview(&self.preview_frames).clear_session(&previous.owner);
+            }
+        }
+    }
+
+    fn clear_preview_owner(&self, owner: &ClientSessionKey) {
+        let mut grant = self
+            .preview_grant
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if grant.as_ref().is_some_and(|grant| &grant.owner == owner) {
+            *grant = None;
+        }
+        drop(grant);
+        lock_preview(&self.preview_frames).clear_session(owner);
+    }
+
+    fn clear_preview_grant(&self) {
+        let owner = self
+            .preview_grant
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .map(|grant| grant.owner);
+        if let Some(owner) = owner {
+            lock_preview(&self.preview_frames).clear_session(&owner);
+        }
+    }
+
+    #[cfg(unix)]
+    fn admit_frame(&self, message: SidecarEventMessage) {
+        let SidecarEventKind::Frame { frame } = message.event.event else {
+            return;
+        };
+        let grant = self
+            .preview_grant
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let Some(grant) = grant else {
+            lock_preview(&self.preview_frames).note_dropped();
+            return;
+        };
+        if message.request_id != grant.request_id
+            || self.generation_for(&grant.owner) != grant.generation
+            || frame.window_id != grant.window_id
+            || !frame_is_admissible(&frame)
+        {
+            lock_preview(&self.preview_frames).note_dropped();
+            return;
+        }
+        let cancelled = self
+            .active_call
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .is_some_and(|active| active.owner == grant.owner && active.cancel.is_cancelled());
+        if cancelled {
+            lock_preview(&self.preview_frames).note_dropped();
+            return;
+        }
+        lock_preview(&self.preview_frames).insert(grant.owner, &frame, unix_ms_now());
+    }
+
     #[cfg(unix)]
     fn ingest_sidecar_event(&self, message: SidecarEventMessage) {
+        if message.event.event_id.trim().is_empty() {
+            return;
+        }
+        if matches!(message.event.event, SidecarEventKind::Frame { .. }) {
+            self.admit_frame(message);
+            return;
+        }
         let Some(active) = self
             .active_call
             .lock()
@@ -457,10 +561,7 @@ impl BrokerShared {
         else {
             return;
         };
-        if active.cancel.is_cancelled()
-            || active.request_id != message.request_id
-            || message.event.event_id.trim().is_empty()
-        {
+        if active.cancel.is_cancelled() || active.request_id != message.request_id {
             return;
         }
 
@@ -495,8 +596,6 @@ impl BrokerShared {
                     },
                 });
             }
-            // Until broker can prove active approved window redaction, raw
-            // frames never enter state, audit, or the UI event stream.
             SidecarEventKind::Frame { .. } => {}
         }
     }
@@ -1270,6 +1369,14 @@ impl BrokerActor {
             &approval.tool,
             pending.cancellation_generation,
         );
+        if let Some(window_id) = approval.window_id.as_deref().filter(|id| !id.is_empty()) {
+            self.shared.open_preview_grant(
+                &approval.owner,
+                &pending.request_id,
+                window_id,
+                pending.cancellation_generation,
+            );
+        }
         let ack = HostAck {
             accepted: true,
             state: self.runtime.state(),
@@ -1349,6 +1456,7 @@ impl BrokerActor {
         self.shared.cancel_active_for_owner(owner);
         self.snapshot_evidence.remove(owner);
         self.forget_session_thumbnail(owner);
+        self.shared.clear_preview_owner(owner);
         let protocol_fingerprint = self.protocol_fingerprints.remove(owner).flatten();
         self.record_audit(AuditRecord {
             timestamp_unix_ms: (self.clock)(),
@@ -1430,6 +1538,9 @@ impl BrokerActor {
         if outcome.cleanup.invalidate_epochs || outcome.cleanup.clear_sessions {
             self.snapshot_evidence.clear();
             self.clear_thumbnail_evidence();
+        }
+        if outcome.cleanup.clear_frames || outcome.cleanup.release_input_lease {
+            self.shared.clear_preview_grant();
         }
         self.apply_sidecar_cleanup(outcome.cleanup)?;
         self.publish_status(to);
@@ -2477,6 +2588,81 @@ mod tests {
         release: Arc<(std::sync::Mutex<bool>, Condvar)>,
     }
 
+    struct PreviewGrantSidecar {
+        release: Arc<(std::sync::Mutex<bool>, Condvar)>,
+    }
+
+    impl SidecarClient for PreviewGrantSidecar {
+        fn call_tool(&mut self, tool: &str, arguments: &Value) -> Result<Value, CuaError> {
+            let (lock, ready) = &*self.release;
+            let released = lock.lock().unwrap();
+            let (released, _) = ready
+                .wait_timeout_while(released, Duration::from_secs(5), |released| !*released)
+                .unwrap();
+            if !*released {
+                return Err(CuaError::sidecar_unavailable("test preview sidecar gate timed out"));
+            }
+            if tool == crate::tools::TOOL_GET_APP_STATE {
+                let app = arguments
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let window_id = arguments
+                    .get("window_id")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                let include_screenshot = arguments
+                    .get("include_screenshot")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let screenshot = if include_screenshot {
+                    json!({
+                        "present": true,
+                        "width": 1600,
+                        "height": 1200,
+                        "scale": 2.0
+                    })
+                } else {
+                    json!({
+                        "present": false,
+                        "width": null,
+                        "height": null,
+                        "scale": null
+                    })
+                };
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": "fake state" }],
+                    "structuredContent": {
+                        "app": { "bundleId": app },
+                        "window": { "id": window_id, "scale": 2.0 },
+                        "stateEpoch": 1,
+                        "snapshotId": format!("snapshot-swift-{window_id}"),
+                        "screenshot": screenshot
+                    },
+                    "isError": false
+                }));
+            }
+            Ok(json!({ "ok": true, "tool": tool }))
+        }
+
+        fn cancellation_safe(&self) -> bool {
+            true
+        }
+
+        fn supports_screenshot_evidence(&mut self) -> bool {
+            true
+        }
+
+        fn validate_target(&mut self, target: &ActionTarget) -> Result<(), CuaError> {
+            if target.app_bundle_id.trim().is_empty() || target.window_id.trim().is_empty() {
+                return Err(CuaError::app_denied(
+                    "app bundle and window are required before execution",
+                ));
+            }
+            Ok(())
+        }
+    }
+
     impl SidecarClient for GateSidecar {
         fn call_tool(&mut self, tool: &str, _arguments: &Value) -> Result<Value, CuaError> {
             let (lock, ready) = &*self.release;
@@ -3511,6 +3697,7 @@ mod tests {
                 event: SidecarEvent::frame(
                     "frame-1",
                     FrameEvent {
+                        window_id: "1".to_string(),
                         width: 1,
                         height: 1,
                         scale: 1.0,
@@ -3578,6 +3765,104 @@ mod tests {
                 .await
                 .is_err()
         );
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preview_grant_admits_matching_frames_and_clears_on_pause() {
+        let release = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
+        let runtime = BrokerRuntime::start(BrokerActor::new(
+            ControlState::Ready,
+            PreviewGrantSidecar {
+                release: release.clone(),
+            },
+        ));
+        let handle = runtime.handle();
+        initialize(&handle, "preview-client", "preview-session").await;
+        let request_id = "call-preview-client-preview-session-get_app_state".to_string();
+        let pending = call(
+            &handle,
+            "preview-client",
+            "preview-session",
+            crate::tools::TOOL_GET_APP_STATE,
+            json!({
+                "appBundleId": "com.example.app",
+                "windowId": 1,
+                "includeScreenshot": false
+            }),
+        )
+        .await;
+        let approval_id = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let snapshot = handle.snapshot().await.unwrap();
+                if let Some(approval) = snapshot.approvals.first() {
+                    break approval.approval_id.clone();
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        handle.approve(&approval_id).await.unwrap();
+        while !handle.shared().has_active_call() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let mailbox = handle.sidecar_event_mailbox();
+        let owner = ClientSessionKey::new("preview-client", "preview-session");
+        let preview_store = live_preview_store();
+        let session_frames = || lock_preview(&preview_store).session_frames(&owner);
+
+        let admissible = |encoding: &str, window_id: &str, width: u32| FrameEvent {
+            window_id: window_id.to_string(),
+            width,
+            height: 312,
+            scale: 2.0,
+            encoding: encoding.to_string(),
+            data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+
+        mailbox
+            .send(SidecarEventMessage {
+                request_id: request_id.clone(),
+                event: SidecarEvent::frame("frame-ok", admissible("jpeg", "1", 480)),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let frames = session_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].window_id, "1");
+
+        for event_id in ["frame-png", "frame-window", "frame-wide", "frame-stale-request"] {
+            let (encoding, window_id, width, req) = match event_id {
+                "frame-png" => ("png", "1", 480u32, request_id.as_str()),
+                "frame-window" => ("jpeg", "2", 480, request_id.as_str()),
+                "frame-wide" => ("jpeg", "1", 641, request_id.as_str()),
+                _ => ("jpeg", "1", 480, "no-such-request"),
+            };
+            mailbox
+                .send(SidecarEventMessage {
+                    request_id: req.to_string(),
+                    event: SidecarEvent::frame(event_id, admissible(encoding, window_id, width)),
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let frames = session_frames();
+            assert_eq!(frames.len(), 1, "unexpected frame count after {event_id}");
+            assert_eq!(frames[0].window_id, "1");
+        }
+
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        let response = pending.await.unwrap();
+        assert!(response.error.is_none());
+
+        handle.pause(None).await.unwrap();
+        assert!(session_frames().is_empty());
+
         runtime.shutdown().await.unwrap();
     }
 

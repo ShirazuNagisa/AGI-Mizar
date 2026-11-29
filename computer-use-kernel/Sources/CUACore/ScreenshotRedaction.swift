@@ -18,6 +18,10 @@ public struct CUAScreenshotRedactionPlan: Equatable, Sendable {
 public enum CUAScreenshotRedaction {
     public static let maxLongEdge = 1_600
     public static let jpegQuality = 0.8
+    /// Preview frames are a separate, smaller encoding than a verified screenshot.
+    public static let previewMaxLongEdge = 480
+    public static let previewJpegQuality = 0.7
+    public static let previewMaxBytes = 2 * 1024 * 1024
 
     public static func makePlan(
         windowFrame: CUARect,
@@ -25,7 +29,9 @@ public enum CUAScreenshotRedaction {
         imageWidth: Int,
         imageHeight: Int,
         secureFrames: [CUARect],
-        secureFieldScanComplete: Bool
+        secureFieldScanComplete: Bool,
+        maxLongEdge: Int = CUAScreenshotRedaction.maxLongEdge,
+        jpegQuality: Double = CUAScreenshotRedaction.jpegQuality
     ) throws -> CUAScreenshotRedactionPlan {
         guard secureFieldScanComplete else {
             throw CUAError.captureFailed("secure field 枚举不完整")
@@ -53,7 +59,7 @@ public enum CUAScreenshotRedaction {
             }
         }
 
-        let output = boundedOutputSize(width: imageWidth, height: imageHeight)
+        let output = boundedOutputSize(width: imageWidth, height: imageHeight, maxLongEdge: maxLongEdge)
         return CUAScreenshotRedactionPlan(
             imageWidth: imageWidth,
             imageHeight: imageHeight,
@@ -62,6 +68,64 @@ public enum CUAScreenshotRedaction {
             secureRectsPixels: masks,
             jpegQuality: jpegQuality
         )
+    }
+
+    /// Redact, shrink the long edge to 480, and encode JPEG q0.7.
+    ///
+    /// An incomplete secure-field scan throws and the caller must not send the
+    /// frame. The returned size is the encoded size, which the broker rejects
+    /// above 640 on the long edge.
+    public static func previewJPEG(
+        image: CGImage,
+        windowFrame: CUARect,
+        scale: Double,
+        secureFrames: [CUARect],
+        secureFieldScanComplete: Bool
+    ) throws -> (data: Data, width: Int, height: Int) {
+        let plan = try makePlan(
+            windowFrame: windowFrame,
+            scale: scale,
+            imageWidth: image.width,
+            imageHeight: image.height,
+            secureFrames: secureFrames,
+            secureFieldScanComplete: secureFieldScanComplete,
+            maxLongEdge: previewMaxLongEdge,
+            jpegQuality: previewJpegQuality
+        )
+        guard let redacted = redact(image, plan: plan) else {
+            throw CUAError.captureFailed("预览打码失败")
+        }
+        guard let scaled = scaleImage(redacted, width: plan.outputWidth, height: plan.outputHeight) else {
+            throw CUAError.captureFailed("预览缩放失败")
+        }
+        let data = try encodeJPEG(scaled, quality: plan.jpegQuality)
+        guard data.count <= previewMaxBytes else {
+            throw CUAError.captureFailed("预览帧超过 2 MiB")
+        }
+        return (data, plan.outputWidth, plan.outputHeight)
+    }
+
+    public static func image(from data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    public static func scaleImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+        if image.width == width && image.height == height { return image }
+        guard width > 0, height > 0, let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
     }
 
     public static func clip(_ rect: CUARect, to bounds: CUARect) -> CUARect? {

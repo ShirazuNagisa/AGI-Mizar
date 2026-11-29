@@ -31,6 +31,19 @@ interface RecentSessionsProps {
  * A GUI-created transcript is still a session. Say "Claude 桌面" / "Codex 桌面"
  * when the source is known, and keep Claude's desktop rows read-only.
  */
+/** The rows this page actually lists. The picture-in-picture uses the same set. */
+export function visibleAgentSessions(
+  engine: EngineId,
+  surface: AgentSurface | null,
+  sessions: Session[],
+): Session[] {
+  const tab = tabFor(engine, surface)
+  return sessions
+    .filter((session) => sessionOnSurface(session, tab) && session.origin === null)
+    .sort((left, right) => right.updated_at - left.updated_at)
+    .slice(0, 8)
+}
+
 export function RecentSessions({
   engine,
   surface,
@@ -39,11 +52,7 @@ export function RecentSessions({
   focusSession,
   onFocusSessionConsumed,
 }: RecentSessionsProps) {
-  const tab = tabFor(engine, surface)
-  const rows = sessions
-    .filter((session) => sessionOnSurface(session, tab) && session.origin === null)
-    .sort((left, right) => right.updated_at - left.updated_at)
-    .slice(0, 8)
+  const rows = visibleAgentSessions(engine, surface, sessions)
   const [open, setOpen] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)

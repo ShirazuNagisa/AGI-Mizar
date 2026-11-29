@@ -10,6 +10,7 @@ pub mod broker;
 pub mod contract;
 pub mod error;
 pub mod frame;
+pub mod preview_frames;
 pub mod protocol;
 pub mod sidecar;
 #[cfg(unix)]
@@ -32,6 +33,10 @@ pub use broker::{
 #[cfg(unix)]
 pub use broker::{SidecarEventMailbox, SidecarEventMessage};
 pub use error::{CuaError, CuaErrorCode, FrameError};
+pub use preview_frames::{
+    frame_is_admissible, live_preview_store, PreviewFrameStore, PreviewFrameView,
+    MAX_FRAME_BYTES, MAX_FRAME_EDGE,
+};
 pub use state::{
     ApprovalRecord, ApprovalView, BrokerSnapshot, BrokerState, CleanupPlan, ClientSession,
     ClientSessionKey, ControlState, StateTransitionError, TransitionOutcome,

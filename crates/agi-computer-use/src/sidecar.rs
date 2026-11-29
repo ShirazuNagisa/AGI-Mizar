@@ -380,6 +380,7 @@ impl SidecarClient for StdioSidecar {
         let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
+        session.release_retained_event_request();
         if session.control_released {
             return Ok(());
         }
@@ -436,6 +437,7 @@ struct Session {
     stderr_tail: StderrTail,
     next_request_id: u64,
     control_released: bool,
+    retained_event_request: Option<u64>,
     /// Negotiated during `initialize`; false unless the kernel explicitly
     /// advertised `screenshot-evidence`.
     screenshot_evidence: bool,
@@ -598,6 +600,7 @@ impl Session {
             stderr_tail,
             next_request_id: 1,
             control_released: false,
+            retained_event_request: None,
             screenshot_evidence: false,
             event_handle,
         })
@@ -703,7 +706,7 @@ impl Session {
             })?;
         let result = self.call_tool_with_id(id, tool, arguments, timeout, None);
         if bound {
-            self.clear_event_request(id);
+            self.retain_event_request(id);
         }
         result
     }
@@ -738,7 +741,7 @@ impl Session {
             cancel,
         );
         if bound {
-            self.clear_event_request(id);
+            self.retain_event_request(id);
         }
         result
     }
@@ -826,6 +829,21 @@ impl Session {
     fn clear_event_request(&mut self, stdio_request_id: u64) {
         if let Some(handle) = self.event_handle.as_mut() {
             handle.clear_request(stdio_request_id);
+        }
+    }
+
+    fn retain_event_request(&mut self, stdio_request_id: u64) {
+        if let Some(previous) = self.retained_event_request {
+            if previous != stdio_request_id {
+                self.clear_event_request(previous);
+            }
+        }
+        self.retained_event_request = Some(stdio_request_id);
+    }
+
+    fn release_retained_event_request(&mut self) {
+        if let Some(stdio_request_id) = self.retained_event_request.take() {
+            self.clear_event_request(stdio_request_id);
         }
     }
 
