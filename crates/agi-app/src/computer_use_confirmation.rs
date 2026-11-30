@@ -79,6 +79,21 @@ impl LocalPresence {
             LockState::Unlocked | LockState::Unreported => true,
         }
     }
+
+    /// Whether an approval alert may be *shown* at all.
+    ///
+    /// The foreground is deliberately not part of this check: a person sitting
+    /// at an unlocked console must be able to see the request even when another
+    /// app owns the screen, otherwise the alert is invisible and the call dies
+    /// as a denial nobody saw. The explicit click is still the consent; the
+    /// frontmost-only rule stays in [`Self::permits_confirmation`], which gates
+    /// the per-session shortcut and the takeover button.
+    fn permits_alert(self) -> bool {
+        if self.on_console != Some(true) || self.login_done != Some(true) {
+            return false;
+        }
+        matches!(self.lock_state, LockState::Unlocked | LockState::Unreported)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,12 +129,20 @@ impl ConfirmationOutcome {
     }
 
     fn decision(self) -> ConfirmationDecision {
-        if !self.before.permits_confirmation() || !self.after.permits_confirmation() {
+        if !self.before.permits_alert() || !self.after.permits_alert() {
             return ConfirmationDecision::Deny;
         }
         match self.choice {
             ConfirmationChoice::ExplicitAllow => ConfirmationDecision::Allow,
-            ConfirmationChoice::Takeover => ConfirmationDecision::Takeover,
+            // Handing the turn to the person needs them in this window: a
+            // takeover chosen while another app owns the screen is a denial.
+            ConfirmationChoice::Takeover => {
+                if self.before.app_active && self.after.app_active {
+                    ConfirmationDecision::Takeover
+                } else {
+                    ConfirmationDecision::Deny
+                }
+            }
             ConfirmationChoice::DenyOrDismiss => ConfirmationDecision::Deny,
         }
     }
@@ -256,8 +279,16 @@ fn show_confirmation(
 
     let mtm = MainThreadMarker::new()
         .ok_or_else(|| "native confirmation must run on the AppKit main thread".to_string())?;
-    let before = current_local_presence(mtm);
-    if !before.permits_confirmation() {
+    let mut before = current_local_presence(mtm);
+    if !before.app_active {
+        // A person is at the unlocked console, but another app owns the
+        // foreground: an alert nobody can see is the same as a denial. Bring
+        // this window forward, then re-read presence so the ordinary gate still
+        // decides — activation alone never grants anything.
+        bring_to_front(mtm);
+        before = current_local_presence(mtm);
+    }
+    if !before.permits_alert() {
         return Ok(ConfirmationDecision::Deny);
     }
 
@@ -271,6 +302,24 @@ fn show_confirmation(
     .decision())
 }
 
+/// Make this app frontmost before its alert runs.
+///
+/// Called only when the console already looks attended (on console, logged in,
+/// unlocked) and the sole missing signal is the foreground. Bounded wait: if
+/// AppKit does not hand focus back, the presence re-read denies as before.
+#[cfg(target_os = "macos")]
+fn bring_to_front(mtm: objc2::MainThreadMarker) {
+    use objc2_app_kit::NSApplication;
+
+    let app = NSApplication::sharedApplication(mtm);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while !app.isActive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn run_native_alert(
     mtm: objc2::MainThreadMarker,
@@ -281,6 +330,7 @@ fn run_native_alert(
 ) -> Result<ConfirmationChoice, String> {
     use objc2_app_kit::{
         NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn,
+        NSFloatingWindowLevel,
     };
     use objc2_foundation::NSString;
 
@@ -301,6 +351,13 @@ fn run_native_alert(
     deny.setKeyEquivalent(&NSString::from_str("\u{1b}"));
     allow.setKeyEquivalent(&NSString::from_str(""));
     let _ = alert.window().makeFirstResponder(Some(deny.as_ref()));
+
+    // Float above whatever app currently owns the screen. The person is at an
+    // unlocked console (checked before this call); the alert must be visible
+    // even if the window behind it is not frontmost.
+    let window = alert.window();
+    window.setLevel(NSFloatingWindowLevel);
+    window.orderFrontRegardless();
 
     let response = alert.runModal();
     if response == NSAlertSecondButtonReturn {
@@ -507,6 +564,44 @@ mod tests {
             login_done: Some(true),
             lock_state: LockState::Unlocked,
             app_active: true,
+        }
+    }
+
+    #[test]
+    fn an_alert_may_be_shown_while_another_app_is_frontmost() {
+        let backgrounded = LocalPresence {
+            app_active: false,
+            ..present()
+        };
+
+        // The shortcut and the takeover button still need this window in front…
+        assert!(!backgrounded.permits_confirmation());
+        // …but the alert itself must be visible, or nobody can answer it.
+        assert!(backgrounded.permits_alert());
+        assert!(present().permits_alert());
+    }
+
+    #[test]
+    fn a_locked_or_off_console_session_never_shows_an_alert() {
+        for broken in [
+            LocalPresence {
+                on_console: Some(false),
+                ..present()
+            },
+            LocalPresence {
+                login_done: Some(false),
+                ..present()
+            },
+            LocalPresence {
+                lock_state: LockState::Locked,
+                ..present()
+            },
+            LocalPresence {
+                lock_state: LockState::Unknown,
+                ..present()
+            },
+        ] {
+            assert!(!broken.permits_alert());
         }
     }
 
