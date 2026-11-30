@@ -2884,7 +2884,9 @@ mod tests {
                 .wait_timeout_while(released, Duration::from_secs(5), |released| !*released)
                 .unwrap();
             if !*released {
-                return Err(CuaError::sidecar_unavailable("test preview sidecar gate timed out"));
+                return Err(CuaError::sidecar_unavailable(
+                    "test preview sidecar gate timed out",
+                ));
             }
             if tool == crate::tools::TOOL_GET_APP_STATE {
                 let app = arguments
@@ -4149,7 +4151,12 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].window_id, "1");
 
-        for event_id in ["frame-png", "frame-window", "frame-wide", "frame-stale-request"] {
+        for event_id in [
+            "frame-png",
+            "frame-window",
+            "frame-wide",
+            "frame-stale-request",
+        ] {
             let (encoding, window_id, width, req) = match event_id {
                 "frame-png" => ("png", "1", 480u32, request_id.as_str()),
                 "frame-window" => ("jpeg", "2", 480, request_id.as_str()),

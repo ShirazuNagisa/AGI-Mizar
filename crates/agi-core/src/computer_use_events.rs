@@ -59,8 +59,8 @@ impl EventBindings {
     }
 
     fn bridge_request_for_event(&self, event_id: &str) -> Option<String> {
-        let native_request_id = native_progress_request_id(event_id)
-            .or_else(|| native_frame_request_id(event_id))?;
+        let native_request_id =
+            native_progress_request_id(event_id).or_else(|| native_frame_request_id(event_id))?;
         self.by_native_request.get(&native_request_id).cloned()
     }
 }
@@ -395,7 +395,9 @@ mod tests {
         let mut bindings = EventBindings::default();
         bindings.bind(7, "bridge-request-7");
         assert_eq!(
-            bindings.bridge_request_for_event("cua-frame:7:3").as_deref(),
+            bindings
+                .bridge_request_for_event("cua-frame:7:3")
+                .as_deref(),
             Some("bridge-request-7")
         );
         assert_eq!(bindings.bridge_request_for_event("cua-frame:8:0"), None);

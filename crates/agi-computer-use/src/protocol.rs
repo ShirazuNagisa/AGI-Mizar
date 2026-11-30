@@ -562,9 +562,8 @@ where
         {
             let mut out = Vec::new();
             while let Some(byte) = seq.next_element::<u64>()? {
-                let byte = u8::try_from(byte).map_err(|_| {
-                    A::Error::custom("frame byte is outside 0..=255")
-                })?;
+                let byte = u8::try_from(byte)
+                    .map_err(|_| A::Error::custom("frame byte is outside 0..=255"))?;
                 out.push(byte);
             }
             Ok(out)

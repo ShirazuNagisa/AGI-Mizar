@@ -105,7 +105,9 @@ impl PreviewFrameStore {
             .map(|((_, window_id), frame)| (window_id.clone(), frame))
             .collect();
         frames.sort_by(|left, right| {
-            right.1.captured_at_unix_ms
+            right
+                .1
+                .captured_at_unix_ms
                 .cmp(&left.1.captured_at_unix_ms)
                 .then_with(|| right.1.sequence.cmp(&left.1.sequence))
         });
@@ -198,8 +200,12 @@ pub fn live_preview_store() -> Arc<Mutex<PreviewFrameStore>> {
         .clone()
 }
 
-pub fn lock_preview(store: &Arc<Mutex<PreviewFrameStore>>) -> std::sync::MutexGuard<'_, PreviewFrameStore> {
-    store.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+pub fn lock_preview(
+    store: &Arc<Mutex<PreviewFrameStore>>,
+) -> std::sync::MutexGuard<'_, PreviewFrameStore> {
+    store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn encode_base64(data: &[u8]) -> String {

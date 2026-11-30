@@ -36,8 +36,8 @@ pub use broker::{
 pub use broker::{SidecarEventMailbox, SidecarEventMessage};
 pub use error::{CuaError, CuaErrorCode, FrameError};
 pub use preview_frames::{
-    frame_is_admissible, live_preview_store, PreviewFrameStore, PreviewFrameView,
-    MAX_FRAME_BYTES, MAX_FRAME_EDGE,
+    frame_is_admissible, live_preview_store, PreviewFrameStore, PreviewFrameView, MAX_FRAME_BYTES,
+    MAX_FRAME_EDGE,
 };
 pub use protocol::{
     DshCallActivity, DshCallActivitySnapshot, DshCallIdentity, DshCallPhase, DshCallProof,
