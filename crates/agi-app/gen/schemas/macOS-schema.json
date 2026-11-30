@@ -213,6 +213,12 @@
           "markdownDescription": "Take over exactly one displayed DSH Computer Use activity after the main kernel origin, active enrollment owner, and scoped broker identity checks."
         },
         {
+          "description": "Read the PNG bytes of an application icon by bundle id for the in-page Computer Use activity card.",
+          "type": "string",
+          "const": "allow-computer-use-app-icon",
+          "markdownDescription": "Read the PNG bytes of an application icon by bundle id for the in-page Computer Use activity card."
+        },
+        {
           "description": "Read metadata-only audit records from the active DSH-owned Computer Use broker.",
           "type": "string",
           "const": "allow-computer-use-control-audit-tail",

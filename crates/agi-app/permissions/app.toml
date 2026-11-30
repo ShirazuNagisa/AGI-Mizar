@@ -139,3 +139,8 @@ commands.allow = ["computer_use_pip_snapshot"]
 identifier = "allow-settings-window-open"
 description = "Open the settings window, or bring it forward on one of its tabs."
 commands.allow = ["settings_window_open"]
+
+[[permission]]
+identifier = "allow-computer-use-app-icon"
+description = "Read the PNG bytes of an application icon by bundle id for the in-page Computer Use activity card."
+commands.allow = ["computer_use_app_icon"]

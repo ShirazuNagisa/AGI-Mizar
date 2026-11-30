@@ -39,6 +39,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_icons;
 #[cfg(target_os = "macos")]
 mod computer_use_confirmation;
 #[cfg(target_os = "macos")]
@@ -492,6 +493,7 @@ fn main() {
             computer_use_dsh::computer_use_session_approval_set,
             #[cfg(target_os = "macos")]
             computer_use_hud::computer_use_hud_snapshot,
+            app_icons::computer_use_app_icon,
         ])
         .setup(move |app| {
             // Windows cannot draw a window without WebView2, and this build has

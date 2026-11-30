@@ -7,12 +7,12 @@ import type {
   EngineStatus,
   Kernel,
   Session,
-  TurnRecord,
 } from '../api'
 import { ENGINE_INSTALL_HINTS } from '../engines'
 import { sessionOnSurface, type AgentTab } from '../navigation'
 import { formatAmount } from '../format'
 import { Button } from './ui/button'
+import { SessionMessages } from '@/pages/agent/SessionMessages'
 import { Toolbar } from './Toolbar'
 import { DshPluginHint } from './DshPluginHint'
 import {
@@ -504,83 +504,6 @@ function RecentSessions({
         })}
       </div>
     </section>
-  )
-}
-
-function SessionMessages({ kernel, session }: { kernel: Kernel; session: string }) {
-  const [rows, setRows] = useState<TurnRecord[] | null>(null)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    let cancelled = false
-    let timer: number | undefined
-
-    async function load() {
-      try {
-        const next = await kernel.send<TurnRecord[]>({
-          op: 'messages',
-          session,
-          limit: 50,
-        })
-        if (!cancelled) {
-          setRows(next)
-          setError(null)
-        }
-      } catch (reason) {
-        if (!cancelled) setError(failureMessage(reason, '读不到消息'))
-      }
-      if (!cancelled) {
-        timer = window.setTimeout(() => void load(), 1500)
-      }
-    }
-
-    setRows(null)
-    void load()
-    return () => {
-      cancelled = true
-      if (timer !== undefined) window.clearTimeout(timer)
-    }
-  }, [kernel, session])
-
-  useEffect(() => {
-    return kernel.subscribe((event) => {
-      if (event.type !== 'record_appended' || event.session !== session) return
-      setRows((current) => {
-        const next = (current ?? []).filter((row) => row.seq !== event.record.seq)
-        next.push(event.record)
-        next.sort((left, right) => left.seq - right.seq)
-        return next.slice(-50)
-      })
-    }, () => {})
-  }, [kernel, session])
-
-  if (error !== null) {
-    return <p className="mt-2 text-[10px] leading-5 text-muted-foreground">{error}</p>
-  }
-  if (rows === null) {
-    return <p className="mt-2 text-[10px] leading-5 text-muted-foreground">读取中…</p>
-  }
-  const visible = rows
-    .filter((row) => row.text !== null && row.text.trim() !== '')
-    .slice(-20)
-  if (visible.length === 0) {
-    return <p className="mt-2 text-[10px] leading-5 text-muted-foreground">还没有可显示的消息。</p>
-  }
-  return (
-    <div className="mt-2 max-h-56 overflow-y-auto border border-foreground/10 px-2 py-1.5">
-      {visible.map((row) => (
-        <div key={row.seq} className="py-1 text-[11px] leading-5">
-          <span className="mr-2 shrink-0 text-[9px] uppercase tracking-[1px] text-muted-foreground">
-            {row.kind === 'user_message'
-              ? '你'
-              : row.kind === 'assistant_message'
-                ? 'Agent'
-                : '记录'}
-          </span>
-          <span className="whitespace-pre-wrap text-foreground/90">{row.text}</span>
-        </div>
-      ))}
-    </div>
   )
 }
 

@@ -313,6 +313,7 @@ export interface PipActivity {
   }
   tool?: string
   phase: PipActivityPhase
+  appBundleId?: string | null
   windowId?: string | null
   pointer?: { x: number; y: number } | null
 }

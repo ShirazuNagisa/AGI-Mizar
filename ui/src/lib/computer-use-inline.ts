@@ -1,0 +1,260 @@
+/**
+ * The inline Computer Use card's pure layer.
+ *
+ * The transcript arrives as a flat list of `TurnRecord`s; this module groups
+ * them into turns, recognises the Computer Use tools among them, renders a
+ * tool call as the one line the card shows, and decides which preview frame
+ * belongs to which turn.
+ *
+ * Everything here is pure: the React layer owns timing, polling and caching.
+ */
+import type { TurnRecord } from '@/api'
+
+/** How the mark on the app icon reads. */
+export type CuCardStatus = 'running' | 'ok' | 'failed'
+
+/** One preview frame, already decoded to a data URL. */
+export interface CuCard {
+  /** DSH turn the frame belongs to. */
+  turn: number
+  windowId: string
+  appBundleId: string | null
+  appName: string | null
+  /** `data:image/jpeg;base64,…` */
+  src: string
+  /** Frame size in pixels, so the card keeps the window's aspect. */
+  frameWidth: number
+  frameHeight: number
+  capturedAtMs: number
+  status: CuCardStatus
+}
+
+/** One Computer Use tool call, as the muted line under the card. */
+export interface CuToolLine {
+  turn: number
+  /** Tool name without the MCP prefix. */
+  name: string
+  /** One line, already truncated by the caller if needed. */
+  summary: string
+  atMs: number
+}
+
+/** One turn of the transcript, as the message list draws it. */
+export interface TurnBlock {
+  turn: number
+  records: TurnRecord[]
+  user: TurnRecord | null
+  assistantText: string[]
+  tools: CuToolLine[]
+  card: CuCard | null
+  startedAtMs: number | null
+  endedAtMs: number | null
+  durationMs: number | null
+  running: boolean
+}
+
+/** Prefixes the DSH record uses for the managed Computer Use MCP server. */
+export const CU_TOOL_PREFIXES = [
+  'mcp__agi_mizar_computer_use__',
+  'agi_mizar_computer_use__',
+  'computer_use__',
+  'computer-use__',
+] as const
+
+/** `true` when this tool name is one of the eleven Computer Use tools. */
+export function isComputerUseTool(name: string): boolean {
+  return CU_TOOL_PREFIXES.some((prefix) => name.startsWith(prefix))
+}
+
+/** The tool's own name, without the MCP server prefix. */
+export function computerUseToolName(name: string): string {
+  for (const prefix of CU_TOOL_PREFIXES) {
+    if (name.startsWith(prefix)) return name.slice(prefix.length)
+  }
+  return name
+}
+
+/**
+ * One line for a Computer Use call.
+ *
+ * The card shows a sentence, not a JSON blob: the arguments are parsed when
+ * they are JSON and reduced to the few values a person reads (which app, where
+ * the click went, what was typed). Anything unparseable falls back to the tool
+ * name, never to a wall of text.
+ */
+export function toolSummary(name: string, args: string | null): string {
+  const tool = computerUseToolName(name)
+  const parsed = parseArguments(args)
+  switch (tool) {
+    case 'list_apps':
+      return '列出应用'
+    case 'get_app_state': {
+      const app = stringField(parsed, 'appBundleId') ?? stringField(parsed, 'app')
+      return app === null ? '查看窗口' : `查看 ${app} 窗口`
+    }
+    case 'click': {
+      const x = numberField(parsed, 'x')
+      const y = numberField(parsed, 'y')
+      return x === null || y === null ? '点击' : `点击 (${x}, ${y})`
+    }
+    case 'type_text': {
+      const text = stringField(parsed, 'text')
+      return text === null ? '输入文本' : `输入 “${truncate(text, 24)}”`
+    }
+    case 'press_key': {
+      const key = stringField(parsed, 'key')
+      return key === null ? '按键' : `按键 ${key}`
+    }
+    case 'scroll':
+      return '滚动'
+    case 'drag':
+      return '拖动'
+    case 'paste':
+      return '粘贴'
+    case 'set_value':
+      return '设置值'
+    case 'select_text':
+      return '选择文本'
+    case 'perform_secondary_action':
+      return '次级操作'
+    default:
+      return tool
+  }
+}
+
+/** "41秒", "2分03秒". */
+export function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000))
+  if (total < 60) return `${total}秒`
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  return `${minutes}分${String(seconds).padStart(2, '0')}秒`
+}
+
+/** The cache key for one turn's card. */
+export function cardKey(session: string, turn: number): string {
+  return `${session}\u0000${turn}`
+}
+
+/**
+ * Group the flat record list into turns.
+ *
+ * Records without a turn number (notices) are ignored: the card is about one
+ * turn, and a notice has none. Assistant text is kept in order; the caller
+ * decides how to place it around the card.
+ */
+export function groupTurns(rows: TurnRecord[]): TurnBlock[] {
+  const byTurn = new Map<number, TurnBlock>()
+  for (const row of rows) {
+    if (row.turn === null) continue
+    let block = byTurn.get(row.turn)
+    if (block === undefined) {
+      block = {
+        turn: row.turn,
+        records: [],
+        user: null,
+        assistantText: [],
+        tools: [],
+        card: null,
+        startedAtMs: null,
+        endedAtMs: null,
+        durationMs: null,
+        running: false,
+      }
+      byTurn.set(row.turn, block)
+    }
+    block.records.push(row)
+    switch (row.kind) {
+      case 'user_message':
+        block.user = row
+        break
+      case 'assistant_message':
+        if (row.text !== null && row.text.trim() !== '') block.assistantText.push(row.text)
+        break
+      case 'tool_call':
+        if (row.tool !== null && isComputerUseTool(row.tool.name)) {
+          block.tools.push({
+            turn: row.turn,
+            name: computerUseToolName(row.tool.name),
+            summary: toolSummary(row.tool.name, row.tool.arguments),
+            atMs: row.time,
+          })
+        }
+        break
+      case 'turn_start':
+        block.startedAtMs = row.time
+        break
+      case 'turn_end':
+        block.endedAtMs = row.time
+        break
+      default:
+        break
+    }
+  }
+  const blocks = [...byTurn.values()].sort((left, right) => left.turn - right.turn)
+  for (const block of blocks) {
+    block.running = block.endedAtMs === null
+    block.durationMs =
+      block.startedAtMs !== null && block.endedAtMs !== null
+        ? Math.max(0, block.endedAtMs - block.startedAtMs)
+        : null
+  }
+  return blocks
+}
+
+/** Keep the newest frame per turn; the card follows the latest action. */
+export function upsertCard(store: Map<string, CuCard>, card: CuCard): void {
+  const key = cardKey('', card.turn)
+  const previous = store.get(key)
+  if (previous === undefined || card.capturedAtMs >= previous.capturedAtMs) {
+    store.set(key, card)
+  }
+}
+
+/** The status a finished turn's card should carry. */
+export function cardStatusOf(rows: TurnRecord[], turn: number): CuCardStatus {
+  let status: CuCardStatus = 'ok'
+  for (const row of rows) {
+    if (row.turn !== turn || row.kind !== 'tool_result' || row.tool === null) continue
+    if (!isComputerUseTool(row.tool.name)) continue
+    // The badge follows the latest action, so a later result replaces an
+    // earlier one instead of latching 'failed' for the whole turn.
+    if (row.tool.output === null) continue
+    status = looksLikeFailure(row.tool.output) ? 'failed' : 'ok'
+  }
+  return status
+}
+
+function looksLikeFailure(output: string): boolean {
+  const head = output.trim().slice(0, 200).toLowerCase()
+  return head.startsWith('error') || head.includes('"error"') || head.includes('denied')
+}
+
+function parseArguments(args: string | null): Record<string, unknown> | null {
+  if (args === null || args.trim() === '') return null
+  try {
+    const value = JSON.parse(args) as unknown
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      return value as Record<string, unknown>
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function stringField(source: Record<string, unknown> | null, key: string): string | null {
+  if (source === null) return null
+  const value = source[key]
+  return typeof value === 'string' && value !== '' ? value : null
+}
+
+function numberField(source: Record<string, unknown> | null, key: string): number | null {
+  if (source === null) return null
+  const value = source[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function truncate(value: string, limit: number): string {
+  return value.length <= limit ? value : `${value.slice(0, limit)}…`
+}
