@@ -71,6 +71,15 @@ public enum ToolRegistry {
         args[key]?.boolValue ?? def
     }
 
+    /// Windows `list_apps` spells out per app, and how long a title may be.
+    /// The text is what a model reads; a chatty app must not bury the others.
+    static let maxWindowsPerApp = 5
+    static let maxTitleLength = 48
+
+    static func shortTitle(_ title: String) -> String {
+        title.count <= maxTitleLength ? title :String(title.prefix(maxTitleLength)) + "…"
+    }
+
     private static func strictInt(_ args: [String: JSONValue], _ key: String) throws -> Int? {
         guard let value = args[key] else { return nil }
         guard case .number(let number) = value,
@@ -189,6 +198,22 @@ public enum ToolRegistry {
                     line += info.isRunning ? " 运行中 windows=\(info.windowCount)" : " 已安装"
                     if let path = info.path, info.isRunning == false { line += " \(path)" }
                     lines.append(line)
+                    // `get_app_state` is keyed by window id, and the id only
+                    // existed in `structuredContent`: a model reading just this
+                    // text had no way to name a window. Cap the list so a
+                    // browser with thirty tabs cannot bury every other app.
+                    for window in info.windows.prefix(Self.maxWindowsPerApp) {
+                        var row = "    window \(window.id)"
+                        if let title = window.title, !title.isEmpty {
+                            row += " \"\(Self.shortTitle(title))\""
+                        }
+                        row += " \(Int(window.frame.width))x\(Int(window.frame.height))"
+                        if !window.isOnScreen { row += "（不在当前桌面）" }
+                        lines.append(row)
+                    }
+                    if info.windows.count > Self.maxWindowsPerApp {
+                        lines.append("    … 另有 \(info.windows.count - Self.maxWindowsPerApp) 个窗口")
+                    }
                 }
                 return ToolResult(text: lines.joined(separator: "\n"),
                                   structured: structuredApps(apps))
