@@ -39,11 +39,17 @@ function runningCount(sessions: Session[], engine: EngineId): number {
   ).length
 }
 
-function engineLamp(status: EngineStatus | undefined): { state: 'on' | 'off' | 'absent'; label: string } {
+/** Lamp label follows `engaged`; only DSH calls its idle state「未连接」. */
+function engineLamp(
+  status: EngineStatus | undefined,
+  engine: EngineId,
+): { state: 'on' | 'off' | 'absent'; label: string } {
   const engaged = status?.engaged === true
   const installed = status?.available ?? true
-  if (engaged) return { state: 'on', label: '已连接' }
-  if (installed) return { state: 'off', label: '未连接' }
+  const live = engine === 'dsh' ? '已连接' : '运行中'
+  const idle = engine === 'dsh' ? '未连接' : '空闲'
+  if (engaged) return { state: 'on', label: live }
+  if (installed) return { state: 'off', label: idle }
   return { state: 'absent', label: '本机未安装' }
 }
 
@@ -107,7 +113,7 @@ export function Sidebar({
         <nav className="flex flex-col gap-0.5">
           {AGENTS.map(({ engine }) => {
             const status = engines.find((row) => row.engine === engine)
-            const lamp = engineLamp(status)
+            const lamp = engineLamp(status, engine)
             const running = runningCount(sessions, engine)
             const Mark = ENGINE_MARKS[engine]
             return (
