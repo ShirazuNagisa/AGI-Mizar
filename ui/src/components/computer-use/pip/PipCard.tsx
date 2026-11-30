@@ -24,6 +24,19 @@ export function PipCard({
   cardRef: (node: HTMLElement | null) => void
 }) {
   const height = pipCardHeight(card.frame)
+  // `object-contain` letterboxes a card whose aspect was clamped (96..132).
+  // The pointer is normalized to the *image*, so map it into the drawn box,
+  // not into the card.
+  const content = (() => {
+    const frame = card.frame
+    if (frame === null || !(frame.width > 0) || !(frame.height > 0)) {
+      return { x: 0, y: 0, w: PIP_CARD_W, h: height }
+    }
+    const scale = Math.min(PIP_CARD_W / frame.width, height / frame.height)
+    const w = frame.width * scale
+    const h = frame.height * scale
+    return { x: (PIP_CARD_W - w) / 2, y: (height - h) / 2, w, h }
+  })()
   const imgRef = useRef<HTMLImageElement>(null)
   const [broken, setBroken] = useState(false)
   const [badge, setBadge] = useState(false)
@@ -99,7 +112,7 @@ export function PipCard({
         pointer={card.pointer}
         action={card.action}
         shown={badge}
-        size={{ w: PIP_CARD_W, h: height }}
+        box={content}
       />
     </article>
   )

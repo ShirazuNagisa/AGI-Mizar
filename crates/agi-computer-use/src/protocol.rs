@@ -370,6 +370,44 @@ pub enum DshCallPhase {
     Paused,
 }
 
+/// Where the Agent acted inside the approved window, normalized to `0..=1`.
+///
+/// The broker derives it from the same screenshot geometry it validates for
+/// coordinate input. Both components are finite and clamped into the window,
+/// so the picture-in-picture can multiply them by the card size without a
+/// second unit conversion. It is carried only while the call that produced it
+/// is still running.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DshCallPointer {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl DshCallPointer {
+    /// A window-relative point clamped into the window.
+    ///
+    /// Returns `None` instead of guessing when either component is not finite,
+    /// so a malformed argument can never become a drawable pointer.
+    pub fn normalized(x: f64, y: f64) -> Option<Self> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        Some(Self {
+            x: x.clamp(0.0, 1.0),
+            y: y.clamp(0.0, 1.0),
+        })
+    }
+
+    /// Both components are finite and inside `0..=1`, so the UI can draw it.
+    pub fn is_normalized(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && (0.0..=1.0).contains(&self.x)
+            && (0.0..=1.0).contains(&self.y)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DshCallActivity {
@@ -387,6 +425,10 @@ pub struct DshCallActivity {
     pub app_bundle_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_id: Option<String>,
+    /// Only present while a coordinate-bearing call is running; settled calls
+    /// never carry it, so no stale arrow is drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<DshCallPointer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -806,6 +848,7 @@ mod tests {
             percent: Some(12.5),
             app_bundle_id: Some("com.example.app".to_string()),
             window_id: Some("42".to_string()),
+            pointer: DshCallPointer::normalized(0.125, 0.5),
         };
         let json = serde_json::to_value(&activity).unwrap();
         assert_eq!(json["identity"]["sessionId"], "dsh-session");
@@ -815,10 +858,44 @@ mod tests {
         assert_eq!(json["percent"], 12.5);
         assert_eq!(json["appBundleId"], "com.example.app");
         assert_eq!(json["windowId"], "42");
+        assert_eq!(json["pointer"]["x"], 0.125);
+        assert_eq!(json["pointer"]["y"], 0.5);
         assert_eq!(
             serde_json::to_value(DshCallPhase::Takeover).unwrap(),
             json!("takeover")
         );
+
+        // A settled activity omits the key entirely rather than sending null.
+        let settled = DshCallActivity {
+            pointer: None,
+            ..activity
+        };
+        assert!(serde_json::to_value(&settled)
+            .unwrap()
+            .get("pointer")
+            .is_none());
+    }
+
+    #[test]
+    fn pointer_normalization_clamps_and_rejects_non_finite_points() {
+        assert_eq!(
+            DshCallPointer::normalized(0.25, 0.75),
+            Some(DshCallPointer { x: 0.25, y: 0.75 })
+        );
+        assert_eq!(
+            DshCallPointer::normalized(-3.0, 4.0),
+            Some(DshCallPointer { x: 0.0, y: 1.0 }),
+            "points outside the window clamp to its edge"
+        );
+        assert_eq!(DshCallPointer::normalized(f64::NAN, 0.5), None);
+        assert_eq!(DshCallPointer::normalized(0.5, f64::INFINITY), None);
+        assert!(!DshCallPointer { x: 2.0, y: 0.5 }.is_normalized());
+        assert!(!DshCallPointer {
+            x: f64::NAN,
+            y: 0.5
+        }
+        .is_normalized());
+        assert!(DshCallPointer { x: 0.0, y: 1.0 }.is_normalized());
     }
 
     #[test]

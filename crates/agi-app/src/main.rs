@@ -319,13 +319,6 @@ fn attach_kernel(
     window.navigate(parsed).map_err(|error| error.to_string())?;
     startup::note("window: kernel page loaded");
 
-    // The floating Computer Use window is retired. `attach` creates nothing;
-    // the toolbox switch still calls show/hide, which do nothing without it.
-    #[cfg(target_os = "macos")]
-    if let Err(error) = computer_use_hud::attach(app, core.preferences_tool_prefs().computer_use) {
-        startup::note(&format!("hud: {error}"));
-    }
-
     // Register the toolbox's Computer Use lifecycle hooks and, when the switch
     // was left on, reconcile it in the background. Never blocks this thread.
     #[cfg(target_os = "macos")]
@@ -497,12 +490,6 @@ fn main() {
             computer_use_dsh::computer_use_session_approval_get,
             #[cfg(target_os = "macos")]
             computer_use_dsh::computer_use_session_approval_set,
-            #[cfg(target_os = "macos")]
-            computer_use_hud::computer_use_hud_show,
-            #[cfg(target_os = "macos")]
-            computer_use_hud::computer_use_hud_hide,
-            #[cfg(target_os = "macos")]
-            computer_use_hud::computer_use_hud_toggle,
             #[cfg(target_os = "macos")]
             computer_use_hud::computer_use_hud_snapshot,
         ])
@@ -799,18 +786,10 @@ fn main() {
     });
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{WINDOW_DEFAULT_HEIGHT, WINDOW_DEFAULT_WIDTH, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
-
-    #[test]
-    // The three limits are constants, so clippy wants these pushed to a const
-    // block; the test is deliberately the runtime statement of the invariant so
-    // it fails the suite instead of the build.
-    #[allow(clippy::assertions_on_constants)]
-    fn the_height_limits_survive_the_trip_to_a_windows_track_size() {
-        assert!(WINDOW_MIN_WIDTH.is_finite() && WINDOW_MIN_WIDTH > 0.0);
-        assert!(WINDOW_MIN_HEIGHT < WINDOW_DEFAULT_HEIGHT);
-        assert!(WINDOW_MIN_WIDTH < WINDOW_DEFAULT_WIDTH);
-    }
-}
+// Compile-time, not a test: these are constants, and a test that asserts on
+// constants is a clippy error (assertions_on_constants). A bad edit should fail
+// the build instead.
+const _: () = assert!(WINDOW_MIN_WIDTH.is_finite() && WINDOW_MIN_WIDTH > 0.0);
+const _: () = assert!(WINDOW_MIN_HEIGHT.is_finite() && WINDOW_MIN_HEIGHT > 0.0);
+const _: () = assert!(WINDOW_MIN_HEIGHT < WINDOW_DEFAULT_HEIGHT);
+const _: () = assert!(WINDOW_MIN_WIDTH < WINDOW_DEFAULT_WIDTH);

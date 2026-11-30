@@ -1483,6 +1483,7 @@ mod tests {
             percent: None,
             app_bundle_id: Some("com.example.app".to_string()),
             window_id: Some("window-1".to_string()),
+            pointer: None,
         }
     }
 

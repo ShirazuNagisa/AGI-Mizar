@@ -7,6 +7,7 @@
 //! this exact webview, profile, and broker are the active owned pair, then reads
 //! or mutates the broker's own snapshot through `Core`.
 
+use agi_computer_use::protocol::DshCallPointer;
 use agi_computer_use::{
     live_preview_store, ApprovalView, AuditSnapshot, AuditTail, BrokerSnapshot, ClientSession,
     ClientSessionKey, ControlState, DshCallActivity, DshCallActivitySnapshot, DshCallIdentity,
@@ -91,6 +92,11 @@ pub(crate) struct ComputerUseActivityView {
     pub app_bundle_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_id: Option<String>,
+    /// Where the running call acted, normalized to the approved window. Absent
+    /// for tools without coordinates and for every settled call, so the page
+    /// never draws a stale arrow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<DshCallPointer>,
 }
 
 impl ComputerUseActivityView {
@@ -118,6 +124,9 @@ impl ComputerUseActivityView {
                 .map(str::trim)
                 .filter(|window| !window.is_empty())
                 .map(str::to_string),
+            // The broker already clamps; this is the DTO-level guard so a
+            // malformed activity can never reach the picture-in-picture.
+            pointer: activity.pointer.filter(|pointer| pointer.is_normalized()),
         }
     }
 }
@@ -877,6 +886,32 @@ mod tests {
         let json = serde_json::to_value(view).unwrap();
         assert_eq!(json["identity"]["sessionId"], "dsh-session-a");
         assert_eq!(json["phase"], "awaiting_approval");
+    }
+
+    #[test]
+    fn activity_projection_passes_only_a_normalized_pointer() {
+        let mut running = activity(DshCallPhase::Running);
+        running.pointer = DshCallPointer::normalized(0.25, 0.75);
+        let json = serde_json::to_value(ComputerUseActivityView::from_broker(&running)).unwrap();
+        assert_eq!(json["pointer"]["x"], 0.25);
+        assert_eq!(json["pointer"]["y"], 0.75);
+
+        let mut out_of_window = activity(DshCallPhase::Running);
+        out_of_window.pointer = Some(DshCallPointer { x: 2.0, y: -1.0 });
+        assert!(
+            serde_json::to_value(ComputerUseActivityView::from_broker(&out_of_window))
+                .unwrap()
+                .get("pointer")
+                .is_none()
+        );
+
+        let settled = activity(DshCallPhase::Completed);
+        assert!(
+            serde_json::to_value(ComputerUseActivityView::from_broker(&settled))
+                .unwrap()
+                .get("pointer")
+                .is_none()
+        );
     }
 
     #[test]

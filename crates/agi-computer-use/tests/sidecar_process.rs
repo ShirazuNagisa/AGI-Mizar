@@ -833,7 +833,7 @@ fn event_handle_shuts_down_on_stop_and_drop() {
 }
 
 #[test]
-fn request_scoped_api_binds_real_mcp_id_and_clears_after_completion() {
+fn request_scoped_api_binds_real_mcp_id_and_retains_until_release() {
     let dir = TestDir::new("event-bind");
     let host = FakeEventHost::new();
     let script = write_fake_sidecar(&dir, FakeResponses::default());
@@ -854,12 +854,26 @@ fn request_scoped_api_binds_real_mcp_id_and_clears_after_completion() {
         .expect("request-scoped call");
     let request_ids = tool_call_request_ids(&dir.requests());
     assert_eq!(request_ids.len(), 1);
+    {
+        let state = host.state();
+        assert_eq!(
+            state.bindings,
+            vec![(request_ids[0], "bridge-request-1".to_string())]
+        );
+        assert_eq!(
+            state.clears,
+            Vec::<u64>::new(),
+            "the request binding must survive the tool result"
+        );
+    }
+
+    sidecar.release_control().expect("release retained binding");
     let state = host.state();
     assert_eq!(
-        state.bindings,
-        vec![(request_ids[0], "bridge-request-1".to_string())]
+        state.clears,
+        vec![request_ids[0]],
+        "release must clear the retained binding"
     );
-    assert_eq!(state.clears, vec![request_ids[0]]);
 }
 
 #[test]
@@ -890,7 +904,55 @@ fn consecutive_request_scoped_calls_use_distinct_mcp_ids_and_bindings() {
             (request_ids[1], "bridge-request-b".to_string())
         ]
     );
-    assert_eq!(state.clears, request_ids);
+    assert_eq!(
+        state.clears,
+        vec![request_ids[0]],
+        "binding the second request must clear the first"
+    );
+}
+
+#[test]
+fn retained_event_binding_is_bounded_to_the_latest_request() {
+    let dir = TestDir::new("event-bind-bounded");
+    let host = FakeEventHost::new();
+    let script = write_fake_sidecar(&dir, FakeResponses::default());
+    let mut sidecar = StdioSidecar::new(&script).with_event_socket(SidecarEventSocketConfig {
+        socket_path: dir.join("events.sock"),
+        instance_id: "instance-bind-bounded".to_string(),
+        host: Arc::new(host.clone()),
+    });
+
+    sidecar
+        .call_tool_for_request("bridge-request-first", "list_apps", &json!({}))
+        .expect("first request-scoped call");
+    sidecar
+        .call_tool_for_request("bridge-request-second", "list_apps", &json!({}))
+        .expect("second request-scoped call");
+    let request_ids = tool_call_request_ids(&dir.requests());
+    assert_eq!(request_ids.len(), 2);
+    assert_ne!(request_ids[0], request_ids[1]);
+    {
+        let state = host.state();
+        assert_eq!(
+            state.bindings,
+            vec![
+                (request_ids[0], "bridge-request-first".to_string()),
+                (request_ids[1], "bridge-request-second".to_string())
+            ]
+        );
+        assert_eq!(
+            state.clears,
+            vec![request_ids[0]],
+            "binding the second request must clear the first"
+        );
+    }
+
+    sidecar.release_control().expect("release retained binding");
+    let state = host.state();
+    assert_eq!(
+        state.clears, request_ids,
+        "release must clear the second (latest) binding and nothing else"
+    );
 }
 
 #[test]
@@ -948,13 +1010,27 @@ async fn broker_trait_cancellable_call_binds_an_opaque_event_correlation() {
         .expect("write bridge call");
     let response = read_bridge_response(&mut stream).await;
     assert!(response.error.is_none());
-    {
+    let stdio_id = {
         let state = host.state();
         assert_eq!(state.bindings.len(), 1);
         let (stdio_id, event_correlation_id) = &state.bindings[0];
         assert_ne!(event_correlation_id, "bridge-request-bound");
         assert!(event_correlation_id.starts_with("event-"));
-        assert_eq!(state.clears.as_slice(), &[*stdio_id]);
+        assert_eq!(
+            state.clears,
+            Vec::<u64>::new(),
+            "the request binding must survive the tool result"
+        );
+        *stdio_id
+    };
+    runtime
+        .handle()
+        .pause(None)
+        .await
+        .expect("pause releases the retained binding");
+    {
+        let state = host.state();
+        assert_eq!(state.clears.as_slice(), &[stdio_id]);
     }
     drop(stream);
     runtime.shutdown().await.expect("shutdown runtime");

@@ -838,18 +838,3 @@ export function hudSnapshot(
         : { auditLimit: profileOrOptions.auditLimit }
   return call<HudSnapshot | null>('computer_use_hud_snapshot', args)
 }
-
-/** Hide the HUD. The window stays alive; showing it is instant afterwards. */
-export function hudHide(): Promise<void> {
-  return call<void>('computer_use_hud_hide')
-}
-
-/** Show the HUD again. */
-export function hudShow(): Promise<void> {
-  return call<void>('computer_use_hud_show')
-}
-
-/** Show it if hidden, hide it if shown. */
-export function hudToggle(): Promise<void> {
-  return call<void>('computer_use_hud_toggle')
-}

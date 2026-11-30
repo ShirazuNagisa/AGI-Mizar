@@ -1,4 +1,10 @@
 #![cfg(target_os = "macos")]
+// The floating window is retired: `main.rs` no longer calls `attach`, the page
+// no longer has a `?hud=1` root, and the capability no longer names this
+// window. What remains in use is `computer_use_hud_snapshot`, which the Agent
+// page's activity card reads. The window-building helpers stay for now (they
+// are the rollback path) and are explicitly dead.
+#![allow(dead_code)]
 
 //! Computer Use broker frames for the in-app status surfaces.
 //!
@@ -1073,6 +1079,7 @@ mod tests {
             percent: None,
             app_bundle_id: Some("com.example.editor".to_string()),
             window_id: Some("window-42".to_string()),
+            pointer: None,
         };
         let live = agi_computer_use::live_thumbnails();
         let owner = ClientSessionKey::new("enrollment-a", "connection-session");

@@ -21,7 +21,7 @@ use crate::preview_frames::{live_preview_store, lock_preview, PreviewFrameStore,
 use crate::protocol::{
     ApprovalRequestedEvent, BridgeCommand, BridgeEvent, BridgeEventKind, BridgeRequest,
     BridgeResponse, BridgeResult, DshCallActivitySnapshot, DshCallIdentity, DshCallPhase,
-    DshCallProof, StatusChangedEvent,
+    DshCallPointer, DshCallProof, StatusChangedEvent,
 };
 #[cfg(unix)]
 use crate::sidecar_events::{SidecarEvent, SidecarEventKind};
@@ -51,6 +51,35 @@ struct ScreenshotEvidence {
     scale: f64,
 }
 
+/// The approved window's size in points, from the same structured state that
+/// carried the screenshot. Coordinate input is in screenshot pixels, so this is
+/// the only geometry the normalized pointer is divided by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WindowSizePoints {
+    width: f64,
+    height: f64,
+}
+
+impl WindowSizePoints {
+    /// Fallback when the sidecar reports a screenshot but no usable frame: the
+    /// window in points is its pixel size divided by the capture scale.
+    fn from_screenshot(screenshot: &ScreenshotEvidence) -> Option<Self> {
+        if screenshot.width == 0
+            || screenshot.height == 0
+            || !screenshot.scale.is_finite()
+            || screenshot.scale <= 0.0
+        {
+            return None;
+        }
+        let width = screenshot.width as f64 / screenshot.scale;
+        let height = screenshot.height as f64 / screenshot.scale;
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        Some(Self { width, height })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct SnapshotEvidence {
     snapshot_id: String,
@@ -58,6 +87,8 @@ struct SnapshotEvidence {
     window_id: String,
     window_scale: Option<f64>,
     screenshot: Option<ScreenshotEvidence>,
+    /// `None` means the window size is unknown, and no pointer is drawn.
+    window_points: Option<WindowSizePoints>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -358,6 +389,10 @@ impl BrokerShared {
         self.dsh.finish_active_call(lease, phase, message)
     }
 
+    fn set_active_pointer(&self, lease: &SidecarCallLease, pointer: DshCallPointer) {
+        self.dsh.set_active_pointer(lease, pointer);
+    }
+
     fn complete_active_success(&self, lease: &SidecarCallLease, expected_state_epoch: u64) -> bool {
         self.dsh
             .complete_active_success(lease, expected_state_epoch)
@@ -369,6 +404,10 @@ impl BrokerShared {
 
     pub fn cancel_active_for_request(&self, owner: &ClientSessionKey, request_id: &str) {
         self.dsh.cancel_active_for_request(owner, request_id);
+    }
+
+    fn clear_pointers(&self) {
+        self.dsh.clear_pointers();
     }
 
     fn cancel_all_active(&self) {
@@ -1316,6 +1355,10 @@ impl BrokerActor {
         if let Err(error) = self.preflight_screenshot_policy(&owner, tool, agent_arguments) {
             return BridgeResponse::err(request_id, error);
         }
+        // The pointer rides only on a running activity. Geometry comes from the
+        // evidence just validated for this exact screenshot, read before the
+        // call consumes that evidence below.
+        let pointer = coordinate_pointer(tool, agent_arguments, self.snapshot_evidence.get(&owner));
         if tool != crate::tools::TOOL_LIST_APPS {
             if let Err(error) = self.sidecar.validate_target(&target) {
                 return BridgeResponse::err(request_id, error);
@@ -1346,6 +1389,11 @@ impl BrokerActor {
                 request_id,
                 CuaError::state_required("computer use call was cancelled before sidecar work"),
             );
+        }
+        if let Some(pointer) = pointer {
+            // Set immediately before dispatch so the picture-in-picture can see
+            // where this call acts while the sidecar is still working.
+            self.shared.set_active_pointer(lease, pointer);
         }
         if tool != crate::tools::TOOL_LIST_APPS && tool != crate::tools::TOOL_GET_APP_STATE {
             self.runtime.consume_session_snapshot(&owner);
@@ -1684,6 +1732,7 @@ impl BrokerActor {
             .map_err(|error| CuaError::protocol_mismatch(error.to_string()))?;
         if outcome.cleanup.invalidate_epochs || outcome.cleanup.clear_sessions {
             self.snapshot_evidence.clear();
+            self.shared.clear_pointers();
             self.clear_thumbnail_evidence();
         }
         // Preview frames die with the grant, and the DSH lifecycle projection
@@ -2540,6 +2589,15 @@ fn validate_structured_state(
             ));
         }
     };
+    // Retained next to the screenshot it belongs to. A reported frame wins
+    // because it is already in points; otherwise the validated pixel size and
+    // capture scale give the same window. Missing geometry stays `None` rather
+    // than being guessed, so no pointer is drawn.
+    let window_points = window_frame_points(window).or_else(|| {
+        screenshot
+            .as_ref()
+            .and_then(WindowSizePoints::from_screenshot)
+    });
     Ok(ValidatedState {
         snapshot_id: snapshot_id.to_string(),
         sidecar_state_epoch,
@@ -2549,8 +2607,61 @@ fn validate_structured_state(
             window_id: target.window_id.clone(),
             window_scale,
             screenshot,
+            window_points,
         },
     })
+}
+
+/// The window frame in points, when the sidecar reported a usable one.
+///
+/// This is deliberately lenient: an older sidecar may omit `frame`, or report
+/// an all-zero frame for an off-screen window. That must not fail a state
+/// request; it only means the pointer cannot be normalized from the frame.
+fn window_frame_points(window: &serde_json::Map<String, Value>) -> Option<WindowSizePoints> {
+    let frame = window.get("frame")?.as_object()?;
+    let width = frame
+        .get("width")
+        .and_then(Value::as_f64)
+        .filter(|width| width.is_finite() && *width > 0.0)?;
+    let height = frame
+        .get("height")
+        .and_then(Value::as_f64)
+        .filter(|height| height.is_finite() && *height > 0.0)?;
+    Some(WindowSizePoints { width, height })
+}
+
+/// Normalize the coordinate a coordinate-bearing tool acts on into `0..=1`.
+///
+/// `click` uses its `x`/`y`; `drag` uses its start (`fromX`/`fromY`) because
+/// that is where the Agent pressed down. Arguments are screenshot pixels, so
+/// they are divided by the window scale and then by the window size in points.
+/// Both axes are clamped to the window edge; a call with unknown window
+/// geometry or non-finite coordinates produces no pointer at all.
+fn coordinate_pointer(
+    tool: &str,
+    arguments: &Value,
+    evidence: Option<&SnapshotEvidence>,
+) -> Option<DshCallPointer> {
+    let (x_key, y_key) = match tool {
+        crate::tools::TOOL_CLICK => ("x", "y"),
+        crate::tools::TOOL_DRAG => ("fromX", "fromY"),
+        _ => return None,
+    };
+    let x = arguments.get(x_key).and_then(Value::as_f64)?;
+    let y = arguments.get(y_key).and_then(Value::as_f64)?;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let evidence = evidence?;
+    let screenshot = evidence.screenshot.as_ref()?;
+    if !screenshot.scale.is_finite() || screenshot.scale <= 0.0 {
+        return None;
+    }
+    let window = evidence.window_points?;
+    DshCallPointer::normalized(
+        x / screenshot.scale / window.width,
+        y / screenshot.scale / window.height,
+    )
 }
 
 fn rewrite_get_app_state_identity(content: &mut Value, epoch: u64, snapshot_id: &str) {
@@ -3852,6 +3963,242 @@ mod tests {
         assert_eq!(error.code, CuaErrorCode::SidecarUnavailable);
         assert!(error.message.contains("window/scale"));
         assert_eq!(handle.snapshot().await.unwrap().approval_count, 0);
+        runtime.shutdown().await.unwrap();
+    }
+
+    fn window_evidence(window_points: Option<WindowSizePoints>) -> SnapshotEvidence {
+        SnapshotEvidence {
+            snapshot_id: "snapshot-1".to_string(),
+            app_bundle_id: "com.example.app".to_string(),
+            window_id: "1".to_string(),
+            window_scale: Some(2.0),
+            screenshot: Some(ScreenshotEvidence {
+                width: 1600,
+                height: 1200,
+                scale: 2.0,
+            }),
+            window_points,
+        }
+    }
+
+    fn points() -> Option<WindowSizePoints> {
+        Some(WindowSizePoints {
+            width: 800.0,
+            height: 600.0,
+        })
+    }
+
+    #[test]
+    fn coordinate_pointer_normalizes_click_and_drag_into_the_window() {
+        let evidence = window_evidence(points());
+        // Screenshot pixels are divided by the window scale first, then by the
+        // window size in points: 200px @2.0 -> 100pt -> 100/800.
+        assert_eq!(
+            coordinate_pointer(
+                crate::tools::TOOL_CLICK,
+                &json!({ "x": 200.0, "y": 300.0 }),
+                Some(&evidence)
+            ),
+            DshCallPointer::normalized(0.125, 0.25)
+        );
+        // A drag acts at the point where it presses down.
+        assert_eq!(
+            coordinate_pointer(
+                crate::tools::TOOL_DRAG,
+                &json!({ "fromX": 400.0, "fromY": 300.0, "toX": 10.0, "toY": 10.0 }),
+                Some(&evidence)
+            ),
+            DshCallPointer::normalized(0.25, 0.25)
+        );
+        // An element click carries no point at all.
+        assert_eq!(
+            coordinate_pointer(
+                crate::tools::TOOL_CLICK,
+                &json!({ "elementIndex": 3 }),
+                Some(&evidence)
+            ),
+            None
+        );
+        // Tools without coordinates never get a pointer.
+        assert_eq!(
+            coordinate_pointer(
+                crate::tools::TOOL_PRESS_KEY,
+                &json!({ "key": "Return" }),
+                Some(&evidence)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn coordinate_pointer_is_none_when_the_window_size_is_unknown() {
+        let coordinates = json!({ "x": 200.0, "y": 300.0 });
+        assert_eq!(
+            coordinate_pointer(crate::tools::TOOL_CLICK, &coordinates, None),
+            None,
+            "no accepted evidence means no window size"
+        );
+        assert_eq!(
+            coordinate_pointer(
+                crate::tools::TOOL_CLICK,
+                &coordinates,
+                Some(&window_evidence(None))
+            ),
+            None
+        );
+        let no_screenshot = SnapshotEvidence {
+            screenshot: None,
+            ..window_evidence(points())
+        };
+        assert_eq!(
+            coordinate_pointer(crate::tools::TOOL_CLICK, &coordinates, Some(&no_screenshot)),
+            None
+        );
+        assert_eq!(
+            coordinate_pointer(
+                crate::tools::TOOL_CLICK,
+                &json!({ "x": 200.0 }),
+                Some(&window_evidence(points()))
+            ),
+            None,
+            "a half-specified point is dropped, not guessed"
+        );
+    }
+
+    #[test]
+    fn coordinates_outside_the_window_are_clamped_to_its_edge() {
+        let evidence = window_evidence(points());
+        assert_eq!(
+            coordinate_pointer(
+                crate::tools::TOOL_CLICK,
+                &json!({ "x": -400.0, "y": 9000.0 }),
+                Some(&evidence)
+            ),
+            DshCallPointer::normalized(0.0, 1.0)
+        );
+    }
+
+    struct PointerGateSidecar {
+        release: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SidecarClient for PointerGateSidecar {
+        fn call_tool(&mut self, tool: &str, arguments: &Value) -> Result<Value, CuaError> {
+            if tool == crate::tools::TOOL_GET_APP_STATE {
+                let app = arguments
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let window_id = arguments
+                    .get("window_id")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": "state" }],
+                    "structuredContent": {
+                        "app": { "bundleId": app },
+                        "window": {
+                            "id": window_id,
+                            "scale": 2.0,
+                            "frame": { "x": 12.0, "y": 24.0, "width": 800.0, "height": 600.0 }
+                        },
+                        "stateEpoch": 1,
+                        "snapshotId": format!("snapshot-swift-{window_id}"),
+                        "screenshot": { "present": true, "width": 1600, "height": 1200, "scale": 2.0 }
+                    },
+                    "isError": false
+                }));
+            }
+            while tool == crate::tools::TOOL_CLICK && !self.release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(json!({ "ok": true, "tool": tool }))
+        }
+
+        fn cancellation_safe(&self) -> bool {
+            true
+        }
+
+        fn supports_screenshot_evidence(&mut self) -> bool {
+            true
+        }
+
+        fn validate_target(&mut self, _target: &ActionTarget) -> Result<(), CuaError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn coordinate_click_publishes_a_normalized_pointer_that_survives_completion() {
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runtime = BrokerRuntime::start(
+            BrokerActor::new(
+                ControlState::Ready,
+                PointerGateSidecar {
+                    release: release.clone(),
+                },
+            )
+            .with_dsh_call_verifier(accepting_verifier),
+        );
+        let handle = runtime.handle();
+        initialize(&handle, "client", "session").await;
+        let (snapshot_id, state_epoch) =
+            get_state_binding_with_screenshot(&handle, "client", "session", true).await;
+
+        let identity = dsh_identity("dsh-session", 4, "pointer-click");
+        let pending = scoped_call(
+            &handle,
+            "client",
+            "session",
+            crate::tools::TOOL_CLICK,
+            json!({
+                "appBundleId": "com.example.app",
+                "windowId": 1,
+                "stateEpoch": state_epoch,
+                "snapshotId": snapshot_id,
+                "x": 200.0,
+                "y": 300.0
+            }),
+            dsh_proof(identity.clone(), "nonce-pointer-click", "valid-mac"),
+        )
+        .await;
+        let approval_id = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(approval) = handle.snapshot().await.unwrap().approvals.first() {
+                    break approval.approval_id.clone();
+                }
+                assert!(tokio::time::Instant::now() < deadline, "approval timed out");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        handle.approve(&approval_id).await.unwrap();
+        wait_for_active_call(&handle).await;
+
+        // The actor is inside the blocking sidecar call, so this reads the
+        // shared registry directly.
+        let running = wait_for_activity(&handle, &identity, |activity| {
+            activity.phase == DshCallPhase::Running && activity.pointer.is_some()
+        })
+        .await;
+        assert_eq!(running.pointer, DshCallPointer::normalized(0.125, 0.25));
+        // The UI reads the projection, so assert the exact wire shape too.
+        let wire = serde_json::to_value(&running).expect("activity serializes");
+        assert_eq!(wire["phase"], "running");
+        assert_eq!(wire["pointer"], json!({ "x": 0.125, "y": 0.25 }));
+
+        release.store(true, Ordering::SeqCst);
+        let response = pending.await.unwrap();
+        assert!(response.error.is_none(), "{response:?}");
+        let completed = wait_for_activity(&handle, &identity, |activity| {
+            activity.phase == DshCallPhase::Completed
+        })
+        .await;
+        assert_eq!(
+            completed.pointer,
+            DshCallPointer::normalized(0.125, 0.25),
+            "the completed card keeps the point so the badge can sit there"
+        );
         runtime.shutdown().await.unwrap();
     }
 

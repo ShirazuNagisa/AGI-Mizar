@@ -136,6 +136,8 @@ export interface ComputerUseActivityView {
   percent?: number | null
   appBundleId?: string | null
   windowId?: string | null
+  /** Where a running coordinate call acted, normalized to 0..1 in the window. */
+  pointer?: { x: number; y: number } | null
 }
 
 type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>

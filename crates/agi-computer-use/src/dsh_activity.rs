@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::dsh_call::{validate_scoped_proof, ProofReplayCache};
 use crate::error::CuaError;
 use crate::protocol::{
-    DshCallActivity, DshCallActivitySnapshot, DshCallIdentity, DshCallPhase, DshCallProof,
-    ToolProgressEvent,
+    DshCallActivity, DshCallActivitySnapshot, DshCallIdentity, DshCallPhase, DshCallPointer,
+    DshCallProof, ToolProgressEvent,
 };
 use crate::state::{ClientSessionKey, ControlState};
 
@@ -89,6 +89,9 @@ struct ScopedActivity {
     sequence: u64,
     app_bundle_id: Option<String>,
     window_id: Option<String>,
+    /// Normalized action point, only while this exact call is running. Every
+    /// path that settles or re-runs the call clears it.
+    pointer: Option<DshCallPointer>,
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +286,7 @@ impl DshCallActivityRegistry {
             sequence,
             app_bundle_id,
             window_id,
+            pointer: None,
         });
         trim_activities(&mut registry);
         Ok(())
@@ -332,6 +336,7 @@ impl DshCallActivityRegistry {
                 activity.message = None;
                 activity.percent = None;
                 activity.approval_id = None;
+                activity.pointer = None;
                 activity.generation = generation;
                 activity.request_id = request_id.to_string();
                 activity.tool = tool.to_string();
@@ -359,6 +364,7 @@ impl DshCallActivityRegistry {
                     sequence,
                     app_bundle_id,
                     window_id,
+                    pointer: None,
                 });
                 trim_activities(&mut registry);
             }
@@ -401,6 +407,7 @@ impl DshCallActivityRegistry {
                         activity.message = Some("computer use call was cancelled".to_string());
                     }
                     activity.percent = None;
+                    activity.pointer = None;
                 }
             }
         }
@@ -427,6 +434,7 @@ impl DshCallActivityRegistry {
                     activity.phase = phase;
                     activity.message = message;
                     activity.percent = None;
+                    activity.pointer = None;
                 }
             }
         }
@@ -487,6 +495,12 @@ impl DshCallActivityRegistry {
                 activity.phase = phase;
                 activity.message = message;
                 activity.percent = None;
+                // The point survives a completed or failed call: the PiP draws
+                // the success/failure badge there, and the arrow fades on its
+                // own. Every other settle path drops it.
+                if !matches!(phase, DshCallPhase::Completed | DshCallPhase::Failed) {
+                    activity.pointer = None;
+                }
             }
         }
     }
@@ -503,6 +517,7 @@ impl DshCallActivityRegistry {
                 activity.phase = DshCallPhase::Failed;
                 activity.message = Some(message.to_string());
                 activity.percent = None;
+                activity.pointer = None;
             }
         }
     }
@@ -517,7 +532,18 @@ impl DshCallActivityRegistry {
                 activity.phase = phase;
                 activity.message = Some(message.to_string());
                 activity.percent = None;
+                activity.pointer = None;
             }
+        }
+    }
+
+    /// Drop every activity pointer. Called wherever the broker loses the right
+    /// to show or retarget pixels (pause, takeover, stop, recovery), so an
+    /// arrow can never outlive the evidence it was derived from.
+    pub(crate) fn clear_pointers(&self) {
+        let mut registry = self.lock();
+        for activity in &mut registry.activities {
+            activity.pointer = None;
         }
     }
 
@@ -579,6 +605,32 @@ impl DshCallActivityRegistry {
 
     pub(crate) fn has_active_call(&self) -> bool {
         self.lock().active.is_some()
+    }
+
+    /// Publish where the running call acted, for the picture-in-picture.
+    ///
+    /// A no-op unless this exact lease is still the active invocation: a
+    /// cancelled, superseded, or settled call can never leave an arrow behind.
+    pub(crate) fn set_active_pointer(&self, lease: &SidecarCallLease, pointer: DshCallPointer) {
+        if !pointer.is_normalized() {
+            return;
+        }
+        let mut registry = self.lock();
+        if lease.cancel.is_cancelled() || !active_matches(&registry.active, lease) {
+            return;
+        }
+        let Some(identity) = lease.dsh_call.as_ref() else {
+            return;
+        };
+        if let Some(activity) = registry
+            .activities
+            .iter_mut()
+            .find(|activity| &activity.identity == identity)
+        {
+            if activity.phase == DshCallPhase::Running {
+                activity.pointer = Some(pointer);
+            }
+        }
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -681,6 +733,7 @@ impl DshCallActivityRegistry {
             activity.phase = DshCallPhase::Takeover;
             activity.message = Some("user has takeover".to_string());
             activity.percent = None;
+            activity.pointer = None;
             (
                 approval_id,
                 activity.owner.clone(),
@@ -776,6 +829,7 @@ impl ScopedActivity {
             percent: self.percent,
             app_bundle_id: self.app_bundle_id.clone(),
             window_id: self.window_id.clone(),
+            pointer: self.pointer,
         }
     }
 }
@@ -924,5 +978,142 @@ mod tests {
             Some("cancelled".to_string()),
         ));
         assert!(!registry.has_active_call());
+    }
+
+    fn activity_pointer(
+        snapshot: &DshCallActivitySnapshot,
+        identity: &DshCallIdentity,
+    ) -> Option<DshCallPointer> {
+        snapshot
+            .activities
+            .iter()
+            .find(|activity| &activity.identity == identity)
+            .and_then(|activity| activity.pointer)
+    }
+
+    #[test]
+    fn pointer_survives_completion_until_it_is_cleared() {
+        let registry = DshCallActivityRegistry::default();
+        let owner = owner();
+        let generation = registry.generation_for(&owner);
+        let identity = identity("click");
+        registry
+            .register_pending_approval(
+                identity.clone(),
+                owner.clone(),
+                "bridge-1".to_string(),
+                "click".to_string(),
+                "approval-1".to_string(),
+                generation,
+                None,
+                None,
+            )
+            .unwrap();
+        let lease = registry
+            .begin_active_call(
+                &owner,
+                "bridge-1",
+                "click",
+                generation,
+                Some(identity.clone()),
+                Some("approval-1"),
+                None,
+                None,
+            )
+            .unwrap();
+
+        let pointer = DshCallPointer::normalized(0.25, 0.5).unwrap();
+        registry.set_active_pointer(&lease, pointer);
+        let running = registry.snapshot();
+        assert_eq!(activity_pointer(&running, &identity), Some(pointer));
+
+        assert!(registry.complete_active_success(&lease, 1));
+        let completed = registry.snapshot();
+        let activity = completed
+            .activities
+            .iter()
+            .find(|activity| activity.identity == identity)
+            .expect("completed activity");
+        assert_eq!(activity.phase, DshCallPhase::Completed);
+        assert_eq!(
+            activity.pointer,
+            Some(pointer),
+            "the completed card keeps the point so the badge can sit there"
+        );
+        registry.clear_pointers();
+        assert_eq!(activity_pointer(&registry.snapshot(), &identity), None);
+    }
+
+    #[test]
+    fn losing_control_or_cancelling_drops_the_pointer() {
+        let registry = DshCallActivityRegistry::default();
+        let owner = owner();
+        let generation = registry.generation_for(&owner);
+        let identity = identity("drag");
+        let lease = registry
+            .begin_active_call(
+                &owner,
+                "bridge-1",
+                "drag",
+                generation,
+                Some(identity.clone()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        registry.set_active_pointer(&lease, DshCallPointer::normalized(0.5, 0.5).unwrap());
+        assert!(activity_pointer(&registry.snapshot(), &identity).is_some());
+
+        registry.settle_all(DshCallPhase::Paused, "Computer Use is paused");
+        assert_eq!(activity_pointer(&registry.snapshot(), &identity), None);
+    }
+
+    #[test]
+    fn a_global_clear_drops_a_pointer_even_while_the_call_is_running() {
+        let registry = DshCallActivityRegistry::default();
+        let owner = owner();
+        let generation = registry.generation_for(&owner);
+        let identity = identity("click");
+        let lease = registry
+            .begin_active_call(
+                &owner,
+                "bridge-1",
+                "click",
+                generation,
+                Some(identity.clone()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        registry.set_active_pointer(&lease, DshCallPointer::normalized(0.5, 0.5).unwrap());
+        assert!(activity_pointer(&registry.snapshot(), &identity).is_some());
+
+        registry.clear_pointers();
+        assert_eq!(activity_pointer(&registry.snapshot(), &identity), None);
+    }
+
+    #[test]
+    fn cancelled_lease_cannot_attach_a_pointer() {
+        let registry = DshCallActivityRegistry::default();
+        let owner = owner();
+        let generation = registry.generation_for(&owner);
+        let identity = identity("click");
+        let lease = registry
+            .begin_active_call(
+                &owner,
+                "bridge-1",
+                "click",
+                generation,
+                Some(identity.clone()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        registry.cancel_active_for_owner(&owner);
+        registry.set_active_pointer(&lease, DshCallPointer::normalized(0.5, 0.5).unwrap());
+        assert_eq!(activity_pointer(&registry.snapshot(), &identity), None);
     }
 }

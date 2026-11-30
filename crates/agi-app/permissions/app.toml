@@ -126,24 +126,14 @@ description = "Take over exactly one displayed DSH Computer Use activity after t
 commands.allow = ["computer_use_activity_takeover"]
 
 [[permission]]
-identifier = "allow-computer-use-hud-show"
-description = "Show the always-on-top Computer Use indicator window."
-commands.allow = ["computer_use_hud_show"]
-
-[[permission]]
-identifier = "allow-computer-use-hud-hide"
-description = "Hide the Computer Use indicator window; the page keeps running."
-commands.allow = ["computer_use_hud_hide"]
-
-[[permission]]
-identifier = "allow-computer-use-hud-toggle"
-description = "Show or hide the Computer Use indicator window."
-commands.allow = ["computer_use_hud_toggle"]
-
-[[permission]]
 identifier = "allow-computer-use-hud-snapshot"
 description = "Read the active DSH-owned Computer Use broker snapshot for the indicator window; the command delegates to the main-window snapshot after its own caller check."
 commands.allow = ["computer_use_hud_snapshot"]
+
+[[permission]]
+identifier = "allow-computer-use-pip-snapshot"
+description = "Read the broker view plus the redacted 4 fps preview frames for the in-page Computer Use picture-in-picture."
+commands.allow = ["computer_use_pip_snapshot"]
 
 [[permission]]
 identifier = "allow-settings-window-open"

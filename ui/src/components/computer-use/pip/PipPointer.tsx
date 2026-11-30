@@ -12,12 +12,13 @@ export function PipPointer({
   pointer,
   action,
   shown,
-  size,
+  box,
 }: {
   pointer: { x: number; y: number } | null
   action: PipAction
   shown: boolean
-  size: { w: number; h: number }
+  /** The rect the frame is actually drawn in inside the card (object-contain). */
+  box: { x: number; y: number; w: number; h: number }
 }) {
   const [pointerOn, setPointerOn] = useState(pointer !== null)
   useEffect(() => {
@@ -39,8 +40,8 @@ export function PipPointer({
           viewBox="0 0 18 18"
           className="pointer-events-none absolute z-[2]"
           style={{
-            left: pointer.x * size.w - 2,
-            top: pointer.y * size.h - 2,
+            left: box.x + pointer.x * box.w - 2,
+            top: box.y + pointer.y * box.h - 2,
             opacity: pointerOn ? 1 : 0,
             transition: 'opacity 300ms ease-out',
           }}
@@ -65,8 +66,8 @@ export function PipPointer({
           style={{
             width: PIP_BADGE,
             height: PIP_BADGE,
-            left: (pointer === null ? size.w - PIP_BADGE - 6 : pointer.x * size.w) + (pointer === null ? 0 : 6),
-            top: (pointer === null ? size.h - PIP_BADGE - 6 : pointer.y * size.h) + (pointer === null ? 0 : 6),
+            left: (pointer === null ? box.x + box.w - PIP_BADGE - 6 : box.x + pointer.x * box.w) + (pointer === null ? 0 : 6),
+            top: (pointer === null ? box.y + box.h - PIP_BADGE - 6 : box.y + pointer.y * box.h) + (pointer === null ? 0 : 6),
           }}
         >
           <span className="text-[10px] leading-none">{action === 'ok' ? '✓' : '×'}</span>

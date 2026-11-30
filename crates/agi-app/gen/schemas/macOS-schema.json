@@ -261,28 +261,16 @@
           "markdownDescription": "Read the selected DSH profile's Computer Use enrollment status."
         },
         {
-          "description": "Hide the Computer Use indicator window; the page keeps running.",
-          "type": "string",
-          "const": "allow-computer-use-hud-hide",
-          "markdownDescription": "Hide the Computer Use indicator window; the page keeps running."
-        },
-        {
-          "description": "Show the always-on-top Computer Use indicator window.",
-          "type": "string",
-          "const": "allow-computer-use-hud-show",
-          "markdownDescription": "Show the always-on-top Computer Use indicator window."
-        },
-        {
           "description": "Read the active DSH-owned Computer Use broker snapshot for the indicator window; the command delegates to the main-window snapshot after its own caller check.",
           "type": "string",
           "const": "allow-computer-use-hud-snapshot",
           "markdownDescription": "Read the active DSH-owned Computer Use broker snapshot for the indicator window; the command delegates to the main-window snapshot after its own caller check."
         },
         {
-          "description": "Show or hide the Computer Use indicator window.",
+          "description": "Read the broker view plus the redacted 4 fps preview frames for the in-page Computer Use picture-in-picture.",
           "type": "string",
-          "const": "allow-computer-use-hud-toggle",
-          "markdownDescription": "Show or hide the Computer Use indicator window."
+          "const": "allow-computer-use-pip-snapshot",
+          "markdownDescription": "Read the broker view plus the redacted 4 fps preview frames for the in-page Computer Use picture-in-picture."
         },
         {
           "description": "Read whether a session approved once in this broker run skips the per-call confirmation.",
