@@ -1419,3 +1419,36 @@ extension CUAService: CUAPreviewSampling {
         }
     }
 }
+
+/// Geometry and secure-field data for `CUAContinuousPreview`. The stream owns
+/// the pixels, so these two reads are the only per-frame AX/CG work: geometry
+/// follows window movement, and the AX walk is cached by the caller for a
+/// second.
+extension CUAService: CUAPreviewStreamSource {
+    public func previewWindowGeometry(windowId: Int) -> (frame: CUARect, scale: Double)? {
+        guard brokerMode else { return nil }
+        guard let window = CGWindowCatalog.all().first(where: { $0.id == windowId }),
+              window.ownerPID > 0 else {
+            return nil
+        }
+        return (window.frame, CUAScreen.scale(for: window.frame))
+    }
+
+    public func previewSecureScan(windowId: Int) -> CUASecureScan? {
+        guard brokerMode else { return nil }
+        guard let window = CGWindowCatalog.all().first(where: { $0.id == windowId }),
+              window.ownerPID > 0 else {
+            return nil
+        }
+        guard let ax = exactAXWindow(
+            pid: window.ownerPID,
+            windowId: windowId,
+            frame: window.frame,
+            title: window.title
+        ) else {
+            // No exact window means the walk could not be bound; fail closed.
+            return CUASecureScan(complete: false, frames: [])
+        }
+        return CUASecureFieldScanner.scan(window: ax)
+    }
+}

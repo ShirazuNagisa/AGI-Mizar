@@ -63,6 +63,55 @@ final class PreviewRedactionTests: XCTestCase {
     }
 }
 
+final class SecureScanCacheTests: XCTestCase {
+    private let frame = CUARect(x: 0, y: 0, width: 10, height: 10)
+
+    func testScanIsRefreshedAtMostOncePerSecond() {
+        var cache = CUASecureScanCache()
+        var calls = 0
+        let refresh: () -> CUASecureScan? = {
+            calls += 1
+            return CUASecureScan(complete: true, frames: [CUARect(x: 0, y: 0, width: 1, height: 1)])
+        }
+
+        XCTAssertNotNil(cache.entry(now: 0, windowFrame: frame, scale: 2, refresh: refresh).scan)
+        XCTAssertEqual(calls, 1)
+        XCTAssertNotNil(cache.entry(now: 250_000_000, windowFrame: frame, scale: 2, refresh: refresh).scan)
+        XCTAssertNotNil(cache.entry(now: 999_999_999, windowFrame: frame, scale: 2, refresh: refresh).scan)
+        XCTAssertEqual(calls, 1, "frames within a second reuse the cached scan")
+        XCTAssertNotNil(cache.entry(now: 1_000_000_000, windowFrame: frame, scale: 2, refresh: refresh).scan)
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testIncompleteScanIsCachedToo() {
+        var cache = CUASecureScanCache()
+        var calls = 0
+        let refresh: () -> CUASecureScan? = {
+            calls += 1
+            return CUASecureScan(complete: false, frames: [])
+        }
+
+        XCTAssertEqual(cache.entry(now: 5, windowFrame: frame, scale: 2, refresh: refresh).scan?.complete, false)
+        XCTAssertEqual(cache.entry(now: 5 + 250_000_000, windowFrame: frame, scale: 2, refresh: refresh).scan?.complete, false)
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testReusedEntryKeepsTheFrameItWasScannedAt() {
+        var cache = CUASecureScanCache()
+        var calls = 0
+        let refresh: () -> CUASecureScan? = {
+            calls += 1
+            return CUASecureScan(complete: true, frames: [])
+        }
+        let moved = CUARect(x: 40, y: 40, width: 10, height: 10)
+
+        XCTAssertEqual(cache.entry(now: 0, windowFrame: frame, scale: 2, refresh: refresh).windowFrame, frame)
+        let reused = cache.entry(now: 250_000_000, windowFrame: moved, scale: 2, refresh: refresh)
+        XCTAssertEqual(reused.windowFrame, frame, "reused walk is tagged with the geometry it came from")
+        XCTAssertEqual(calls, 1, "a moved window waits for the next one-second refresh")
+    }
+}
+
 private final class ScriptedPreview: CUAPreviewSampling {
     var samples: [CUAPreviewSample]
     init(_ samples: [CUAPreviewSample]) { self.samples = samples }

@@ -1,6 +1,9 @@
 import Foundation
 import CoreGraphics
+import CoreImage
+import CoreMedia
 import ApplicationServices
+import ScreenCaptureKit
 
 /// One node of a secure-field walk. A secure node with no frame, a child list
 /// that could not be read, or a walk that hits the node budget is incomplete:
@@ -121,22 +124,75 @@ public enum CUAPreviewSample {
     case failed
 }
 
+/// One-shot sampling used by `emitOneFrame()` and by tests.
 public protocol CUAPreviewSampling: AnyObject {
     func previewSample(windowId: Int) -> CUAPreviewSample
 }
 
+/// Geometry and secure-field data for the continuous stream.
+///
+/// Kept separate from `CUAPreviewSampling` so a 4 fps stream never takes a
+/// second `SCScreenshotManager` screenshot: the stream owns the pixels, this
+/// source only answers "where is the window" and "what must be blacked out".
+public protocol CUAPreviewStreamSource: AnyObject {
+    func previewWindowGeometry(windowId: Int) -> (frame: CUARect, scale: Double)?
+    func previewSecureScan(windowId: Int) -> CUASecureScan?
+}
+
+/// At most one AX walk per second; every other frame reuses the last result.
+/// An incomplete result is cached too, so a failing scan cannot turn into four
+/// AX walks a second, and each frame inside the window is dropped.
+///
+/// The cached walk is tagged with the window geometry it was taken at. Secure
+/// frames are absolute screen coordinates; if the window moved or changed
+/// scale since the walk, the masks no longer describe where the fields are, so
+/// the caller must drop the frame instead of sending it.
+struct CUASecureScanCache {
+    static let refreshIntervalNanos: UInt64 = 1_000_000_000
+
+    struct Entry {
+        let scan: CUASecureScan?
+        let windowFrame: CUARect
+        let scale: Double
+    }
+
+    private var lastEntry: Entry?
+    private var refreshedAt: UInt64?
+
+    mutating func entry(
+        now: UInt64,
+        windowFrame: CUARect,
+        scale: Double,
+        refresh: () -> CUASecureScan?
+    ) -> Entry {
+        if let lastEntry, let refreshedAt, now &- refreshedAt < Self.refreshIntervalNanos {
+            return lastEntry
+        }
+        let entry = Entry(scan: refresh(), windowFrame: windowFrame, scale: scale)
+        lastEntry = entry
+        refreshedAt = now
+        return entry
+    }
+}
+
 /// 4 fps preview of one approved window.
 ///
-/// The timer skips a tick whose previous frame is still being encoded. Three
-/// capture failures stop the preview. An incomplete secure-field scan skips
-/// that frame and leaves the timer running.
+/// Production capture is a window-level `SCStream`: `start` still returns
+/// synchronously, and a detached task resolves `SCShareableContent` and starts
+/// the stream. Frames arrive on a dedicated serial queue, are redacted with the
+/// cached secure-field scan and encoded through `CUAScreenshotRedaction`.
+///
+/// `installsTimer` keeps the existing signature and tests: it now means "start
+/// continuous capture". Tests pass `false` and drive `emitOneFrame()` directly.
 public final class CUAPreviewSession {
     public static let intervalMs = 250
     public static let maxConsecutiveFailures = 3
+    /// The broker's own admission limit (`MAX_FRAME_EDGE`). The stream asks for
+    /// at most this many pixels of width; the encoder's existing 480 long-edge
+    /// bound still applies on top of it.
+    public static let maxFrameEdge = 640
 
     private let lock = NSLock()
-    private let queue = DispatchQueue(label: "agi.cua.preview")
-    private var timer: DispatchSourceTimer?
     private var running = false
     private var inFlight = false
     private var failures = 0
@@ -144,12 +200,13 @@ public final class CUAPreviewSession {
     private var windowId = 0
     private weak var sampler: CUAPreviewSampling?
     private weak var sender: SidecarEventWriter?
+    private var continuous: CUAContinuousPreview?
     public private(set) var skippedScans = 0
 
     public init() {}
 
     /// Local mode is refused. A second start for the same window only updates
-    /// the request id the next frame is bound to.
+    /// the request id the next frame is bound to; the running stream is reused.
     public func start(
         windowId: Int,
         requestID: String,
@@ -171,27 +228,47 @@ public final class CUAPreviewSession {
         self.sampler = sampler
         self.sender = sender
         if sameWindow {
+            let streamLive = continuous != nil
             lock.unlock()
+            if installsTimer, !streamLive {
+                startContinuousCapture(windowId: windowId, sampler: sampler, sender: sender)
+            }
             return
         }
         failures = 0
         skippedScans = 0
         running = true
+        let previous = continuous
+        continuous = nil
         lock.unlock()
+        previous?.stop()
         guard installsTimer else { return }
-        installTimer()
+        startContinuousCapture(windowId: windowId, sampler: sampler, sender: sender)
     }
 
     public func stop() {
         lock.lock()
         running = false
-        let timer = self.timer
-        self.timer = nil
+        let stream = continuous
+        continuous = nil
         lock.unlock()
-        timer?.cancel()
+        stream?.stop()
     }
 
-    /// One frame, used by the timer and by tests that do not install one.
+    /// A stream reports a terminal failure or an unexpected stop. Only the
+    /// session's current stream may end the preview; a late callback from a
+    /// stream that was already replaced must not stop its successor.
+    func endPreview(from preview: CUAContinuousPreview) {
+        lock.lock()
+        let isCurrent = continuous === preview
+        lock.unlock()
+        if isCurrent {
+            stop()
+        }
+    }
+
+    /// One frame, used by tests that do not start a stream. Production frames
+    /// come from `SCStreamOutput`.
     public func emitOneFrame() {
         lock.lock()
         guard running, !inFlight else {
@@ -217,9 +294,7 @@ public final class CUAPreviewSession {
         }
         switch sampler.previewSample(windowId: windowId) {
         case .incomplete:
-            lock.lock()
-            skippedScans += 1
-            lock.unlock()
+            noteSkippedScan()
             return
         case .failed:
             noteFailure()
@@ -235,18 +310,13 @@ public final class CUAPreviewSession {
                     secureFieldScanComplete: true
                 )
             } catch let error as CUAError where error.message.contains("枚举不完整") {
-                lock.lock()
-                skippedScans += 1
-                lock.unlock()
+                noteSkippedScan()
                 return
             } catch {
                 noteFailure()
                 return
             }
-            lock.lock()
-            let still = running && self.requestID == requestID && self.windowId == windowId
-            lock.unlock()
-            guard still else { return }
+            guard isCurrentTarget(requestID: requestID, windowId: windowId) else { return }
             do {
                 try sender.sendFrame(
                     requestID: requestID,
@@ -256,32 +326,70 @@ public final class CUAPreviewSession {
                     scale: scale,
                     jpeg: encoded.data
                 )
-                lock.lock()
-                failures = 0
-                lock.unlock()
+                noteSuccess()
             } catch {
                 noteFailure()
             }
         }
     }
 
-    private func installTimer() {
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(
-            deadline: .now() + .milliseconds(Self.intervalMs),
-            repeating: .milliseconds(Self.intervalMs)
-        )
-        timer.setEventHandler { [weak self] in
-            self?.emitOneFrame()
-        }
+    // MARK: - Continuous capture plumbing
+
+    private func startContinuousCapture(
+        windowId: Int,
+        sampler: CUAPreviewSampling,
+        sender: SidecarEventWriter
+    ) {
+        guard let source = sampler as? CUAPreviewStreamSource else { return }
+        // Stop can race the first start. The guard inside the lock decides
+        // whether this window is still the one the session wants; a preview
+        // created below is only started while it is still the current one.
         lock.lock()
-        self.timer?.cancel()
-        self.timer = timer
+        guard running, self.windowId == windowId else {
+            lock.unlock()
+            return
+        }
+        let preview = CUAContinuousPreview(
+            windowId: windowId,
+            source: source,
+            sender: sender,
+            session: self
+        )
+        let previous = continuous
+        continuous = preview
         lock.unlock()
-        timer.resume()
+        previous?.stop()
+        preview.start()
     }
 
-    private func noteFailure() {
+    /// The frame target under the session lock. `nil` means the preview was
+    /// stopped or rebound to another window between two frames.
+    func frameTarget(windowId: Int) -> (requestID: String, windowId: Int, sender: SidecarEventWriter)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard running, self.windowId == windowId, let sender else { return nil }
+        return (requestID, self.windowId, sender)
+    }
+
+    func isCurrentTarget(requestID: String, windowId: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running && self.requestID == requestID && self.windowId == windowId
+    }
+
+    func noteSkippedScan() {
+        lock.lock()
+        skippedScans += 1
+        lock.unlock()
+    }
+
+    func noteSuccess() {
+        lock.lock()
+        failures = 0
+        lock.unlock()
+    }
+
+    func noteFailure() {
         lock.lock()
         failures += 1
         let stopNow = failures >= Self.maxConsecutiveFailures
@@ -289,5 +397,237 @@ public final class CUAPreviewSession {
         if stopNow {
             stop()
         }
+    }
+}
+
+/// One window-level `SCStream`. `start()` returns immediately; the async
+/// `SCShareableContent` lookup and `startCapture()` run on a detached task.
+/// `stop()` is safe before, during and after that setup: a generation check
+/// disposes a stream that finishes setting up after the stop.
+final class CUAContinuousPreview: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let windowId: Int
+    private weak var source: CUAPreviewStreamSource?
+    private let sender: SidecarEventWriter
+    private weak var session: CUAPreviewSession?
+    private let sampleQueue = DispatchQueue(label: "agi.cua.preview.stream")
+    private let ciContext = CIContext(options: nil)
+    private let lock = NSLock()
+    private var stream: SCStream?
+    private var setupTask: Task<Void, Never>?
+    private var stopped = false
+    private var generation: UInt64 = 0
+    private var scanCache = CUASecureScanCache()
+
+    init(
+        windowId: Int,
+        source: CUAPreviewStreamSource,
+        sender: SidecarEventWriter,
+        session: CUAPreviewSession
+    ) {
+        self.windowId = windowId
+        self.source = source
+        self.sender = sender
+        self.session = session
+    }
+
+    /// Non-blocking. Once stopped this instance never starts.
+    func start() {
+        lock.lock()
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
+        generation &+= 1
+        let generation = self.generation
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            await self.run(generation: generation)
+        }
+        setupTask = task
+        lock.unlock()
+    }
+
+    /// Cancels a pending setup and stops a running stream. The sample queue is
+    /// owned by this instance, so dropping the reference lets it drain.
+    func stop() {
+        lock.lock()
+        stopped = true
+        generation &+= 1
+        let stream = self.stream
+        self.stream = nil
+        let task = setupTask
+        setupTask = nil
+        lock.unlock()
+        task?.cancel()
+        if let stream {
+            Task.detached { try? await stream.stopCapture() }
+        }
+    }
+
+    private func isCurrent(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !stopped && self.generation == generation
+    }
+
+    /// Stores the stream only while this setup is still the live one. Keeping
+    /// the lock in a synchronous helper avoids `NSLock.unlock()` inside `async`.
+    private func install(_ stream: SCStream, generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped, generation == self.generation else { return false }
+        self.stream = stream
+        return true
+    }
+
+    private func run(generation: UInt64) async {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: true
+            )
+            guard isCurrent(generation) else { return }
+            guard let window = content.windows.first(where: { $0.windowID == CGWindowID(windowId) }),
+                  window.frame.width > 0, window.frame.height > 0 else {
+                // No window, no frames: end the preview instead of retrying a
+                // capture that cannot show anything.
+                session?.endPreview(from: self)
+                return
+            }
+
+            let windowFrame = CUARect(window.frame)
+            let scale = max(1, CUAScreen.scale(for: windowFrame))
+            let configuration = SCStreamConfiguration()
+            let nativeWidth = (windowFrame.width * scale).rounded()
+            let width = min(CUAPreviewSession.maxFrameEdge, max(1, Int(nativeWidth)))
+            let aspect = windowFrame.height / windowFrame.width
+            let height = max(1, Int((Double(width) * aspect).rounded()))
+            configuration.width = width
+            configuration.height = height
+            configuration.showsCursor = false
+            configuration.minimumFrameInterval = CMTime(
+                value: 1,
+                timescale: CMTimeScale(1000 / CUAPreviewSession.intervalMs)
+            )
+            configuration.queueDepth = 3
+
+            let filter = SCContentFilter(desktopIndependentWindow: window)
+            let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+
+            guard install(stream, generation: generation) else { return }
+
+            try await stream.startCapture()
+            guard isCurrent(generation) else {
+                try? await stream.stopCapture()
+                return
+            }
+        } catch {
+            // Nothing will ever arrive on this stream; a preview that keeps
+            // "running" without frames is worse than one that stops.
+            session?.endPreview(from: self)
+        }
+    }
+
+    // MARK: - SCStreamOutput
+
+    func stream(
+        _ stream: SCStream,
+        didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+        of outputType: SCStreamOutputType
+    ) {
+        guard outputType == .screen else { return }
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(
+            sampleBuffer,
+            createIfNecessary: false
+        ) as? [[SCStreamFrameInfo: Any]],
+              let statusRaw = attachments.first?[.status] as? Int,
+              SCFrameStatus(rawValue: statusRaw) == .complete else {
+            return
+        }
+        guard let session, let target = session.frameTarget(windowId: windowId) else { return }
+        guard let geometry = source?.previewWindowGeometry(windowId: windowId) else {
+            session.noteFailure()
+            return
+        }
+        let scanEntry = scanCacheEntry(geometry: geometry)
+        guard scanEntry.windowFrame == geometry.frame, scanEntry.scale == geometry.scale else {
+            // The window moved or changed display scale since the walk; the
+            // cached masks point at the old place, so fail closed this frame.
+            session.noteSkippedScan()
+            return
+        }
+        guard let scan = scanEntry.scan else {
+            session.noteFailure()
+            return
+        }
+        guard scan.complete else {
+            session.noteSkippedScan()
+            return
+        }
+        guard let image = cgImage(from: sampleBuffer) else {
+            session.noteFailure()
+            return
+        }
+        let windowWidth = geometry.frame.width
+        guard windowWidth > 0 else {
+            session.noteFailure()
+            return
+        }
+        // The stream may already be smaller than window points × display
+        // scale; the redaction plan must use the image's own pixel scale.
+        let pixelScale = Double(image.width) / windowWidth
+        let encoded: (data: Data, width: Int, height: Int)
+        do {
+            encoded = try CUAScreenshotRedaction.previewJPEG(
+                image: image,
+                windowFrame: geometry.frame,
+                scale: pixelScale,
+                secureFrames: scan.frames,
+                secureFieldScanComplete: scan.complete
+            )
+        } catch {
+            session.noteFailure()
+            return
+        }
+        guard session.isCurrentTarget(requestID: target.requestID, windowId: target.windowId) else {
+            return
+        }
+        do {
+            try target.sender.sendFrame(
+                requestID: target.requestID,
+                windowID: UInt32(windowId),
+                width: encoded.width,
+                height: encoded.height,
+                scale: geometry.scale,
+                jpeg: encoded.data
+            )
+            session.noteSuccess()
+        } catch {
+            session.noteFailure()
+        }
+    }
+
+    private func scanCacheEntry(
+        geometry: (frame: CUARect, scale: Double)
+    ) -> CUASecureScanCache.Entry {
+        scanCache.entry(
+            now: DispatchTime.now().uptimeNanoseconds,
+            windowFrame: geometry.frame,
+            scale: geometry.scale,
+            refresh: { [weak source] in source?.previewSecureScan(windowId: windowId) }
+        )
+    }
+
+    private func cgImage(from sampleBuffer: CMSampleBuffer) -> CGImage? {
+        guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return nil }
+        let ciImage = CIImage(cvPixelBuffer: buffer)
+        return ciContext.createCGImage(ciImage, from: ciImage.extent)
+    }
+
+    // MARK: - SCStreamDelegate
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        session?.endPreview(from: self)
     }
 }
