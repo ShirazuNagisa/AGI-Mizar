@@ -1634,7 +1634,10 @@ impl BrokerActor {
         let owned_control = self.runtime.control_owner() == Some(owner);
         self.shared.cancel_active_for_owner(owner);
         self.snapshot_evidence.remove(owner);
-        self.forget_session_thumbnail(owner);
+        // The still outlives the bridge on purpose: the card shows what the
+        // agent just did after the turn ends. It is bounded (one frame per
+        // session, eight sessions) and is still dropped on pause, takeover,
+        // recovery, stop and shutdown.
         self.shared.clear_preview_owner(owner);
         self.shared.release_connection(owner);
         self.shared
@@ -1914,14 +1917,6 @@ impl BrokerActor {
         for key in self.thumbnail_sessions.drain() {
             guard.remove_session(&key);
         }
-    }
-
-    /// Drop one session's frame when that session goes away.
-    fn forget_session_thumbnail(&mut self, owner: &ClientSessionKey) {
-        self.thumbnail_sessions.remove(owner);
-        let store = Arc::clone(&self.thumbnails);
-        let mut guard = crate::thumbnails::lock(&store);
-        guard.remove_session(owner);
     }
 
     fn apply_sidecar_cleanup(

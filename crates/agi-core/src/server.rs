@@ -320,6 +320,10 @@ struct ComputerUsePipResponse {
     /// falls back to these when the live preview channel has nothing: the same
     /// window, one picture per action instead of four per second.
     stills: Vec<agi_computer_use::thumbnails::ThumbnailView>,
+    /// Pixels the broker offered the store, and why the last offer failed.
+    /// `thumbnailAttempts == 0` means the broker never got a validated image.
+    thumbnail_attempts: u64,
+    thumbnail_reason: Option<&'static str>,
 }
 
 /// One DSH invocation, as the card draws it.
@@ -394,21 +398,24 @@ fn pip_frames(activity: Option<&DshCallActivity>) -> Vec<PreviewFrameView> {
     frames.session_frames(&activity.bridge_owner)
 }
 
+#[cfg(target_os = "macos")]
+fn thumbnail_attempts() -> u64 {
+    agi_computer_use::thumbnails::live_thumbnail_stats().0
+}
+
+#[cfg(target_os = "macos")]
+fn thumbnail_last_reject() -> Option<&'static str> {
+    agi_computer_use::thumbnails::live_thumbnail_stats().1
+}
+
 /// The last screenshot the broker admitted for this session.
 #[cfg(target_os = "macos")]
 fn pip_stills(
-    activity: Option<&DshCallActivity>,
+    _activity: Option<&DshCallActivity>,
 ) -> Vec<agi_computer_use::thumbnails::ThumbnailView> {
-    let Some(activity) = activity else {
-        return Vec::new();
-    };
-    // Thumbnails are keyed by the bridge connection, not by the DSH session:
-    // `identity.session_id` never matches them.
-    let owner = &activity.bridge_owner;
+    // Every session's newest pixels: the card must survive a later failed call
+    // that replaced the activity, so this is not scoped to the live call.
     agi_computer_use::thumbnails::live_thumbnails()
-        .into_iter()
-        .filter(|still| still.client_id == owner.client_id && still.session_id == owner.session_id)
-        .collect()
 }
 
 /// Frames the broker refused, for the one question "is anything arriving?".
@@ -496,6 +503,8 @@ async fn computer_use_pip_handler(
         dropped: preview_frames_dropped(),
         dropped_reason: preview_frames_dropped_reason(),
         stills: pip_stills(selected),
+        thumbnail_attempts: thumbnail_attempts(),
+        thumbnail_reason: thumbnail_last_reject(),
     })
     .into_response()
 }
@@ -1043,6 +1052,8 @@ mod tests {
             dropped: 9,
             dropped_reason: Some("request_mismatch".to_string()),
             stills: Vec::new(),
+            thumbnail_attempts: 0,
+            thumbnail_reason: None,
         };
         let body = serde_json::to_value(response).expect("a JSON body");
         assert_eq!(body["profile"], "desktop");

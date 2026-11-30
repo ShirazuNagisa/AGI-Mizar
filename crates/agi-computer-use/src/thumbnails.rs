@@ -171,11 +171,25 @@ pub struct ThumbnailStore {
     /// Insertion order, used to evict the oldest evidence first.
     order: HashMap<ClientSessionKey, u64>,
     sequence: u64,
+    /// How many times the broker offered pixels, and why the last offer was
+    /// refused. `0` means the broker never reached this store at all.
+    attempt_count: u64,
+    last_reject_code: Option<&'static str>,
 }
 
 impl ThumbnailStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How many times the broker offered pixels to this store.
+    pub fn attempts(&self) -> u64 {
+        self.attempt_count
+    }
+
+    /// Why the last offer was refused, if it was.
+    pub fn last_reject(&self) -> Option<&'static str> {
+        self.last_reject_code
     }
 
     /// Keep `capture` as the session's latest frame, or drop it outright when it
@@ -192,11 +206,14 @@ impl ThumbnailStore {
         capture: ThumbnailCapture,
         identity: Option<DshCallIdentity>,
     ) -> bool {
+        self.attempt_count = self.attempt_count.saturating_add(1);
         if !is_png_base64(&capture.png_base64) {
+            self.last_reject_code = Some("not_png");
             return false;
         }
         let too_large =
             decoded_base64_len(&capture.png_base64).is_none_or(|len| len > MAX_THUMBNAIL_PNG_BYTES);
+        self.last_reject_code = if too_large { Some("too_large") } else { None };
         self.sequence = self.sequence.saturating_add(1);
         let view = ThumbnailView {
             client_id: key.client_id.clone(),
@@ -309,6 +326,13 @@ pub fn live_thumbnails() -> Vec<ThumbnailView> {
     let store = live_thumbnail_store();
     let guard = lock(&store);
     guard.snapshot()
+}
+
+/// How many pixels were offered to the store, and why the last offer failed.
+pub fn live_thumbnail_stats() -> (u64, Option<&'static str>) {
+    let store = live_thumbnail_store();
+    let guard = lock(&store);
+    (guard.attempts(), guard.last_reject())
 }
 
 /// Drop all live evidence. Used on broker shutdown and by tests.
