@@ -334,7 +334,12 @@ fn attach_kernel(
     // The tray page: a borderless window that lives under the tray icon.
     // A native menu cannot put an icon left of a label, pin a lamp to the
     // right, or hug the text's width — all three are the spec.
-    let panel_url = format!("{url}&panel=tray");
+    //
+    // The material rides in the URL like the main window's does: the page
+    // turns its own background transparent only where the shell promised a
+    // material behind it. `material::panel_material` says what each desktop
+    // gets.
+    let panel_url = format!("{url}&panel=tray&material={}", material::panel_material());
     let panel_parsed: tauri::Url = panel_url.parse().map_err(|error| format!("{error}"))?;
     let panel = tauri::WebviewWindowBuilder::new(
         app,
@@ -351,9 +356,32 @@ fn attach_kernel(
     // the app's own choice rather than the system's. The page repaints itself
     // from the same preference, so this only closes the gap before it loads.
     .theme(tray::window_theme(&core.theme()))
-    .visible(false)
-    .build()
-    .map_err(|error| error.to_string())?;
+    .visible(false);
+
+    // macOS: a translucent popover sheet. The window itself is transparent,
+    // the vibrancy view carries the popover material and its own corner
+    // radius, and the page draws the card on top. `radius` is what rounds the
+    // material — without it the effect fills the window and the page's rounded
+    // corners would show the material's square corners through them. The
+    // window's shadow is left on: with the material rounded, AppKit shades
+    // that shape rather than the frame.
+    #[cfg(target_os = "macos")]
+    let panel = panel
+        .transparent(true)
+        .effects(tauri::utils::config::WindowEffectsConfig {
+            effects: vec![tauri::window::Effect::Popover],
+            state: Some(tauri::window::EffectState::FollowsWindowActiveState),
+            radius: Some(14.0),
+            ..Default::default()
+        });
+
+    // Windows: the DWM shadow of a borderless window, which on Windows 11 also
+    // rounds its corners. The page paints the whole window, so there is no
+    // material and nothing to round by hand.
+    #[cfg(windows)]
+    let panel = panel.shadow(true);
+
+    let panel = panel.build().map_err(|error| error.to_string())?;
     panel.hide().map_err(|error| error.to_string())?;
     // The panel exists now, so the outside-click handler has a window to watch.
     // `tray::install` runs before this window is built and its lookup was empty,

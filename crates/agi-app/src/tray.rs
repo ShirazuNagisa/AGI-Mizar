@@ -32,7 +32,9 @@ const PANEL: &str = "tray-panel";
 ///
 /// 288 rather than the old 232: the page puts a second line under each agent
 /// ("空闲 · 共 3 个会话") beside a status dot and a chevron, and 232 cut that
-/// line off. The page does not hard-code it — the window decides.
+/// line off. The page draws the whole window — no gutter around the card — so
+/// the window *is* the card on every desktop; macOS rounds it with the
+/// vibrancy view's own radius and the window's shadow follows that shape.
 pub(crate) const PANEL_WIDTH: f64 = 288.0;
 
 /// The tray, so a refresh can replace its menu or repaint its icon.

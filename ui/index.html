@@ -35,10 +35,13 @@
         document.documentElement.dataset.platform = platform
 
         // The shell names the material behind the sidebar (`vibrancy`, `mica`
-        // or `none`); only then may the page leave its background transparent.
+        // or `none`) and behind the menu-bar panel (`popover`, macOS only);
+        // only then may the page leave its background transparent.
         var material = query.get('material')
         document.documentElement.dataset.material =
-          material === 'vibrancy' || material === 'mica' ? material : 'none'
+          material === 'vibrancy' || material === 'mica' || material === 'popover'
+            ? material
+            : 'none'
       })()
     </script>
   </head>

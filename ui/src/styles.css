@@ -140,6 +140,49 @@ html[data-material="mica"][data-theme="system"]:not(.dark) body {
   background: transparent;
 }
 
+/* The menu-bar panel's card.
+ *
+ * Where the shell promised a popover material (`material::panel_material`,
+ * macOS), the window is transparent and the vibrancy view behind it is
+ * already rounded to 14pt: the card fills the whole window and rounds with
+ * it, and the window's own shadow falls around that shape. There is no
+ * gutter — the page asked for one and the shadow looked like it was floating
+ * off the panel; a status item's panel hugs its content.
+ *
+ * The card is transparent while the window follows a light system, so the
+ * material is the background. An explicit appearance, or a dark one, paints
+ * the card itself: the material stays on the system appearance, exactly as
+ * the sidebar does above.
+ *
+ * Elsewhere the window *is* the card (Windows gets the DWM shadow of a
+ * borderless window, Linux an opaque tile) and nothing here may change its
+ * geometry: no radius, no transparency of its own. */
+html[data-material="popover"] body {
+  background: transparent;
+}
+
+.mz-panel {
+  padding: 0;
+}
+
+html[data-material="popover"] .mz-panel {
+  background: transparent;
+}
+
+.mz-panel-card {
+  background: var(--card);
+  color: var(--card-foreground);
+}
+
+html[data-material="popover"] .mz-panel-card {
+  overflow: hidden;
+  border-radius: 14px;
+}
+
+html[data-material="popover"][data-theme="system"]:not(.dark) .mz-panel-card {
+  background: transparent;
+}
+
 /* Continuous corners where the engine can draw them. A squircle reads smaller
    than a circular arc of the same radius, hence the larger base. */
 @supports (corner-shape: squircle) {

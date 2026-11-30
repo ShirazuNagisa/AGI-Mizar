@@ -151,9 +151,12 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
       role="menu"
       aria-label="AGI Mizar"
       onKeyDown={onKeyDown}
-      className="flex w-full flex-col gap-0.5 bg-card p-1.5 text-card-foreground"
+      className="mz-panel flex w-full flex-col bg-card"
     >
-      <div key={pulse} className="mz-panel-in flex w-full flex-col gap-0.5">
+      {/* The card, and the only thing `mz-panel-in` replays on focus: on macOS
+          it is a rounded sheet in a transparent gutter, elsewhere it *is* the
+          window. */}
+      <div key={pulse} className="mz-panel-in mz-panel-card flex w-full flex-col gap-0.5 p-1.5 text-card-foreground">
         <button
           type="button"
           data-panel-item
