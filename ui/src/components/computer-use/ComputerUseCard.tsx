@@ -8,11 +8,11 @@ const CARD_MAX_H = 160
 const CARD_EMPTY_H = 114
 const CARD_RADIUS = 8
 
-const ICON_BLOCK = 60
+const ICON_BLOCK = 62
 const ICON_BLOCK_RADIUS = 13
-const ICON = 44
+const ICON = 48
 const ICON_RADIUS = 10
-const BADGE = 24
+const BADGE = 28
 
 /**
  * The height of one card: the window's aspect at the fixed width, clamped to
@@ -105,7 +105,7 @@ function StatusBadge({ status }: { status: 'ok' | 'failed' }) {
   return (
     <span
       aria-hidden
-      className="absolute bottom-0 right-0 flex translate-x-1/3 translate-y-1/3 items-center justify-center rounded-full"
+      className="absolute bottom-0 right-0 flex translate-x-1/2 translate-y-1/2 items-center justify-center rounded-full"
       style={{ width: BADGE, height: BADGE, backgroundColor: BADGE_COLOR[status] }}
     >
       {status === 'ok' ? <CheckIcon /> : <CrossIcon />}
