@@ -400,6 +400,28 @@ public final class CUAPreviewSession {
     }
 }
 
+/// Read side used by `get_app_state`: the session lock decides whether the
+/// stream is still bound to the requested window, then the stream's own lock
+/// serves the frame. `stop()` drops the stream reference, so a read that races
+/// it sees "no stream" and falls back to one-shot capture.
+extension CUAPreviewSession: CUAPreviewFrameSource {
+    public func hasPreviewStream(windowId: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running && self.windowId == windowId && continuous != nil
+    }
+
+    public func latestFrame(windowId: Int) -> CUAPreviewFrame? {
+        lock.lock()
+        guard running, self.windowId == windowId, let preview = continuous else {
+            lock.unlock()
+            return nil
+        }
+        lock.unlock()
+        return preview.latestFrame(windowId: windowId)
+    }
+}
+
 /// One window-level `SCStream`. `start()` returns immediately; the async
 /// `SCShareableContent` lookup and `startCapture()` run on a detached task.
 /// `stop()` is safe before, during and after that setup: a generation check
@@ -417,6 +439,9 @@ final class CUAContinuousPreview: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stopped = false
     private var generation: UInt64 = 0
     private var scanCache = CUASecureScanCache()
+    /// Latest decoded sample. Written on the sample queue, read from whichever
+    /// thread calls `get_app_state`; always guarded by `lock`.
+    private var cachedFrame: CUAPreviewFrame?
 
     init(
         windowId: Int,
@@ -457,11 +482,40 @@ final class CUAContinuousPreview: NSObject, SCStreamOutput, SCStreamDelegate {
         self.stream = nil
         let task = setupTask
         setupTask = nil
+        cachedFrame = nil
         lock.unlock()
         task?.cancel()
         if let stream {
             Task.detached { try? await stream.stopCapture() }
         }
+    }
+
+    /// Latest frame for this stream's window, or `nil` before the first sample
+    /// or after `stop()`.
+    func latestFrame(windowId: Int) -> CUAPreviewFrame? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped, self.windowId == windowId else { return nil }
+        return cachedFrame
+    }
+
+    /// Store one decoded sample. Internal so the frame cache can be tested
+    /// without starting a real `SCStream`.
+    func cacheFrame(image: CGImage, scale: Double) {
+        let frame = CUAPreviewFrame(
+            image: image,
+            pixelWidth: image.width,
+            pixelHeight: image.height,
+            scale: scale,
+            timestamp: DispatchTime.now().uptimeNanoseconds
+        )
+        lock.lock()
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
+        cachedFrame = frame
+        lock.unlock()
     }
 
     private func isCurrent(_ generation: UInt64) -> Bool {
@@ -550,6 +604,14 @@ final class CUAContinuousPreview: NSObject, SCStreamOutput, SCStreamDelegate {
             session.noteFailure()
             return
         }
+        guard let image = cgImage(from: sampleBuffer) else {
+            session.noteFailure()
+            return
+        }
+        // Cache the raw sample before the redaction decision: `get_app_state`
+        // serves its screenshot from here, and a temporary incomplete scan must
+        // not remove the pixels the tool is allowed to return.
+        cacheFrame(image: image, scale: geometry.scale)
         let scanEntry = scanCacheEntry(geometry: geometry)
         guard scanEntry.windowFrame == geometry.frame, scanEntry.scale == geometry.scale else {
             // The window moved or changed display scale since the walk; the
@@ -563,10 +625,6 @@ final class CUAContinuousPreview: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         guard scan.complete else {
             session.noteSkippedScan()
-            return
-        }
-        guard let image = cgImage(from: sampleBuffer) else {
-            session.noteFailure()
             return
         }
         let windowWidth = geometry.frame.width

@@ -235,11 +235,20 @@ public final class CUAService {
         var screenshotPath: String?
         if includeScreenshot {
             do {
-                let shot = try CUACapture.captureWindow(
-                    pid: pid,
-                    windowNumber: windowID,
-                    frameHint: windowFrame,
-                    checkpoint: { try self.checkpoint("screenshot") }
+                let shot = try CUAStateScreenshot.capture(
+                    windowId: windowID,
+                    windowFrame: windowFrame,
+                    scale: screenScale,
+                    frames: previewSession,
+                    checkpoint: { try self.checkpoint("screenshot") },
+                    fallback: {
+                        try CUACapture.captureWindow(
+                            pid: pid,
+                            windowNumber: windowID,
+                            frameHint: windowFrame,
+                            checkpoint: { try self.checkpoint("screenshot") }
+                        )
+                    }
                 )
                 try checkpoint("get_app_state")
                 screenshot = shot
