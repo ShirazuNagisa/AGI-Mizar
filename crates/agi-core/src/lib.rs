@@ -25,6 +25,7 @@
 #![allow(clippy::items_after_test_module)]
 
 pub mod account;
+pub mod app_icons;
 #[cfg(target_os = "macos")]
 pub mod computer_use;
 #[cfg(target_os = "macos")]
@@ -530,6 +531,10 @@ pub struct Core {
     preferences: RwLock<Preferences>,
     /// Where preferences are written, once a launch tells us.
     preferences_path: RwLock<Option<PathBuf>>,
+    /// Application icons for the Computer Use surfaces, supplied by the window
+    /// because the AppKit lookup belongs on its main thread.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    icon_provider: std::sync::OnceLock<app_icons::IconDataUriProvider>,
     /// The relay account this window is signed in to.
     account: account::AccountService,
     /// Delegations to same-account peers.
@@ -645,6 +650,22 @@ const ACCOUNTS_OFF: &str = "this server is self-hosted; accounts are off";
 
 impl Core {
     /// Build a kernel over the given engines.
+    /// Install the window's icon provider (idempotent; the first one wins).
+    pub fn install_icon_provider(&self, provider: app_icons::IconDataUriProvider) {
+        let _ = self.icon_provider.set(provider);
+    }
+
+    /// One `data:` URI for this bundle id, or `None` when there is no icon.
+    ///
+    /// Without an installed provider the plain AppKit path is used, which is
+    /// what tests and a headless build see.
+    pub fn app_icon_data_uri(&self, bundle_id: &str) -> Option<String> {
+        match self.icon_provider.get() {
+            Some(provider) => provider(bundle_id),
+            None => app_icons::computer_use_app_icon_data_uri(bundle_id),
+        }
+    }
+
     pub fn new(engines: Vec<Arc<dyn Engine>>) -> Arc<Self> {
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let (frame_tx, _) = broadcast::channel(EVENT_BUFFER);
@@ -665,6 +686,7 @@ impl Core {
             devices: RwLock::new(None),
             preferences: RwLock::new(Preferences::default()),
             preferences_path: RwLock::new(None),
+            icon_provider: std::sync::OnceLock::new(),
             account: account::AccountService::new(account_base()),
             remote: remote::RemoteManager::new(),
             peers: peer::PeerStore::new(),

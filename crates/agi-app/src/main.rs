@@ -110,6 +110,33 @@ mod dock_icon {
     }
 }
 
+/// Hand the kernel an icon lookup that runs on the main thread.
+///
+/// `NSWorkspace` is created by the window and every AppKit call it makes wants
+/// the main thread, while the loopback API answers on Tokio workers. The
+/// provider bridges the two with a one-shot channel and a bound, because an
+/// icon is decoration: a slow answer must not hold an HTTP request open.
+#[cfg(target_os = "macos")]
+fn install_icon_provider(core: &std::sync::Arc<agi_core::Core>, handle: tauri::AppHandle) {
+    let provider: agi_core::app_icons::IconDataUriProvider =
+        std::sync::Arc::new(move |bundle: &str| {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let bundle_id = bundle.to_string();
+            let posted = handle.run_on_main_thread(move || {
+                let icon = agi_core::app_icons::computer_use_app_icon_data_uri(&bundle_id);
+                let _ = sender.send(icon);
+            });
+            if posted.is_err() {
+                return None;
+            }
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .ok()
+                .flatten()
+        });
+    core.install_icon_provider(provider);
+}
+
 /// The narrowest the window may get: the 240-point sidebar plus a 720-point
 /// content column, which is where the dashboard's cards still sit three abreast.
 const WINDOW_MIN_WIDTH: f64 = 960.0;
@@ -643,6 +670,8 @@ fn main() {
                 ));
                 startup::boot_finished();
 
+                #[cfg(target_os = "macos")]
+                install_icon_provider(&booted.core, handle.clone());
                 kernel::remember(booted.api_port, booted.api_token.clone());
                 let core = Arc::clone(&booted.core);
                 let url = booted.window_url();

@@ -134,6 +134,11 @@ pub async fn bind(
     // platform there is no preview store to read and no activity to report.
     #[cfg(target_os = "macos")]
     let router = router.route("/api/v1/computer-use/pip", get(computer_use_pip_handler));
+    #[cfg(target_os = "macos")]
+    let router = router.route(
+        "/api/v1/computer-use/icon",
+        get(computer_use_icon_handler),
+    );
 
     let router = router.with_state(state);
 
@@ -364,6 +369,45 @@ struct ComputerUsePipQuery {
     /// newest activity is the answer.
     #[serde(default, rename = "sessionId", alias = "session_id")]
     session_id: Option<String>,
+}
+
+/// Which application icon the caller wants.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Deserialize)]
+struct ComputerUseIconQuery {
+    /// The plugin token, for callers that cannot set a header.
+    token: Option<String>,
+    /// Exact, case-sensitive bundle identifier.
+    #[serde(default, rename = "bundleId", alias = "bundle_id")]
+    bundle_id: Option<String>,
+}
+
+/// One application icon as a self-contained `data:image/png` URI.
+///
+/// The card is drawn by a browser page that cannot read the filesystem, and the
+/// desktop must not hand out paths: a bundle id in, one image out. A miss is
+/// `{ "ok": true, "dataUri": null }` so the card falls back to its own glyph
+/// without treating "no icon" as an error.
+#[cfg(target_os = "macos")]
+async fn computer_use_icon_handler(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ComputerUseIconQuery>,
+) -> Response {
+    if !plugin_authorized(&headers, query.token.as_deref(), &app.plugin_token) {
+        return unauthorized();
+    }
+    let bundle_id = query.bundle_id.unwrap_or_default().trim().to_string();
+    if bundle_id.is_empty() {
+        return Json(json!({ "ok": true, "dataUri": null })).into_response();
+    }
+    // The lookup can end in an AppKit hop and a `sips` call: never on the
+    // request's own runtime worker.
+    let core = Arc::clone(&app.core);
+    let data_uri = tokio::task::spawn_blocking(move || core.app_icon_data_uri(&bundle_id))
+        .await
+        .unwrap_or(None);
+    Json(json!({ "ok": true, "dataUri": data_uri })).into_response()
 }
 
 /// The newest activity, optionally scoped to one DSH session.

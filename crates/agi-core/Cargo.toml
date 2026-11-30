@@ -17,6 +17,7 @@ agi-layout = { workspace = true }
 agi-engine-claude = { workspace = true }
 agi-engine-dsh = { workspace = true }
 anyhow = { workspace = true }
+base64 = "0.22"
 axum = { workspace = true }
 chrono = { workspace = true }
 reqwest = { workspace = true }
@@ -33,6 +34,9 @@ uuid = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 agi-computer-use = { workspace = true }
+objc2 = { version = "0.6" }
+objc2-app-kit = { version = "0.3", features = ["NSImage", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", features = ["NSData", "NSString"] }
 core-foundation-sys = "0.8.7"
 hmac = "0.12"
 libc = "0.2.191"
