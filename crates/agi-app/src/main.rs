@@ -347,6 +347,10 @@ fn attach_kernel(
     .resizable(false)
     .always_on_top(true)
     .skip_taskbar(true)
+    // The panel's first frame, and its native scrollbars and controls, follow
+    // the app's own choice rather than the system's. The page repaints itself
+    // from the same preference, so this only closes the gap before it loads.
+    .theme(tray::window_theme(&core.theme()))
     .visible(false)
     .build()
     .map_err(|error| error.to_string())?;
@@ -378,8 +382,6 @@ fn attach_kernel(
             }
         });
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = core;
 
     Ok(())
 }
@@ -439,6 +441,7 @@ fn main() {
             ipc::app_export_text,
             ipc::tray_panel_resize,
             ipc::tray_panel_open_settings,
+            ipc::tray_panel_open_agent,
             ipc::settings_window_open,
             #[cfg(target_os = "macos")]
             computer_use_control::computer_use_control_snapshot,

@@ -540,9 +540,35 @@ fn follow_taskbar_theme(app: &AppHandle) {
     }
 }
 
+/// The native appearance a window should start with, from the stored theme.
+///
+/// The page paints itself from the same preference; this only makes the
+/// window's first frame — and its scrollbars and native controls — agree with
+/// it. `system` and any unknown value follow the system, which is the default
+/// the window server already uses.
+pub(crate) fn window_theme(theme: &str) -> Option<tauri::Theme> {
+    match theme {
+        "dark" | "oled" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The three stored choices map to the native appearance, and a value this
+    /// version does not know follows the system rather than guessing.
+    #[test]
+    fn the_stored_theme_maps_to_the_native_appearance() {
+        assert_eq!(window_theme("system"), None);
+        assert_eq!(window_theme("light"), Some(tauri::Theme::Light));
+        assert_eq!(window_theme("dark"), Some(tauri::Theme::Dark));
+        // The retired 1-Bit choice was a dark window.
+        assert_eq!(window_theme("oled"), Some(tauri::Theme::Dark));
+        assert_eq!(window_theme("sepia"), None);
+    }
 
     /// The switch's off state is the window and its on state is the page on
     /// Windows; neither may be "nothing", which is the bug this replaced.

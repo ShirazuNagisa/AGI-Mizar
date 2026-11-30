@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Power, Settings, Smartphone } from 'lucide-react'
 import type { DeviceStatus, EngineStatus, Kernel, StateSnapshot } from '@/api'
 import { StatusDot } from '@/components/mizar/status-dot'
+import { useTheme } from '@/hooks/use-theme'
 import { ENGINE_MARKS } from '@/icons'
 import { AGENTS } from '@/navigation'
 import { applyPlatform } from '@/platform'
@@ -19,6 +20,13 @@ import { Separator } from '@/components/ui/separator'
  */
 export function TrayPanel({ kernel }: { kernel: Kernel }) {
   const [snapshot, setSnapshot] = useState<StateSnapshot | null>(null)
+
+  // The same appearance authority as the window. This window is not a child of
+  // `Providers`, but the hook needs none: it reads the stored preference,
+  // paints `.dark`, sets this window's native theme, and listens to both the
+  // other windows' broadcasts and the system. Calling it is the whole point —
+  // without it the panel kept whatever appearance it was created with.
+  useTheme()
 
   useEffect(() => {
     let cancelled = false
@@ -70,14 +78,32 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
           const engaged = status?.engaged === true
           const Mark = ENGINE_MARKS[agent.engine]
           const label = agent.engine === 'dsh' ? agent.name : `${agent.name}（实验性）`
+          // Same wording as the window: only DSH is「已连接」while idle.
+          const lamp =
+            agent.engine === 'dsh'
+              ? engaged
+                ? '已连接'
+                : '未连接'
+              : engaged
+                ? '运行中'
+                : '空闲'
           return (
-            <div key={agent.engine} className="flex h-8 items-center gap-2 rounded-md px-2 text-sm">
+            <button
+              key={agent.engine}
+              type="button"
+              onClick={() =>
+                void import('@/shell')
+                  .then(({ panelOpenAgent }) => panelOpenAgent(agent.engine))
+                  .catch(() => {})
+              }
+              className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-sm outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+            >
               <span className="inline-flex size-[15px] shrink-0 items-center justify-center text-muted-foreground">
                 <Mark size={15} />
               </span>
               <span className="min-w-0 flex-1 truncate">{label}</span>
-              <StatusDot state={engaged ? 'on' : 'off'} label={engaged ? '已连接' : '未连接'} />
-            </div>
+              <StatusDot state={engaged ? 'on' : 'off'} label={lamp} />
+            </button>
           )
         })}
       </div>

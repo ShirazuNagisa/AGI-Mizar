@@ -161,6 +161,29 @@ pub fn tray_panel_open_settings(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Hide the tray page and open one agent's page in the window.
+///
+/// The engine is whitelisted before it is interpolated into the script: only
+/// the three known engines may ever be named in the navigation event.
+#[tauri::command]
+pub fn tray_panel_open_agent(app: AppHandle, engine: String) -> Result<(), String> {
+    const ENGINES: [&str; 3] = ["dsh", "claude", "codex"];
+    if !ENGINES.contains(&engine.as_str()) {
+        return Err(format!("unknown engine: {engine}"));
+    }
+    if let Some(panel) = app.get_webview_window("tray-panel") {
+        let _ = panel.hide();
+    }
+    tray::show_window(&app);
+    let Some(window) = app.get_webview_window("main") else {
+        return Err("the window is not open".to_string());
+    };
+    let script = format!(
+        "window.dispatchEvent(new CustomEvent('mizar:navigate', {{ detail: {{ kind: 'agent', engine: '{engine}' }} }}))"
+    );
+    window.eval(&script).map_err(|error| error.to_string())
+}
+
 /// Open the settings window, or bring it forward on `tab`.
 #[tauri::command]
 pub fn settings_window_open(app: AppHandle, tab: Option<String>) -> Result<(), String> {

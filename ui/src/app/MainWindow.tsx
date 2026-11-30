@@ -169,12 +169,19 @@ export function MainWindow() {
 
   useEffect(() => {
     const onNavigate = (event: Event) => {
-      const detail = (event as CustomEvent<string>).detail
-      if (detail === 'home') applyPage({ kind: 'home' })
+      const detail = (event as CustomEvent<unknown>).detail
+      if (detail === 'home') {
+        applyPage({ kind: 'home' })
+        return
+      }
+      if (typeof detail !== 'object' || detail === null) return
+      const { kind, engine } = detail as { kind?: unknown; engine?: unknown }
+      if (kind !== 'agent') return
+      if (engine === 'dsh' || engine === 'claude' || engine === 'codex') openAgent(engine)
     }
     window.addEventListener('mizar:navigate', onNavigate)
     return () => window.removeEventListener('mizar:navigate', onNavigate)
-  }, [applyPage])
+  }, [applyPage, openAgent])
 
   useEffect(() => {
     return onAnnouncement((message) => {

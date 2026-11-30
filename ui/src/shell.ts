@@ -192,6 +192,11 @@ export function panelOpenSettings(): Promise<void> {
   return call<void>('tray_panel_open_settings')
 }
 
+/** Hide the panel and bring the window up on the given agent's page. */
+export function panelOpenAgent(engine: 'dsh' | 'claude' | 'codex'): Promise<void> {
+  return call<void>('tray_panel_open_agent', { engine })
+}
+
 /** Open the settings window, or bring it forward on `tab`. */
 export function settingsWindowOpen(tab: string | null): Promise<void> {
   return call('settings_window_open', { tab })
