@@ -321,6 +321,12 @@
           "markdownDescription": "Change the three shell switches."
         },
         {
+          "description": "Hide the tray page without raising anything (Escape inside it).",
+          "type": "string",
+          "const": "allow-tray-panel-hide",
+          "markdownDescription": "Hide the tray page without raising anything (Escape inside it)."
+        },
+        {
           "description": "Hide the tray page and open one agent's page in the window.",
           "type": "string",
           "const": "allow-tray-panel-open-agent",
@@ -331,6 +337,12 @@
           "type": "string",
           "const": "allow-tray-panel-open-settings",
           "markdownDescription": "Hide the tray page and show the window on its settings."
+        },
+        {
+          "description": "Hide the tray page and bring the window up on whatever it was showing.",
+          "type": "string",
+          "const": "allow-tray-panel-open-window",
+          "markdownDescription": "Hide the tray page and bring the window up on whatever it was showing."
         },
         {
           "description": "Size the tray page to its rows.",

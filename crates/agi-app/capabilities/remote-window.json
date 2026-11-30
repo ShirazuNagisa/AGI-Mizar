@@ -26,6 +26,8 @@
     "allow-tray-panel-resize",
     "allow-tray-panel-open-settings",
     "allow-tray-panel-open-agent",
+    "allow-tray-panel-hide",
+    "allow-tray-panel-open-window",
     "allow-settings-window-open",
     "allow-computer-use-dsh-status",
     "allow-computer-use-dsh-configure",

@@ -6,6 +6,7 @@ import { Kbd } from '@/components/ui/kbd'
 import { StatusDot } from '@/components/mizar/status-dot'
 import { AGENTS, inToolbox, type Page } from '@/navigation'
 import { ENGINE_MARKS, RingMark } from '@/icons'
+import { enginePhase, enginePhaseDot, enginePhaseLabel } from '@/lib/engine-status'
 import { cn } from '@/lib/utils'
 import type { SettingsTabId } from '@/lib/settings-window'
 import { desktopPlatform, isMac, isWindows } from '@/platform'
@@ -44,13 +45,10 @@ function engineLamp(
   status: EngineStatus | undefined,
   engine: EngineId,
 ): { state: 'on' | 'off' | 'absent'; label: string } {
-  const engaged = status?.engaged === true
-  const installed = status?.available ?? true
-  const live = engine === 'dsh' ? '已连接' : '运行中'
-  const idle = engine === 'dsh' ? '未连接' : '空闲'
-  if (engaged) return { state: 'on', label: live }
-  if (installed) return { state: 'off', label: idle }
-  return { state: 'absent', label: '本机未安装' }
+  // `assumeInstalled`: the sidebar must not flash「本机未安装」before the
+  // snapshot lands.
+  const phase = enginePhase(status, true)
+  return { state: enginePhaseDot(phase), label: enginePhaseLabel(phase, engine) }
 }
 
 function agentEngineActive(page: Page, engine: EngineId): boolean {

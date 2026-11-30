@@ -61,6 +61,16 @@ description = "Hide the tray page and open one agent's page in the window."
 commands.allow = ["tray_panel_open_agent"]
 
 [[permission]]
+identifier = "allow-tray-panel-hide"
+description = "Hide the tray page without raising anything (Escape inside it)."
+commands.allow = ["tray_panel_hide"]
+
+[[permission]]
+identifier = "allow-tray-panel-open-window"
+description = "Hide the tray page and bring the window up on whatever it was showing."
+commands.allow = ["tray_panel_open_window"]
+
+[[permission]]
 identifier = "allow-computer-use-dsh-status"
 description = "Read the selected DSH profile's Computer Use enrollment status."
 commands.allow = ["computer_use_dsh_status"]

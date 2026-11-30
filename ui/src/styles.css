@@ -452,3 +452,18 @@ html[data-theme-fade] *::after {
   font-variant-numeric: tabular-nums;
 }
 /* END LEGACY */
+
+@keyframes mz-panel-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: none; }
+}
+
+.mz-panel-in {
+  animation: mz-panel-in 120ms var(--ease-out-quick) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mz-panel-in {
+    animation: none;
+  }
+}

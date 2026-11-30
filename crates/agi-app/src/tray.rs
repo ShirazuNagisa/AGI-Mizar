@@ -29,7 +29,11 @@ const WINDOW: &str = "main";
 const PANEL: &str = "tray-panel";
 
 /// The panel's width in logical pixels, shared with the page.
-pub(crate) const PANEL_WIDTH: f64 = 232.0;
+///
+/// 288 rather than the old 232: the page puts a second line under each agent
+/// ("空闲 · 共 3 个会话") beside a status dot and a chevron, and 232 cut that
+/// line off. The page does not hard-code it — the window decides.
+pub(crate) const PANEL_WIDTH: f64 = 288.0;
 
 /// The tray, so a refresh can replace its menu or repaint its icon.
 static TRAY: Mutex<Option<TrayIcon<Wry>>> = Mutex::new(None);

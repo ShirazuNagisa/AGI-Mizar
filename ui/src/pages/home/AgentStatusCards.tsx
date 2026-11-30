@@ -6,6 +6,7 @@ import { Section } from '@/components/mizar/section'
 import { StatusDot, type DotState } from '@/components/mizar/status-dot'
 import { ENGINE_MARKS } from '@/icons'
 import { EASE_OUT_QUICK } from '@/lib/motion'
+import { enginePhase, enginePhaseDot, enginePhaseLabel } from '@/lib/engine-status'
 import { AGENTS } from '@/navigation'
 
 interface AgentStatusCardsProps {
@@ -33,13 +34,10 @@ function localSessions(sessions: Session[], engine: EngineId): Session[] {
  * before engines arrive does not flash「本机未安装」.
  */
 function statusLine(status: EngineStatus | undefined, sessionCount: number, engine: EngineId): string {
+  // A missing snapshot is "not connected yet", not "not installed": the sidebar
+  // makes the same default so the first paint does not flash「本机未安装」.
   if (status === undefined) return '未连接'
-  if (status.available === false) return '本机未安装'
-  if (status.configured === false) return '尚未配置'
-  const sessions = ` · 共 ${sessionCount} 个会话`
-  const live = engine === 'dsh' ? '已连接' : '运行中'
-  const idle = engine === 'dsh' ? '未连接' : '空闲'
-  return (status.engaged ? live : idle) + sessions
+  return `${enginePhaseLabel(enginePhase(status), engine)} · 共 ${sessionCount} 个会话`
 }
 
 function lamp(
@@ -48,11 +46,8 @@ function lamp(
 ): { state: DotState; label: string; pulse: boolean } {
   // The dot and the line under it must say the same thing: only DSH is
   //「已连接」while idle; Claude/Codex are「运行中」only during a turn.
-  const live = engine === 'dsh' ? '已连接' : '运行中'
-  const idle = engine === 'dsh' ? '未连接' : '空闲'
-  if (status?.engaged === true) return { state: 'on', label: live, pulse: true }
-  if (status?.available !== false) return { state: 'off', label: idle, pulse: false }
-  return { state: 'absent', label: '本机未安装', pulse: false }
+  const phase = enginePhase(status)
+  return { state: enginePhaseDot(phase), label: enginePhaseLabel(phase, engine), pulse: phase === 'live' }
 }
 
 /** The three engines, each a button into its own page. */

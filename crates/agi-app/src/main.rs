@@ -342,7 +342,7 @@ fn attach_kernel(
         tauri::WebviewUrl::External(panel_parsed),
     )
     .title("AGI Mizar")
-    .inner_size(tray::PANEL_WIDTH, 300.0)
+    .inner_size(tray::PANEL_WIDTH, 380.0)
     .decorations(false)
     .resizable(false)
     .always_on_top(true)
@@ -442,6 +442,8 @@ fn main() {
             ipc::tray_panel_resize,
             ipc::tray_panel_open_settings,
             ipc::tray_panel_open_agent,
+            ipc::tray_panel_hide,
+            ipc::tray_panel_open_window,
             ipc::settings_window_open,
             #[cfg(target_os = "macos")]
             computer_use_control::computer_use_control_snapshot,

@@ -161,6 +161,31 @@ pub fn tray_panel_open_settings(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Hide the tray page, for Escape inside it.
+///
+/// The panel owns its dismissal when the person clicks elsewhere (a window
+/// event), but a key press has no window event of its own: the page has to ask.
+#[tauri::command]
+pub fn tray_panel_hide(app: AppHandle) -> Result<(), String> {
+    let Some(panel) = app.get_webview_window("tray-panel") else {
+        return Ok(());
+    };
+    panel.hide().map_err(|error| error.to_string())
+}
+
+/// Hide the tray page and bring the window up, on whatever it was showing.
+///
+/// The panel's header is the way back to the window; it must not change the
+/// page the person left, which is why this is not `tray_panel_open_agent`.
+#[tauri::command]
+pub fn tray_panel_open_window(app: AppHandle) -> Result<(), String> {
+    if let Some(panel) = app.get_webview_window("tray-panel") {
+        let _ = panel.hide();
+    }
+    tray::show_window(&app);
+    Ok(())
+}
+
 /// Hide the tray page and open one agent's page in the window.
 ///
 /// The engine is whitelisted before it is interpolated into the script: only

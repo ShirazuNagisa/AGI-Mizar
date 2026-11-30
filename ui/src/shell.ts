@@ -197,6 +197,16 @@ export function panelOpenAgent(engine: 'dsh' | 'claude' | 'codex'): Promise<void
   return call<void>('tray_panel_open_agent', { engine })
 }
 
+/** Hide the panel without raising anything — Escape inside the panel. */
+export function panelHide(): Promise<void> {
+  return call<void>('tray_panel_hide')
+}
+
+/** Hide the panel and raise the window on whatever it was showing. */
+export function panelOpenWindow(): Promise<void> {
+  return call<void>('tray_panel_open_window')
+}
+
 /** Open the settings window, or bring it forward on `tab`. */
 export function settingsWindowOpen(tab: string | null): Promise<void> {
   return call('settings_window_open', { tab })
