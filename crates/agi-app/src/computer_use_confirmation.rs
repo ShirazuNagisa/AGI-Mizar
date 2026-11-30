@@ -202,6 +202,25 @@ pub(crate) async fn confirm_call(
 /// reply, a platform without the native path — answers `false`, so the caller
 /// falls back to the ordinary confirmation, which fails closed on its own.
 pub(crate) async fn local_console_present(app: &tauri::AppHandle) -> bool {
+    local_presence_matches(app, LocalPresence::permits_confirmation).await
+}
+
+/// Whether this Mac's console is unlocked and logged in right now.
+///
+/// This is the gate for automatic approval, which must work while the agent is
+/// driving another app — so, unlike [`local_console_present`], the foreground
+/// app is deliberately not part of the check. It still fails closed on a locked
+/// screen, an off-console session, an unfinished login and an unreadable lock
+/// state: nobody at a locked Mac can be assumed to have consented.
+pub(crate) async fn local_console_unlocked(app: &tauri::AppHandle) -> bool {
+    local_presence_matches(app, LocalPresence::permits_alert).await
+}
+
+/// Probe the local session on the main thread and apply `check`.
+///
+/// Any doubt — no main thread, a cancelled reply, a platform without the native
+/// path — answers `false`, so callers fail closed.
+async fn local_presence_matches(app: &tauri::AppHandle, check: fn(LocalPresence) -> bool) -> bool {
     #[cfg(target_os = "macos")]
     {
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -212,7 +231,7 @@ pub(crate) async fn local_console_present(app: &tauri::AppHandle) -> bool {
                     return;
                 }
                 let present = objc2::MainThreadMarker::new()
-                    .is_some_and(|mtm| current_local_presence(mtm).permits_confirmation());
+                    .is_some_and(|mtm| check(current_local_presence(mtm)));
                 let _ = sender.send(present);
             })
             .is_err()
@@ -224,7 +243,7 @@ pub(crate) async fn local_console_present(app: &tauri::AppHandle) -> bool {
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = app;
+        let _ = (app, check);
         false
     }
 }

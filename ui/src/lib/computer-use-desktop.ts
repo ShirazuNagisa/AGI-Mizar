@@ -197,6 +197,24 @@ export function computerUseSessionApprovalSet(
   return call<ComputerUseSessionApproval>('computer_use_session_approval_set', { enabled })
 }
 
+/** Whether every call still shows the native confirmation. */
+export interface ComputerUseAskEachCall {
+  enabled: boolean
+}
+
+/** Read the "ask before every Computer Use call" switch. */
+export function computerUseAskEachCallGet(): Promise<ComputerUseAskEachCall> {
+  return call<ComputerUseAskEachCall>('computer_use_ask_each_call_get')
+}
+
+/**
+ * Turn the switch on or off. The host reads it per request, so the next call
+ * follows the new value without a restart.
+ */
+export function computerUseAskEachCallSet(enabled: boolean): Promise<ComputerUseAskEachCall> {
+  return call<ComputerUseAskEachCall>('computer_use_ask_each_call_set', { enabled })
+}
+
 /** Read the broker-owned snapshot and its metadata-only audit tail. */
 export function computerUseControlSnapshot(
   profile: string,

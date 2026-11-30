@@ -494,12 +494,14 @@ impl BrokerShared {
         &self,
         owner: &ClientSessionKey,
         request_id: &str,
+        event_correlation_id: &str,
         window_id: &str,
         generation: u64,
     ) {
         let next = PreviewGrant {
             owner: owner.clone(),
             request_id: request_id.to_string(),
+            event_correlation_id: event_correlation_id.to_string(),
             window_id: window_id.to_string(),
             generation,
         };
@@ -551,15 +553,32 @@ impl BrokerShared {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         let Some(grant) = grant else {
-            lock_preview(&self.preview_frames).note_dropped();
+            lock_preview(&self.preview_frames).note_dropped_because("no_grant");
             return;
         };
-        if message.request_id != grant.request_id
-            || self.generation_for(&grant.owner) != grant.generation
-            || frame.window_id != grant.window_id
-            || !frame_is_admissible(&frame)
+        let reason = if message.request_id != grant.event_correlation_id
+            && message.request_id != grant.request_id
         {
-            lock_preview(&self.preview_frames).note_dropped();
+            Some("request_mismatch")
+        } else if self.generation_for(&grant.owner) != grant.generation {
+            Some("generation_mismatch")
+        } else if frame.window_id != grant.window_id {
+            Some("window_mismatch")
+        } else if !frame_is_admissible(&frame) {
+            Some("inadmissible")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let detail = if reason == "request_mismatch" {
+                format!(
+                    "{reason} expected={} got={}",
+                    grant.event_correlation_id, message.request_id
+                )
+            } else {
+                reason.to_string()
+            };
+            lock_preview(&self.preview_frames).note_dropped_with(detail);
             return;
         }
         // Cancelling the active invocation bumps the owner's generation, so the
@@ -1519,9 +1538,13 @@ impl BrokerActor {
         // the preview grant is separate and only lets frames for this exact
         // request/window/generation through while the call is live.
         if let Some(window_id) = approval.window_id.as_deref().filter(|id| !id.is_empty()) {
+            // Frames arrive tagged with the sidecar event correlation id, not
+            // the bridge request id: the grant has to name the same thing the
+            // sidecar binds, or every frame is refused as a mismatch.
             self.shared.open_preview_grant(
                 &approval.owner,
                 &pending.request_id,
+                lease.cancel.event_correlation_id(),
                 window_id,
                 lease.generation,
             );

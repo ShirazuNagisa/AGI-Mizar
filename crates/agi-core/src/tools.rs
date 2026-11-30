@@ -60,6 +60,17 @@ pub struct ToolPrefs {
     /// survive a broker restart, and it deliberately does not.
     #[serde(default)]
     pub computer_use_session_approval: bool,
+    /// Whether every Computer Use call still shows the native confirmation.
+    ///
+    /// Off on a fresh install: the common case is an operator who turned the
+    /// tool on precisely so an agent could drive the Mac, and a modal dialog
+    /// per click makes that unusable. With it off the approval task answers
+    /// the broker directly, but only while an unlocked, logged-in console is
+    /// present (see `computer_use_dsh`); a locked screen or a session nobody is
+    /// logged into still refuses every call. Turning it on restores the
+    /// per-call dialog, including the floating alert and the takeover button.
+    #[serde(default)]
+    pub computer_use_ask_each_call: bool,
 }
 
 /// Whether the per-session approval shortcut is on.
@@ -86,6 +97,35 @@ pub fn set_computer_use_session_approval(core: &Core, enabled: bool) -> bool {
             false
         } else {
             preferences.tools.computer_use_session_approval = enabled;
+            true
+        }
+    };
+    if changed {
+        core.save_preferences();
+    }
+    changed
+}
+
+/// Whether every Computer Use call still needs the native confirmation.
+///
+/// Off by default: automatic approval is still gated by the approval task's
+/// local-console probe, so this preference only chooses between "ask" and
+/// "answer the broker directly while somebody is at an unlocked console".
+pub fn computer_use_ask_each_call(core: &Core) -> bool {
+    core.preferences_tool_prefs().computer_use_ask_each_call
+}
+
+/// Store the ask-every-call switch; returns whether anything changed.
+pub fn set_computer_use_ask_each_call(core: &Core, enabled: bool) -> bool {
+    let changed = {
+        let mut preferences = core
+            .preferences
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if preferences.tools.computer_use_ask_each_call == enabled {
+            false
+        } else {
+            preferences.tools.computer_use_ask_each_call = enabled;
             true
         }
     };
@@ -1175,6 +1215,51 @@ mod tests {
         let old = crate::read_preferences(&path).unwrap();
         assert!(old.tools.computer_use);
         assert!(!old.tools.computer_use_session_approval);
+    }
+
+    /// The ask-every-call switch is its own setting, and off by default so a
+    /// fresh install lets Computer Use act without a dialog per call.
+    #[test]
+    fn the_ask_each_call_switch_starts_off_and_round_trips() {
+        let core = Core::new(Vec::new());
+        assert!(!ToolPrefs::default().computer_use_ask_each_call);
+        assert!(!computer_use_ask_each_call(&core));
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        core.load_preferences(path.clone());
+
+        assert!(set_computer_use_ask_each_call(&core, true));
+        assert!(computer_use_ask_each_call(&core));
+        assert!(!set_computer_use_ask_each_call(&core, true), "no-op write");
+
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            stored.contains("\"computerUseAskEachCall\": true"),
+            "{stored}"
+        );
+        let reloaded = crate::read_preferences(&path).unwrap();
+        assert!(reloaded.tools.computer_use_ask_each_call);
+        assert!(!reloaded.tools.computer_use, "the tool switch is unchanged");
+        assert!(
+            !reloaded.tools.computer_use_session_approval,
+            "the session shortcut is a separate switch"
+        );
+
+        set_computer_use_ask_each_call(&core, false);
+        assert!(!computer_use_ask_each_call(&core));
+        assert!(
+            !crate::read_preferences(&path)
+                .unwrap()
+                .tools
+                .computer_use_ask_each_call
+        );
+
+        // A file written before this field existed keeps asking off.
+        std::fs::write(&path, r#"{"theme":"system","tools":{"computerUse":true}}"#).unwrap();
+        let old = crate::read_preferences(&path).unwrap();
+        assert!(old.tools.computer_use);
+        assert!(!old.tools.computer_use_ask_each_call);
     }
 
     #[test]

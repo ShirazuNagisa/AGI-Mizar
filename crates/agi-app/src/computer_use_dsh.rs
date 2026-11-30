@@ -29,6 +29,12 @@
 //! before every automatic approval, and the broker's own approval and audit
 //! path is the only way a call is ever released.
 //!
+//! A second preference, `computer_use_ask_each_call`, chooses between asking and
+//! acting. It is off by default, so the approval task answers Allow directly,
+//! but only while the console is unlocked and logged in; a locked screen or a
+//! session nobody is logged into still answers Deny without showing anything.
+//! Turning it on restores the per-call dialog unchanged.
+//!
 //! Startup reconciliation runs the same setup without the confirmation, so a
 //! machine that was left switched on is usable again after a restart.
 
@@ -195,6 +201,49 @@ fn with_session_approvals<T>(f: impl FnOnce(&mut SessionApprovals) -> T) -> T {
 /// call-by-call mode.
 fn resumes_without_confirmation(already_approved: bool, local_console_present: bool) -> bool {
     already_approved && local_console_present
+}
+
+/// How one approval request is answered before the broker is told anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalRoute {
+    /// Answer the broker with Allow without showing any window.
+    AllowSilently,
+    /// Answer the broker with Deny without showing any window.
+    DenySilently,
+    /// Show the ordinary native confirmation (window or floating alert).
+    Confirm,
+}
+
+/// Pick the route for one request from the preference and the local session.
+///
+/// `ask_each_call` is read per request, so flipping the switch needs no restart.
+/// When it is off (the default) the only remaining gate is the unlocked-console
+/// probe: an unlocked, logged-in session is enough to answer Allow directly, and
+/// a locked screen, an off-console session or an unreadable lock state answers
+/// Deny. The foreground app is not part of that probe, because the agent is
+/// expected to be driving another app.
+///
+/// When it is on, the old flow is reproduced exactly: only a session already
+/// approved during this broker run, while this app is frontmost, skips the
+/// dialog; everything else confirms.
+fn approval_route(
+    ask_each_call: bool,
+    console_unlocked: bool,
+    session_already_approved: bool,
+    app_frontmost: bool,
+) -> ApprovalRoute {
+    if !ask_each_call {
+        return if console_unlocked {
+            ApprovalRoute::AllowSilently
+        } else {
+            ApprovalRoute::DenySilently
+        };
+    }
+    if resumes_without_confirmation(session_already_approved, app_frontmost) {
+        ApprovalRoute::AllowSilently
+    } else {
+        ApprovalRoute::Confirm
+    }
 }
 
 /// Register the exact kernel origin. The full URL is deliberately discarded so
@@ -999,6 +1048,39 @@ pub async fn computer_use_session_approval_set(
     Ok(ComputerUseSessionApproval { enabled })
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseAskEachCall {
+    /// The stored switch, after the write.
+    pub enabled: bool,
+}
+
+/// Read the "ask before every Computer Use call" switch.
+#[tauri::command]
+pub async fn computer_use_ask_each_call_get(
+    webview: WebviewWindow,
+) -> Result<ComputerUseAskEachCall, String> {
+    let attachment = verify_webview(&webview)?;
+    Ok(ComputerUseAskEachCall {
+        enabled: tools::computer_use_ask_each_call(&attachment.core),
+    })
+}
+
+/// Flip the ask-each-call switch; the approval task reads it per request, so the
+/// next call follows the new value with no restart.
+#[tauri::command]
+pub async fn computer_use_ask_each_call_set(
+    webview: WebviewWindow,
+    enabled: bool,
+) -> Result<ComputerUseAskEachCall, String> {
+    let attachment = verify_webview(&webview)?;
+    if enabled && !attachment.core.preferences_tool_prefs().computer_use {
+        return Err("请先启用 computer use，再打开这个选项".to_string());
+    }
+    tools::set_computer_use_ask_each_call(&attachment.core, enabled);
+    Ok(ComputerUseAskEachCall { enabled })
+}
+
 fn spawn_approval_task(
     app: AppHandle,
     core: Arc<agi_core::Core>,
@@ -1066,49 +1148,73 @@ fn spawn_approval_task(
                         .as_ref()
                         .map(|target| scoped_approval_message(&before_approval, target))
                         .unwrap_or_else(|| approval_message(&before_approval));
-                    // Read the switch here, per call: turning it off must take
-                    // effect on the next request, without restarting anything.
+                    // Both switches are read here, per call: flipping either
+                    // must take effect on the next request, without restarting.
+                    let preferences = core.preferences_tool_prefs();
                     let session_approval_enabled =
-                        core.preferences_tool_prefs().computer_use_session_approval;
+                        preferences.computer_use_session_approval;
+                    let ask_each_call = preferences.computer_use_ask_each_call;
                     let key = SessionKey::of(&before_approval);
                     let already_approved = with_session_approvals(|sessions| {
                         sessions.skips_confirmation(session_approval_enabled, &key)
                     });
-                    // The shortcut skips the dialog, never the local-presence
-                    // gate: if nobody is at the unlocked console with this app
-                    // frontmost, fall through to the ordinary confirmation,
-                    // which refuses without showing anything. That keeps
-                    // "unattended, locked or backgrounded means deny" true in
-                    // both modes.
-                    let local_console_present = already_approved
+                    // The automatic path needs an unlocked, logged-in console;
+                    // the dialog path needs the same plus this app frontmost.
+                    // Probing only what the chosen route uses keeps a Mac with
+                    // no one logged in from ever being approved silently.
+                    let console_unlocked = !ask_each_call
+                        && crate::computer_use_confirmation::local_console_unlocked(&app).await;
+                    let app_frontmost = ask_each_call
+                        && already_approved
                         && crate::computer_use_confirmation::local_console_present(&app).await;
-                    let skip_confirmation =
-                        resumes_without_confirmation(already_approved, local_console_present);
-                    let decision = if skip_confirmation {
-                        // Same `(clientId, sessionId)` already approved by the
-                        // person during this broker run, and the console still
-                        // permits acting. The broker still runs its own control
-                        // ownership checks when it executes the call; all this
-                        // skips is the extra app-level dialog.
-                        Ok(crate::computer_use_confirmation::ConfirmationDecision::Allow)
-                    } else if takeover_target.is_some() {
-                        crate::computer_use_confirmation::confirm_call(
-                            &app,
-                            title,
-                            message,
-                            "允许这一次".to_string(),
-                            true,
-                        )
-                        .await
-                    } else {
-                        crate::computer_use_confirmation::confirm_call(
-                            &app,
-                            title,
-                            message,
-                            "允许这一次".to_string(),
-                            false,
-                        )
-                        .await
+                    let route = approval_route(
+                        ask_each_call,
+                        console_unlocked,
+                        already_approved,
+                        app_frontmost,
+                    );
+                    let skip_confirmation = route == ApprovalRoute::AllowSilently;
+                    let decision = match route {
+                        ApprovalRoute::AllowSilently => {
+                            // Either nobody asked to be prompted and somebody
+                            // is at an unlocked, logged-in console, or this
+                            // session was approved earlier while the app is
+                            // frontmost. The broker still runs its own control
+                            // ownership checks when it executes the call; all
+                            // this skips is the app-level dialog.
+                            Ok(crate::computer_use_confirmation::ConfirmationDecision::Allow)
+                        }
+                        ApprovalRoute::DenySilently => {
+                            // Ask-each-call is off but the console does not
+                            // permit acting: a locked screen or a session
+                            // nobody is logged into must never be approved.
+                            tracing::warn!(
+                                "DSH Computer Use automatic approval refused: \
+                                 the local console is locked or absent"
+                            );
+                            Ok(crate::computer_use_confirmation::ConfirmationDecision::Deny)
+                        }
+                        ApprovalRoute::Confirm => {
+                            if takeover_target.is_some() {
+                                crate::computer_use_confirmation::confirm_call(
+                                    &app,
+                                    title,
+                                    message,
+                                    "允许这一次".to_string(),
+                                    true,
+                                )
+                                .await
+                            } else {
+                                crate::computer_use_confirmation::confirm_call(
+                                    &app,
+                                    title,
+                                    message,
+                                    "允许这一次".to_string(),
+                                    false,
+                                )
+                                .await
+                            }
+                        }
                     };
                     if matches!(
                         decision,
@@ -1703,5 +1809,63 @@ mod tests {
         );
         assert!(!resumes_without_confirmation(false, true));
         assert!(!resumes_without_confirmation(false, false));
+    }
+
+    /// The new default asks nothing: with the preference off, an unlocked and
+    /// logged-in console is answered directly with Allow and no window.
+    #[test]
+    fn the_default_preference_allows_without_a_dialog() {
+        assert!(
+            !tools::ToolPrefs::default().computer_use_ask_each_call,
+            "automatic approval is the default"
+        );
+        assert_eq!(
+            approval_route(false, true, false, false),
+            ApprovalRoute::AllowSilently
+        );
+        assert_eq!(
+            approval_route(false, false, false, true),
+            ApprovalRoute::DenySilently
+        );
+    }
+
+    /// Turning the switch on restores the confirmation flow, including the
+    /// floating alert and the takeover button offered by `Confirm`.
+    #[test]
+    fn asking_each_call_keeps_the_confirmation_flow() {
+        assert_eq!(
+            approval_route(true, true, false, true),
+            ApprovalRoute::Confirm
+        );
+        assert_eq!(
+            approval_route(true, false, false, false),
+            ApprovalRoute::Confirm
+        );
+        // The session shortcut keeps its old meaning only while asking.
+        assert_eq!(
+            approval_route(true, true, true, true),
+            ApprovalRoute::AllowSilently
+        );
+        assert_eq!(
+            approval_route(true, true, true, false),
+            ApprovalRoute::Confirm
+        );
+    }
+
+    /// A locked screen, a Mac nobody is logged into, or an unreadable lock
+    /// state can never be auto-approved, even if a session was approved
+    /// earlier in the run.
+    #[test]
+    fn automatic_approval_is_refused_without_an_unlocked_console() {
+        for frontmost in [false, true] {
+            assert_eq!(
+                approval_route(false, false, false, frontmost),
+                ApprovalRoute::DenySilently
+            );
+            assert_eq!(
+                approval_route(false, false, true, frontmost),
+                ApprovalRoute::DenySilently
+            );
+        }
     }
 }

@@ -22,7 +22,10 @@ pub const MAX_FRAME_STORE_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewGrant {
     pub owner: ClientSessionKey,
+    /// The bridge request id, kept for older event paths.
     pub request_id: String,
+    /// The correlation id the sidecar actually tags frames with.
+    pub event_correlation_id: String,
     pub window_id: String,
     pub generation: u64,
 }
@@ -55,6 +58,7 @@ pub struct PreviewFrameStore {
     frames: HashMap<(ClientSessionKey, String), StoredFrame>,
     next_sequence: u64,
     dropped: u64,
+    dropped_reason: Option<String>,
 }
 
 impl PreviewFrameStore {
@@ -67,7 +71,24 @@ impl PreviewFrameStore {
     }
 
     pub fn note_dropped(&mut self) {
+        self.note_dropped_because("unknown");
+    }
+
+    pub fn note_dropped_with(&mut self, reason: String) {
         self.dropped = self.dropped.saturating_add(1);
+        self.dropped_reason = Some(reason);
+    }
+
+    /// Record why the last frame was refused. One string, not a log: the card
+    /// endpoint reports it so "nothing is produced" and "everything is dropped"
+    /// stop looking the same from outside.
+    pub fn note_dropped_because(&mut self, reason: &'static str) {
+        self.dropped = self.dropped.saturating_add(1);
+        self.dropped_reason = Some(reason.to_string());
+    }
+
+    pub fn dropped_reason(&self) -> Option<String> {
+        self.dropped_reason.clone()
     }
 
     pub fn clear_session(&mut self, owner: &ClientSessionKey) {

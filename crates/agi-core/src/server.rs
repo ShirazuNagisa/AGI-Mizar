@@ -26,6 +26,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
+use agi_computer_use::preview_frames::{live_preview_store, lock_preview, PreviewFrameView};
+#[cfg(target_os = "macos")]
+use agi_computer_use::protocol::{
+    DshCallActivity, DshCallActivitySnapshot, DshCallIdentity, DshCallPhase, DshCallPointer,
+};
 use agi_engine_claude::ClaudeEngine;
 use agi_engine_dsh::DshEngine;
 use agi_protocol::api::{Command, StateSnapshot};
@@ -37,7 +43,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -73,6 +79,10 @@ struct AppState {
     /// answers 404, which is the honest answer on a machine without Claude Code.
     claude: Option<Arc<ClaudeEngine>>,
     api_token: Arc<String>,
+    /// The token the DSH helper plugin presents. `/dsh` checks it inside the
+    /// `hello` frame; `/api/v1/computer-use/pip` checks it on the HTTP request.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    plugin_token: Arc<String>,
     hook_token: Arc<String>,
     tool_token: Arc<String>,
     /// How many UI sockets are open. Claude's `PreToolUse` only blocks while
@@ -97,6 +107,7 @@ pub async fn bind(
         dsh,
         claude,
         api_token: Arc::new(config.api_token),
+        plugin_token: Arc::new(config.plugin_token),
         hook_token: Arc::new(config.hook_token),
         tool_token: Arc::new(config.tool_token),
         watchers: Arc::new(AtomicUsize::new(0)),
@@ -117,8 +128,14 @@ pub async fn bind(
         .route("/api/v1/command", post(command_handler))
         .route("/api/v1/events", get(events_handler))
         .route("/dsh", get(dsh_handler))
-        .route("/hooks/claude/:event", post(hook_handler))
-        .with_state(state);
+        .route("/hooks/claude/:event", post(hook_handler));
+
+    // Computer Use only exists on macOS, so the route does too: on another
+    // platform there is no preview store to read and no activity to report.
+    #[cfg(target_os = "macos")]
+    let router = router.route("/api/v1/computer-use/pip", get(computer_use_pip_handler));
+
+    let router = router.with_state(state);
 
     // Loopback, ephemeral. `0` asks the OS for a free port, which is what makes
     // two windows (or a dev run beside a packaged build) coexist. A headless
@@ -279,6 +296,208 @@ async fn command_handler(
         return forbidden("the tool token may only call Remote commands");
     }
     Json(app.core.dispatch(command).await).into_response()
+}
+
+/// The DSH card's read-only view of Computer Use.
+///
+/// This is deliberately a projection of the broker snapshot, not the snapshot
+/// itself: it exposes the call identity, the tool and window, and the pointer,
+/// but not approval ids, replay nonces, or the broker's control state.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ComputerUsePipResponse {
+    profile: String,
+    activity: Option<ComputerUsePipActivity>,
+    frames: Vec<PreviewFrameView>,
+    /// Frames the broker refused since launch, so a client can tell "nothing
+    /// is being produced" from "everything is being dropped".
+    dropped: u64,
+    /// Why the last one was refused: `no_grant`, `request_mismatch`,
+    /// `generation_mismatch`, `window_mismatch` or `inadmissible`.
+    dropped_reason: Option<String>,
+    /// The pixels `get_app_state` actually returned, one per session. The card
+    /// falls back to these when the live preview channel has nothing: the same
+    /// window, one picture per action instead of four per second.
+    stills: Vec<agi_computer_use::thumbnails::ThumbnailView>,
+}
+
+/// One DSH invocation, as the card draws it.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ComputerUsePipActivity {
+    identity: DshCallIdentity,
+    tool: String,
+    phase: DshCallPhase,
+    app_bundle_id: Option<String>,
+    window_id: Option<String>,
+    pointer: Option<DshCallPointer>,
+}
+
+#[cfg(target_os = "macos")]
+impl From<&DshCallActivity> for ComputerUsePipActivity {
+    fn from(activity: &DshCallActivity) -> Self {
+        Self {
+            identity: activity.identity.clone(),
+            tool: activity.tool.clone(),
+            phase: activity.phase,
+            app_bundle_id: activity.app_bundle_id.clone(),
+            window_id: activity.window_id.clone(),
+            pointer: activity.pointer,
+        }
+    }
+}
+
+/// `/api/v1/computer-use/pip`'s query string.
+#[cfg(target_os = "macos")]
+#[derive(Deserialize)]
+struct ComputerUsePipQuery {
+    /// The plugin token, for callers that cannot set a header.
+    token: Option<String>,
+    /// The DSH session whose call to report. The endpoint token is per launch,
+    /// not per session, so the caller names the session; without one, the
+    /// newest activity is the answer.
+    #[serde(default, rename = "sessionId", alias = "session_id")]
+    session_id: Option<String>,
+}
+
+/// The newest activity, optionally scoped to one DSH session.
+///
+/// The broker snapshots oldest first, so the last match is the newest. Multiple
+/// calls of one DSH session can be in flight at once (a parent tool call and its
+/// children); the card asks for the last one recorded.
+#[cfg(target_os = "macos")]
+fn pip_activity<'a>(
+    snapshot: &'a DshCallActivitySnapshot,
+    session_id: Option<&str>,
+) -> Option<&'a DshCallActivity> {
+    snapshot
+        .activities
+        .iter()
+        .rev()
+        .find(|activity| session_id.is_none_or(|session| activity.identity.session_id == session))
+}
+
+/// The preview frames admitted for the activity's bridge connection.
+///
+/// Frames are keyed by [`ClientSessionKey`](agi_computer_use::ClientSessionKey),
+/// which is the bridge connection rather than the DSH session, so the activity
+/// carries the exact key the frame store uses.
+#[cfg(target_os = "macos")]
+fn pip_frames(activity: Option<&DshCallActivity>) -> Vec<PreviewFrameView> {
+    let Some(activity) = activity else {
+        return Vec::new();
+    };
+    let store = live_preview_store();
+    let frames = lock_preview(&store);
+    frames.session_frames(&activity.bridge_owner)
+}
+
+/// The last screenshot the broker admitted for this session.
+#[cfg(target_os = "macos")]
+fn pip_stills(
+    activity: Option<&DshCallActivity>,
+) -> Vec<agi_computer_use::thumbnails::ThumbnailView> {
+    let Some(activity) = activity else {
+        return Vec::new();
+    };
+    // Thumbnails are keyed by the bridge connection, not by the DSH session:
+    // `identity.session_id` never matches them.
+    let owner = &activity.bridge_owner;
+    agi_computer_use::thumbnails::live_thumbnails()
+        .into_iter()
+        .filter(|still| still.client_id == owner.client_id && still.session_id == owner.session_id)
+        .collect()
+}
+
+/// Frames the broker refused, for the one question "is anything arriving?".
+// The guard borrows the store, so the value has to be read while it is alive;
+// clippy's `let_and_return` suggestion would drop the guard first.
+#[allow(clippy::let_and_return)]
+#[cfg(target_os = "macos")]
+fn preview_frames_dropped() -> u64 {
+    let store = live_preview_store();
+    let frames = lock_preview(&store);
+    let dropped = frames.dropped();
+    dropped
+}
+
+#[allow(clippy::let_and_return)]
+#[cfg(target_os = "macos")]
+fn preview_frames_dropped_reason() -> Option<String> {
+    let store = live_preview_store();
+    let frames = lock_preview(&store);
+    frames.dropped_reason()
+}
+
+/// Whether the request presents this launch's plugin token.
+#[cfg(target_os = "macos")]
+fn plugin_authorized(headers: &HeaderMap, query_token: Option<&str>, plugin_token: &str) -> bool {
+    query_token.is_some_and(|presented| constant_time_eq(presented, plugin_token))
+        || authorized(headers, plugin_token)
+}
+
+/// The profile the card reports on: the same resolution the enrollment and HUD
+/// paths use, with the installed-plugin profile as the fallback before one has
+/// been chosen.
+#[cfg(target_os = "macos")]
+fn pip_profile() -> String {
+    let home = agi_platform::dsh_home();
+    crate::computer_use_enrollment::resolve_dsh_profile(&home, None)
+        .ok()
+        .and_then(|directory| {
+            directory
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| crate::plugin::profile_name(&home))
+}
+
+/// Read the current Computer Use activity and its preview frames.
+///
+/// Read-only by construction: it takes no command body and has no path to the
+/// broker actor's write methods.
+#[cfg(target_os = "macos")]
+async fn computer_use_pip_handler(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ComputerUsePipQuery>,
+) -> Response {
+    if !plugin_authorized(&headers, query.token.as_deref(), &app.plugin_token) {
+        return unauthorized();
+    }
+    let snapshot = match app.core.computer_use().activity_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "ok": false,
+                    "error": { "code": "COMPUTER_USE_UNAVAILABLE", "message": error.to_string() }
+                })),
+            )
+                .into_response();
+        }
+    };
+    let session_id = query
+        .session_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty());
+    let selected = snapshot
+        .as_ref()
+        .and_then(|snapshot| pip_activity(snapshot, session_id));
+    let frames = pip_frames(selected);
+    let activity = selected.map(ComputerUsePipActivity::from);
+    Json(ComputerUsePipResponse {
+        profile: pip_profile(),
+        activity,
+        frames,
+        dropped: preview_frames_dropped(),
+        dropped_reason: preview_frames_dropped_reason(),
+        stills: pip_stills(selected),
+    })
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -705,6 +924,204 @@ mod tests {
         assert_eq!(local_next(Some("https://evil.example")), "/");
         assert_eq!(local_next(Some("/bad\npath")), "/");
         assert_eq!(local_next(Some("/bad\\path")), "/");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pip_app() -> AppState {
+        let dsh = DshEngine::new("plugin-token");
+        let core = Core::new(vec![dsh.clone() as Arc<dyn agi_engine::Engine>]);
+        AppState {
+            core,
+            dsh,
+            claude: None,
+            api_token: Arc::new("ui-token".to_string()),
+            plugin_token: Arc::new("plugin-token".to_string()),
+            hook_token: Arc::new("hook-token".to_string()),
+            tool_token: Arc::new("tool-token".to_string()),
+            watchers: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn bearer(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("a header value"),
+        );
+        headers
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn response_json(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the response body");
+        serde_json::from_slice(&bytes).expect("a JSON body")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn empty_pip_query() -> ComputerUsePipQuery {
+        ComputerUsePipQuery {
+            token: None,
+            session_id: None,
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn pip_without_activity_returns_null_and_no_frames() {
+        let response = computer_use_pip_handler(
+            State(pip_app()),
+            bearer("plugin-token"),
+            Query(empty_pip_query()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["activity"], Value::Null);
+        assert_eq!(body["frames"], json!([]));
+        assert!(body["profile"].is_string());
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "macos")]
+    async fn pip_requires_the_plugin_token_in_header_or_query() {
+        let response =
+            computer_use_pip_handler(State(pip_app()), HeaderMap::new(), Query(empty_pip_query()))
+                .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        for token in ["wrong-token", "ui-token", "hook-token", "tool-token"] {
+            let response =
+                computer_use_pip_handler(State(pip_app()), bearer(token), Query(empty_pip_query()))
+                    .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{token} is not the plugin token"
+            );
+        }
+
+        let query = ComputerUsePipQuery {
+            token: Some("plugin-token".to_string()),
+            session_id: None,
+        };
+        let response =
+            computer_use_pip_handler(State(pip_app()), HeaderMap::new(), Query(query)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pip_json_uses_the_documented_camel_case_fields() {
+        let response = ComputerUsePipResponse {
+            profile: "desktop".to_string(),
+            activity: Some(ComputerUsePipActivity {
+                identity: DshCallIdentity {
+                    session_id: "dsh-session".to_string(),
+                    turn: 7,
+                    call_id: "call-1".to_string(),
+                    root_call_id: "root-1".to_string(),
+                },
+                tool: "computer-use.click".to_string(),
+                phase: DshCallPhase::Running,
+                app_bundle_id: Some("com.example.app".to_string()),
+                window_id: Some("42".to_string()),
+                pointer: Some(DshCallPointer { x: 0.1, y: 0.2 }),
+            }),
+            frames: vec![PreviewFrameView {
+                client_id: "bridge-client".to_string(),
+                session_id: "bridge-session".to_string(),
+                window_id: "42".to_string(),
+                width: 480,
+                height: 300,
+                scale: 2.0,
+                jpeg_base64: "/9j/".to_string(),
+                captured_at_unix_ms: 123,
+            }],
+            dropped: 9,
+            dropped_reason: Some("request_mismatch".to_string()),
+            stills: Vec::new(),
+        };
+        let body = serde_json::to_value(response).expect("a JSON body");
+        assert_eq!(body["profile"], "desktop");
+        assert_eq!(body["activity"]["identity"]["sessionId"], "dsh-session");
+        assert_eq!(body["activity"]["identity"]["turn"], 7);
+        assert_eq!(body["activity"]["identity"]["callId"], "call-1");
+        assert_eq!(body["activity"]["identity"]["rootCallId"], "root-1");
+        assert_eq!(body["activity"]["tool"], "computer-use.click");
+        assert_eq!(body["activity"]["phase"], "running");
+        assert_eq!(body["activity"]["appBundleId"], "com.example.app");
+        assert_eq!(body["activity"]["windowId"], "42");
+        assert_eq!(body["activity"]["pointer"]["x"], 0.1);
+        assert_eq!(body["activity"]["pointer"]["y"], 0.2);
+        let frame = &body["frames"][0];
+        assert_eq!(frame["clientId"], "bridge-client");
+        assert_eq!(frame["sessionId"], "bridge-session");
+        assert_eq!(frame["windowId"], "42");
+        assert_eq!(frame["width"], 480);
+        assert_eq!(frame["height"], 300);
+        assert_eq!(frame["scale"], 2.0);
+        assert_eq!(frame["jpegBase64"], "/9j/");
+        assert_eq!(frame["capturedAtUnixMs"], 123);
+        assert_eq!(body["dropped"], 9);
+        assert_eq!(body["droppedReason"], "request_mismatch");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pip_selects_the_newest_activity_of_the_requested_session() {
+        let snapshot: DshCallActivitySnapshot = serde_json::from_value(json!({
+            "state": "running",
+            "stateEpoch": 3,
+            "controlOwner": null,
+            "inputLease": null,
+            "activities": [
+                {
+                    "identity": {
+                        "sessionId": "session-a",
+                        "turn": 1,
+                        "callId": "a-old",
+                        "rootCallId": "a-root"
+                    },
+                    "bridgeOwner": { "clientId": "client-a", "sessionId": "conn-a" },
+                    "tool": "computer-use.click",
+                    "phase": "completed"
+                },
+                {
+                    "identity": {
+                        "sessionId": "session-b",
+                        "turn": 2,
+                        "callId": "b-newest",
+                        "rootCallId": "b-root"
+                    },
+                    "bridgeOwner": { "clientId": "client-b", "sessionId": "conn-b" },
+                    "tool": "computer-use.click",
+                    "phase": "running"
+                },
+                {
+                    "identity": {
+                        "sessionId": "session-a",
+                        "turn": 3,
+                        "callId": "a-newest",
+                        "rootCallId": "a-root"
+                    },
+                    "bridgeOwner": { "clientId": "client-a", "sessionId": "conn-a" },
+                    "tool": "computer-use.type",
+                    "phase": "running"
+                }
+            ]
+        }))
+        .expect("a valid snapshot");
+
+        let selected = pip_activity(&snapshot, Some("session-a")).expect("an activity");
+        assert_eq!(selected.identity.call_id, "a-newest");
+        let selected = pip_activity(&snapshot, Some("session-b")).expect("an activity");
+        assert_eq!(selected.identity.call_id, "b-newest");
+        let selected = pip_activity(&snapshot, None).expect("an activity");
+        assert_eq!(selected.identity.call_id, "a-newest");
+        assert!(pip_activity(&snapshot, Some("session-missing")).is_none());
     }
 }
 

@@ -21,6 +21,7 @@ import {
   type ComputerUseDshStatus,
 } from '@/lib/computer-use-desktop'
 import { useComputerUseEnrollment, type ComputerUseEnrollmentModel } from '@/lib/computer-use-enrollment'
+import { useComputerUseAskEachCall } from '@/lib/computer-use-ask-each-call-hook'
 import { useComputerUseSessionApproval } from '@/lib/computer-use-session-approval-hook'
 import {
   dependencyGate,
@@ -72,6 +73,7 @@ export function ComputerUseSettings({
   onToggle: (enabled: boolean) => void
 }) {
   const enrollment = useComputerUseEnrollment(tool.enabled)
+  const askEachCall = useComputerUseAskEachCall(tool.enabled)
   const sessionApproval = useComputerUseSessionApproval(tool.enabled)
   const selected = enrollment.profile.trim()
   const profileMatches = enrollment.status !== null && selected !== '' && enrollment.status.profile === selected
@@ -104,6 +106,37 @@ export function ComputerUseSettings({
 
       <ListGroup title="确认方式">
         <ListRow
+          title="每次操作前询问"
+          description={
+            <span className="flex flex-col gap-1">
+              <span>
+                {tool.enabled
+                  ? askEachCall.summary
+                  : '先启用 computer use，才能修改这个选项。'}
+              </span>
+              {tool.enabled ? (
+                <span>
+                  关闭时只要屏幕已解锁且已登录就直接允许，不再弹窗；锁屏或无人登录仍然一律拒绝。
+                  打开后恢复逐次弹框（包括浮在其他应用上方的审批框）。
+                </span>
+              ) : null}
+            </span>
+          }
+          trailing={
+            <Switch
+              checked={askEachCall.enabled}
+              disabled={!askEachCall.desktopAvailable || !askEachCall.editable}
+              aria-label={`每次操作前询问${askEachCall.enabled ? '已开启' : '已关闭'}`}
+              onCheckedChange={(next) => void askEachCall.setEnabled(next)}
+            />
+          }
+        />
+        {askEachCall.error === null ? null : (
+          <div className="px-4 py-3">
+            <Notice tone="error">{askEachCall.error}</Notice>
+          </div>
+        )}
+        <ListRow
           title="本会话内不再逐次确认（同一会话首次仍需确认）"
           description={
             <span className="flex flex-col gap-1">
@@ -115,7 +148,7 @@ export function ComputerUseSettings({
               {tool.enabled ? (
                 <span>
                   只对本次运行有效：批准过的会话记在内存里，broker 重启后从逐次确认重新开始；
-                  关掉开关立即恢复逐次确认。
+                  关掉开关立即恢复逐次确认。仅在打开「每次操作前询问」时有意义。
                 </span>
               ) : null}
             </span>
