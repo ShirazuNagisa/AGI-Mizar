@@ -69,6 +69,12 @@ if [[ -d crates/agi-app/resources/bin ]]; then
   cp -R crates/agi-app/resources/bin/. "$RESOURCES/bin/"
 fi
 
+# The Computer Use adapter DSH loads from inside the bundle (staged by
+# package.sh, or by hand for a dev build).
+if [[ -d crates/agi-app/resources/dsh-mizar ]]; then
+  cp -R crates/agi-app/resources/dsh-mizar "$RESOURCES/dsh-mizar"
+fi
+
 # The version in the bundle is the workspace's, not a string kept by hand: a
 # bundle that claims 0.1.0 while the kernel reports 0.1.1 is a bug report waiting
 # to happen.

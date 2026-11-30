@@ -124,6 +124,21 @@ else
   scripts/package-macos-sidecars.sh
 fi
 
+# The Computer Use adapter is loaded by DSH from inside the app bundle: the
+# managed enrollment row points at `Resources/dsh-mizar/lib/computer-use.js`,
+# and that module imports its siblings (`./computer-use/runtime.js`,
+# `../link/endpoint.js`). Ship the plugin's compiled `lib/` as a resource so
+# those relative imports resolve. The workspace's `dsh/` is the source; a
+# release machine without it can set `DSH_PLUGIN_LIB`.
+DSH_LIB="${DSH_PLUGIN_LIB:-../dsh/lib}"
+if [[ ! -f "$DSH_LIB/computer-use.js" ]]; then
+  echo "error: no dsh plugin lib at $DSH_LIB (set DSH_PLUGIN_LIB to dsh-mizar's lib/)" >&2
+  exit 1
+fi
+rm -rf crates/agi-app/resources/dsh-mizar
+mkdir -p crates/agi-app/resources/dsh-mizar
+cp -R "$DSH_LIB" crates/agi-app/resources/dsh-mizar/lib
+
 # Signing and notarization, when the machine can do them.
 #
 # Tauri's bundler signs and notarizes on its own when these are set. Checking
@@ -155,7 +170,7 @@ fi
 
 set +e
 cargo tauri build ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} \
-  --config "{\"bundle\":{\"createUpdaterArtifacts\":${UPDATER_ARTIFACTS},\"resources\":{\"resources/agi-mizar-hook\":\"agi-mizar-hook\",\"resources/cua-mcp\":\"cua-mcp\",\"resources/agi-cua-bridge\":\"agi-cua-bridge\",\"resources/bin\":\"bin\"}}}"
+  --config "{\"bundle\":{\"createUpdaterArtifacts\":${UPDATER_ARTIFACTS},\"resources\":{\"resources/agi-mizar-hook\":\"agi-mizar-hook\",\"resources/cua-mcp\":\"cua-mcp\",\"resources/agi-cua-bridge\":\"agi-cua-bridge\",\"resources/bin\":\"bin\",\"resources/dsh-mizar\":\"dsh-mizar\"}}}"
 BUNDLE_STATUS=$?
 set -e
 
