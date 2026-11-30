@@ -11,6 +11,7 @@ use crate::protocol::{
 use crate::state::{ClientSessionKey, ControlState};
 
 const MAX_SCOPED_ACTIVITIES: usize = 64;
+#[cfg_attr(not(unix), allow(dead_code))]
 const MAX_SEEN_SIDECAR_EVENTS: usize = 256;
 
 /// One-action cancellation token shared with a cancellation-aware sidecar
@@ -127,6 +128,7 @@ struct RegistryState {
     connection_scopes: HashMap<ClientSessionKey, ConnectionScope>,
     proof_replay: ProofReplayCache,
     pending_takeover: Option<TakeoverReservation>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     seen_sidecar_events: VecDeque<String>,
     next_sequence: u64,
     next_takeover_token: u64,
@@ -579,6 +581,7 @@ impl DshCallActivityRegistry {
         self.lock().active.is_some()
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn apply_sidecar_progress(
         &self,
         event_correlation_id: &str,
@@ -725,6 +728,7 @@ impl DshCallActivityRegistry {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn active_event_correlation_for_test(&self) -> Option<String> {
         self.lock()
             .active

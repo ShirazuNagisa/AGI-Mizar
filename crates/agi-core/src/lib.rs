@@ -2205,7 +2205,9 @@ impl Core {
             .clone()
     }
 
-    #[cfg(target_os = "macos")]
+    /// The shell's native confirmation, if any. Only macOS installs one today,
+    /// but the reader is platform-neutral: `SetToolEnabled` asks for it on
+    /// every platform and a headless build simply gets `None`.
     pub(crate) fn computer_use_confirm_hook(&self) -> Option<tools::ComputerUseConfirmHook> {
         self.computer_use_confirm
             .read()
@@ -2213,7 +2215,6 @@ impl Core {
             .clone()
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn set_computer_use_last_error(&self, message: Option<String>) {
         *self
             .computer_use_last_error

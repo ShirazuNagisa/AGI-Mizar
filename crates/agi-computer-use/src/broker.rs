@@ -15,10 +15,9 @@ use crate::dsh_activity::{DshCallActivityRegistry, SidecarCallLease, TakeoverRes
 use crate::dsh_call::validate_scoped_proof;
 pub use crate::dsh_call::DshCallProofVerifier;
 use crate::error::{CuaError, CuaErrorCode};
-use crate::preview_frames::{
-    frame_is_admissible, live_preview_store, lock_preview, unix_ms_now, PreviewFrameStore,
-    PreviewGrant,
-};
+#[cfg(unix)]
+use crate::preview_frames::{frame_is_admissible, unix_ms_now};
+use crate::preview_frames::{live_preview_store, lock_preview, PreviewFrameStore, PreviewGrant};
 use crate::protocol::{
     ApprovalRequestedEvent, BridgeCommand, BridgeEvent, BridgeEventKind, BridgeRequest,
     BridgeResponse, BridgeResult, DshCallActivitySnapshot, DshCallIdentity, DshCallPhase,
@@ -447,6 +446,7 @@ impl BrokerShared {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn active_event_correlation_for_test(&self) -> Option<String> {
         self.dsh.active_event_correlation_for_test()
     }
@@ -1953,6 +1953,7 @@ impl BrokerActor {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 enum RuntimeMessage {
     Snapshot {
         responder: oneshot::Sender<Result<BrokerSnapshot, CuaError>>,
@@ -2166,6 +2167,7 @@ impl BrokerHandle {
             .map_err(|_| CuaError::sidecar_unavailable("broker runtime dropped audit tail"))
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) async fn bridge_request(
         &self,
         identity: ClientSessionKey,
@@ -2182,6 +2184,7 @@ impl BrokerHandle {
             .map_err(|_| CuaError::sidecar_unavailable("broker runtime is stopped"))
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) async fn bridge_disconnected(
         &self,
         identity: ClientSessionKey,
@@ -2192,6 +2195,7 @@ impl BrokerHandle {
             .map_err(|_| CuaError::sidecar_unavailable("broker runtime is stopped"))
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) async fn cancel_bridge_request(
         &self,
         identity: ClientSessionKey,
@@ -2206,6 +2210,7 @@ impl BrokerHandle {
             .map_err(|_| CuaError::sidecar_unavailable("broker runtime is stopped"))
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn shared(&self) -> Arc<BrokerShared> {
         self.shared.clone()
     }
@@ -2724,10 +2729,11 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
-    #[cfg(unix)]
     use std::sync::Condvar;
 
-    use crate::protocol::{DshCallActivity, FrameEvent, ToolProgressEvent};
+    use crate::protocol::DshCallActivity;
+    #[cfg(unix)]
+    use crate::protocol::{FrameEvent, ToolProgressEvent};
     #[cfg(unix)]
     use crate::sidecar_events::SidecarEvent;
     use serde_json::json;
@@ -2868,10 +2874,12 @@ mod tests {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct GateSidecar {
         release: Arc<(std::sync::Mutex<bool>, Condvar)>,
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     struct PreviewGrantSidecar {
         release: Arc<(std::sync::Mutex<bool>, Condvar)>,
     }
@@ -4876,6 +4884,7 @@ mod tests {
         receiver
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     async fn wait_for_active_call(handle: &BrokerHandle) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while !handle.shared().has_active_call() {

@@ -233,6 +233,7 @@ pub fn computer_use_prerequisites_ready(report: &ToolDependencyReport) -> bool {
         .all(|item| item.status == "ok")
 }
 
+#[cfg(target_os = "macos")]
 fn computer_use_problems(report: &ToolDependencyReport) -> String {
     let problems: Vec<String> = report
         .items
@@ -1108,6 +1109,8 @@ fn run_doctor(kernel: &Path) -> Result<Doctor, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the unix-only symlink test reaches for `fs` by name.
+    #[cfg(unix)]
     use std::fs;
     use tempfile::tempdir;
 
@@ -1255,6 +1258,9 @@ mod tests {
     }
 
     #[test]
+    // The strict layout is a macOS `.app` bundle: `/Applications/...` only reads
+    // as an absolute path on unix, and Windows never looks resources up this way.
+    #[cfg(unix)]
     fn packaged_resources_use_only_the_strict_app_bundle_layout() {
         let exe = Path::new("/Applications/AGI Mizar.app/Contents/MacOS/AGI Mizar");
         assert_eq!(

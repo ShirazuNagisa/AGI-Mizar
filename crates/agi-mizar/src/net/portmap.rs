@@ -101,11 +101,11 @@ pub async fn map_port(internal_port: u16) -> Option<Grant> {
 pub async fn default_gateway() -> Option<IpAddr> {
     #[cfg(target_os = "windows")]
     {
-        return tokio::task::spawn_blocking(agi_platform::default_ipv4_gateway)
+        tokio::task::spawn_blocking(agi_platform::default_ipv4_gateway)
             .await
             .ok()
             .flatten()
-            .map(IpAddr::V4);
+            .map(IpAddr::V4)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -159,6 +159,11 @@ pub async fn default_gateway() -> Option<IpAddr> {
 }
 
 /// `/proc/net/route` as a fallback (and the only source on a bare Linux).
+///
+/// Only the `not(windows)` half of [`default_gateway`] calls this; Windows
+/// reads the IP Helper route table instead, so the function would be dead code
+/// there and clippy runs with `-D warnings`.
+#[cfg(not(target_os = "windows"))]
 fn linux_gateway() -> Option<IpAddr> {
     let text = std::fs::read_to_string("/proc/net/route").ok()?;
     for line in text.lines().skip(1) {

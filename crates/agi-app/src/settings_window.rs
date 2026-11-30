@@ -42,7 +42,7 @@ pub fn open(app: &AppHandle, tab: Option<&str>) -> Result<(), String> {
         window.show().map_err(|error| error.to_string())?;
         window.set_focus().map_err(|error| error.to_string())?;
         if let Some(tab) = tab {
-            let _ = window.eval(&format!(
+            let _ = window.eval(format!(
                 "window.dispatchEvent(new CustomEvent('mizar:settings-tab', {{ detail: '{tab}' }}))"
             ));
         }

@@ -804,6 +804,10 @@ mod tests {
     use super::{WINDOW_DEFAULT_HEIGHT, WINDOW_DEFAULT_WIDTH, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
 
     #[test]
+    // The three limits are constants, so clippy wants these pushed to a const
+    // block; the test is deliberately the runtime statement of the invariant so
+    // it fails the suite instead of the build.
+    #[allow(clippy::assertions_on_constants)]
     fn the_height_limits_survive_the_trip_to_a_windows_track_size() {
         assert!(WINDOW_MIN_WIDTH.is_finite() && WINDOW_MIN_WIDTH > 0.0);
         assert!(WINDOW_MIN_HEIGHT < WINDOW_DEFAULT_HEIGHT);

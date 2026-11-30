@@ -159,7 +159,8 @@ pub fn install(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let handle = handle.clone();
-                let _ = handle.run_on_main_thread(move || follow_taskbar_theme(&handle));
+                let for_thread = handle.clone();
+                let _ = handle.run_on_main_thread(move || follow_taskbar_theme(&for_thread));
             }
         });
     }
