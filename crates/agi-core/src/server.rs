@@ -135,10 +135,7 @@ pub async fn bind(
     #[cfg(target_os = "macos")]
     let router = router.route("/api/v1/computer-use/pip", get(computer_use_pip_handler));
     #[cfg(target_os = "macos")]
-    let router = router.route(
-        "/api/v1/computer-use/icon",
-        get(computer_use_icon_handler),
-    );
+    let router = router.route("/api/v1/computer-use/icon", get(computer_use_icon_handler));
 
     let router = router.with_state(state);
 
