@@ -43,7 +43,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+// Only the Computer Use card views (macOS-only) serialize.
+#[cfg(target_os = "macos")]
+use serde::Serialize;
 use serde_json::json;
 use serde_json::Value;
 use tokio::sync::mpsc;
