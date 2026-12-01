@@ -15,7 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static SPAWN_GATE: Mutex<()> = Mutex::new(());
 
 fn gate() -> std::sync::MutexGuard<'static, ()> {
-    SPAWN_GATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SPAWN_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 use agi_computer_use::contract::{PROTOCOL_FINGERPRINT, SIDECAR_CAPABILITIES};
