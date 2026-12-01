@@ -177,11 +177,19 @@ if brokerMode, let packagedLayout {
 // paths must remain non-GUI.
 _ = NSApplication.shared
 
+// 状态截图落到缓存目录而不是 /tmp：screenshot.url 要能在会话里被反复引用，
+// 而 /tmp 会被系统清理。目录内只保留最近 20 张（CUAService.pruneShots）。
+let shotDirectory = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+    .appendingPathComponent("agi-mizar/cu/shots").path)
+    ?? (NSTemporaryDirectory() + "cua-shots")
+try? FileManager.default.createDirectory(atPath: shotDirectory, withIntermediateDirectories: true)
+
 let kernel = CUAService(
     policy: policy,
     brokerMode: brokerMode,
     installCancelSignal: brokerMode,
-    saveScreenshotsToDisk: brokerMode ? false : saveShots,
+    screenshotDirectory: shotDirectory,
+    saveScreenshotsToDisk: true,
     log: stderrLog
 )
 var parentExitMonitor: DispatchSourceProcess?

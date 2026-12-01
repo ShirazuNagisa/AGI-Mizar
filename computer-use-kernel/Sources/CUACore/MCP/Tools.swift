@@ -131,8 +131,11 @@ public enum ToolRegistry {
             ]),
             "stateEpoch": .number(Double(state.stateEpoch)),
             "snapshotId": .string(state.snapshotId),
+            // 契约 §3.2：截图除了 present 还要给出 file:// 地址，模型与宿主都能直接拿到落盘文件，
+            // 不必把整张 base64 塞进上下文。
             "screenshot": .object([
                 "present": .bool(state.screenshotPNG != nil),
+                "url": state.screenshotPath.map { .string(URL(fileURLWithPath: $0).absoluteString) } ?? .null,
                 "width": state.screenshotWidth.map { .number(Double($0)) } ?? .null,
                 "height": state.screenshotHeight.map { .number(Double($0)) } ?? .null,
                 "scale": screenshotScale,

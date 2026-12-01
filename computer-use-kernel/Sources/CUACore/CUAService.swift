@@ -142,6 +142,17 @@ public final class CUAService {
 
     // MARK: - 基础
 
+    /// 只保留最近 `keep` 张状态截图：每次 get_app_state 都会写一张，不回收会把缓存目录撑爆。
+    static func pruneShots(_ directory: String, keep: Int) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: directory) else { return }
+        let shots = names.filter { $0.hasPrefix("state-") && $0.hasSuffix(".png") }.sorted()
+        guard shots.count > keep else { return }
+        for name in shots.dropLast(keep) {
+            try? fm.removeItem(atPath: (directory as NSString).appendingPathComponent(name))
+        }
+    }
+
     public func permissions() -> CUAPermissions { CUAPermissions.current() }
 
     public func listApps(includeInstalled: Bool = true, limit: Int = 200) -> [AppInfo] {
@@ -275,10 +286,18 @@ public final class CUAService {
                 )
                 try checkpoint("get_app_state")
                 screenshot = shot
-                if saveScreenshotsToDisk && !brokerMode {
-                    let path = (screenshotDirectory as NSString).appendingPathComponent("state-\(pid)-\(Int(Date().timeIntervalSince1970)).png")
-                    try? CUACapture.write(shot.pngData, to: path)
-                    screenshotPath = path
+                // broker 模式也要落盘：契约里 screenshot.url 是给模型和宿主引用文件用的，
+                // 只把 base64 塞进上下文既贵又没法回溯；落盘后用固定名额回收。
+                if saveScreenshotsToDisk || brokerMode {
+                    let path = (screenshotDirectory as NSString)
+                        .appendingPathComponent("state-\(pid)-\(Int(Date().timeIntervalSince1970)).png")
+                    do {
+                        try CUACapture.write(shot.pngData, to: path)
+                        screenshotPath = path
+                        CUAService.pruneShots(screenshotDirectory, keep: 20)
+                    } catch {
+                        notes.append("截图落盘失败：\(error)")
+                    }
                 }
             } catch let error as CUAError {
                 // broker 模式坐标输入依赖截图证据：截图失败必须整体失败关闭，
