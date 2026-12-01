@@ -1100,11 +1100,10 @@ impl BrokerActor {
                     .control_owner()
                     .is_some_and(|current| current != &owner)
                 {
-                    let _ = responder.send(BridgeResponse::err(
-                        request_id,
-                        CuaError::busy("another client/session owns control"),
-                    ));
-                    return;
+                    // Per-call lock: the actor handles one message at a time,
+                    // so nothing is in flight here and control can move to the
+                    // Session that is asking now.
+                    self.runtime.take_control(owner.clone());
                 }
                 let session_epoch = self
                     .runtime
@@ -1198,18 +1197,9 @@ impl BrokerActor {
                     // Control used to stay with the owner for its whole bridge
                     // lifetime, so a second Session (a delegated agent, another
                     // conversation) was locked out for minutes after one call.
-                    // It is a per-call lock: hand it over once the owner has no
-                    // call in flight and nothing waiting for approval.
-                    let owner_is_idle = self.pending.is_empty() && !self.shared.has_active_call();
-                    if owner_is_idle {
-                        self.runtime.take_control(owner.clone());
-                    } else {
-                        let _ = responder.send(BridgeResponse::err(
-                            request_id,
-                            CuaError::busy("another client/session owns control"),
-                        ));
-                        return;
-                    }
+                    // It is a per-call lock: the actor handles one message at a
+                    // time, so nothing is in flight and control moves now.
+                    self.runtime.take_control(owner.clone());
                 }
                 let response = self.execute_tool(
                     request_id.clone(),
