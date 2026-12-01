@@ -228,8 +228,51 @@ export function cuaBootstrap() {
       throw makeError("INTERNAL", "bridge returned malformed JSON for " + method);
     }
     if (!parsed || parsed.ok !== true) throw errorFrom(parsed && parsed.error);
-    return parsed.value;
+    return unwrap(parsed.value);
   }
+
+
+/**
+ * broker 的 ToolResult 形状是 `{content, structuredContent, isError}`。
+ * 模型期望的是动作本身的返回值，所以这里拆包：优先 structuredContent，
+ * 其次把单条 text 当 JSON 解析，解析不了就当纯文本。
+ */
+function collectText(value) {
+  if (!value || !Array.isArray(value.content)) return "";
+  return value.content
+    .filter((item) => item && item.type === "text" && typeof item.text === "string")
+    .map((item) => item.text)
+    .join("\n");
+}
+
+function unwrap(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const text = collectText(value);
+  const structured =
+    value.structuredContent !== undefined && value.structuredContent !== null
+      ? value.structuredContent
+      : null;
+  if (structured && typeof structured === "object") {
+    // 内核把 AX 文本放在 content 里，结构化字段里没有；补回 axText/axMode，
+    // 否则模型只能拿到 elements.count 这类摘要，看不到界面树。
+    const out = { ...structured };
+    if (out.axText === undefined && text) out.axText = text;
+    if (out.axMode === undefined && text) {
+      out.axMode = /diff from the previous accessibility tree|There has been no change/.test(text)
+        ? "diff"
+        : "full";
+    }
+    return out;
+  }
+  if (text) {
+    try {
+      return JSON.parse(text);
+    } catch (_err) {
+      return text;
+    }
+  }
+  return value;
+}
 
   function withActionHint(value) {
     const hint = config.actionHint;
@@ -256,9 +299,44 @@ export function cuaBootstrap() {
 
   // 方法表是契约固定内容，直接本地提供：bridge 只实现 11 个动作工具，
   // 没有 `help` method（发过去会得到 PROTOCOL_MISMATCH）。
+  // `get_app_state` 的 broker 契约要求 windowId，但模型只知道 appBundleId。
+  // 这里用 list_apps（免审批）解析该应用的首个窗口，缓存到本次运行结束。
+  const windowCache = new Map();
+  async function resolveWindowId(bundleId) {
+    if (windowCache.has(bundleId)) return windowCache.get(bundleId);
+    const apps = await invoke("list_apps", undefined);
+    const list = Array.isArray(apps) ? apps : (apps && apps.apps) || [];
+    const match = list.find(
+      (app) =>
+        app &&
+        (app.bundleId === bundleId ||
+          app.id === bundleId ||
+          app.appBundleId === bundleId ||
+          app.bundleIdentifier === bundleId ||
+          app.displayName === bundleId ||
+          app.name === bundleId)
+    );
+    const windowId = match && Array.isArray(match.windows) && match.windows.length > 0
+      ? (match.windows[0].id ?? match.windows[0].windowId)
+      : null;
+    if (windowId !== null && windowId !== undefined) windowCache.set(bundleId, windowId);
+    return windowId;
+  }
+
   function makeMethod(name) {
     return async function cuaMethod(...args) {
-      const value = await invoke(name, args.length > 0 ? args[0] : undefined);
+      let input = args.length > 0 ? args[0] : undefined;
+      if (input && typeof input === "object" && name !== "listApps" && name !== "list_apps") {
+        const hasWindow = input.windowId !== undefined && input.windowId !== null;
+        if (!hasWindow && typeof input.appBundleId === "string") {
+          const windowId = await resolveWindowId(input.appBundleId);
+          if (windowId === null || windowId === undefined) {
+            throw makeError("WINDOW_GONE", 'No window is available for "' + input.appBundleId + '".');
+          }
+          input = { ...input, windowId };
+        }
+      }
+      const value = await invoke(name, input);
       return ACTIONS.has(name) ? withActionHint(value) : value;
     };
   }

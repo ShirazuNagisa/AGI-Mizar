@@ -141,6 +141,10 @@ public enum ToolRegistry {
                 "count": .number(Double(state.elementCount)),
                 "changed": .number(Double(state.changedCount)),
             ]),
+            // 契约 §3.2：AX 文本与模式必须出现在结构化状态里。broker 转发工具结果时
+            // 只保证 structuredContent 存活，content 里的同一段文本会丢，模型因此看不到界面树。
+            "axText": .string(state.text),
+            "axMode": .string((state.text.contains("diff from the previous accessibility tree") || state.text.hasPrefix("There has been no change")) ? "diff" : "full"),
         ]
     }
 
