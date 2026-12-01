@@ -683,3 +683,30 @@ window: kernel page loaded
 - 开发机上直接 `cargo build -p agi-app` 出来的 exe 与安装版**共用单实例锁**，安装版在跑时新 exe
   会立刻退出。要并行调试用
   `TAURI_CONFIG='{"identifier":"me.shirazu.agimizar.probe"}' cargo build -p agi-app`。
+
+## 13. 创建窗口只能在独立线程里做（0.2.2 的设置窗口白屏）
+
+`WebviewWindowBuilder::build()` 在 Windows 上**不能在同步命令或事件回调里调用**：Tauri 自己在
+`WebviewWindowBuilder` / `WebviewBuilder` 的文档里标了 "Known issues — On Windows, this function
+deadlocks when used in a synchronous command or event handlers"。原因是
+`tauri-runtime-wry` 的 `create_webview` 会 `send_user_message` 之后 `rx.recv()` 等主线程完成，
+而 IPC 命令本身就跑在分发 WebView2 消息的那个线程上，于是自己等自己。
+
+0.2.2 的实测症状：点「设置」后弹出一个**全白的窗口**（`about:blank`，WebView2 控制器建了但
+导航没开始），随后主窗口不再响应，Windows 事件日志留下 `AppHangB1`；`settings_window_open`
+的 Promise 永远不 resolve。
+
+修法（`crates/agi-app/src/settings_window.rs`）：`open()` 只在**已经开着**时走同步快路径
+（`show`/`set_focus`/`eval` 都是投递消息，任何线程都安全），真正建窗口的部分搬到
+`std::thread::Builder` 起的线程里，`#[cfg(windows)]` 生效；macOS 保持原来的同步路径。
+
+新增窗口时的检查清单：
+
+- 创建点是否在 `#[tauri::command]`（同步）、`on_menu_event`、托盘事件、`on_window_event` 里？
+  是的话一律搬到独立线程（或把命令改成 `async`）。
+- `setup` 与 `run_on_main_thread` 的 `Message::Task` 里创建（主窗口、托盘面板）是安全的，
+  那两条路径已经在用。
+- 复现与验证可以用 WebView2 的 CDP：
+  `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222` 启动，然后
+  `Runtime.evaluate` 调 `window.__TAURI_INTERNALS__.invoke('settings_window_open', {tab:null})`，
+  看返回值与 `/json` 里是否出现带 `&window=settings` 的页面（`about:blank` 就是没导航）。
