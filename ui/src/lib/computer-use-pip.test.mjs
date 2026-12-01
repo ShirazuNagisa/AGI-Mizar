@@ -4,8 +4,9 @@ import test from 'node:test'
 import {
   PIP_BADGE_MS,
   PIP_CARD_EMPTY_H,
-  PIP_CARD_MAX_H,
-  PIP_CARD_MIN_H,
+  PIP_CARD_W,
+  PIP_BOX_H,
+  PIP_BOX_W,
   PIP_LEAVE_MS,
   PIP_MAX_CARDS,
   PIP_PAGE_INSET,
@@ -16,6 +17,7 @@ import {
   nextPipPresence,
   pipAppNameFor,
   pipCardHeight,
+  pipCardSize,
   pipDismissToken,
   pipLeaveDuration,
   pipLeavingView,
@@ -92,11 +94,6 @@ function snapshot(overrides = {}) {
 
 test('A1 a disabled tool or a finished call does not mount', () => {
   const live = snapshot()
-  // 外部 agent（会话页没在应用里打开）也应该亮起指示，否则屏幕上看不到任何接管提示。
-  assert.equal(
-    pipShouldMount(true, snapshot({ activity: activity({ phase: 'running' }) }), ['dsh:other']),
-    true,
-  );
   assert.equal(pipShouldMount(false, live, ['dsh:session-a']), false)
   assert.equal(pipShouldMount(true, null, ['dsh:session-a']), false)
   assert.equal(
@@ -116,9 +113,8 @@ test('A1 a disabled tool or a finished call does not mount', () => {
 test('A2 only the session that owns the live call is shown', () => {
   const live = snapshot()
   assert.equal(pipShouldMount(true, live, ['dsh:session-a']), true)
-  // 活跃调用不属于任何已打开会话时也要亮起：外部 agent 正在操作这台机器，
-  // 屏幕上必须有提示（对齐 Codex 的常驻接管指示）。
-  assert.equal(pipShouldMount(true, live, ['dsh:session-b']), true)
+  // 外部 agent 的操作在应用内保持不可见：不属于已打开会话就不挂载。
+  assert.equal(pipShouldMount(true, live, ['dsh:session-b']), false)
   assert.equal(pipShouldMount(true, live, ['dsh:session-b', 'dsh:session-a']), true)
 })
 
@@ -282,7 +278,7 @@ test('the grabbed front card stays put while the back card opens', () => {
   assert.equal(open.scale, 1.05)
   const back = pipRoleOffset('back', 1, 'front')
   assert.ok(back.x < pipRoleOffset('back', 0, 'front').x)
-  const stage = pipStage(PIP_CARD_EMPTY_H, 2)
+  const stage = pipStage(PIP_CARD_W, PIP_CARD_EMPTY_H, 2)
   const resting = stage.place(0, 0)
   const grabbed = stage.place(0, 1)
   assert.equal(resting.x, grabbed.x)
@@ -293,8 +289,12 @@ test('the grabbed front card stays put while the back card opens', () => {
 
 test('card height follows the frame and dismiss resets on the next call', () => {
   assert.equal(pipCardHeight(null), PIP_CARD_EMPTY_H)
-  assert.equal(pipCardHeight({ width: 168, height: 400 }), PIP_CARD_MAX_H)
-  assert.equal(pipCardHeight({ width: 400, height: 10 }), PIP_CARD_MIN_H)
+  // Codex 的浮窗保持窗口形状，只在 16:9 框内缩放：
+  // 竖长窗口（计算器）是一条窄条，超宽窗口是一条扁条。
+  assert.deepEqual(pipCardSize({ width: 230, height: 408 }), { w: 54, h: PIP_BOX_H })
+  assert.deepEqual(pipCardSize({ width: 1710, height: 1112 }), { w: 146, h: PIP_BOX_H })
+  assert.deepEqual(pipCardSize({ width: 400, height: 10 }), { w: PIP_BOX_W, h: 24 })
+  assert.deepEqual(pipCardSize({ width: 1, height: 1 }), { w: PIP_BOX_H, h: PIP_BOX_H })
   const first = activity()
   const next = activity({ identity: { ...activity().identity, callId: 'call-2' } })
   assert.notEqual(pipDismissToken('dsh:session-a', first), pipDismissToken('dsh:session-a', next))
@@ -318,8 +318,7 @@ test('a live approval without an activity field still belongs to that DSH sessio
     },
   ]
   assert.equal(pipShouldMount(true, view, ['dsh:session-a']), true)
-  // 同上：待审批也属于"有人正在操作"，不能因为会话页没打开就静默。
-  assert.equal(pipShouldMount(true, view, ['dsh:session-b']), true)
+  assert.equal(pipShouldMount(true, view, ['dsh:session-b']), false)
   const pip = toPipView(view, 'dsh:session-a', NOW)
   assert.equal(pip?.phase, 'awaiting_approval')
   assert.equal(pip?.windows.length, 1)

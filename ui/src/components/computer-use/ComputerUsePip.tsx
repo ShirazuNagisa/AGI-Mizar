@@ -20,7 +20,7 @@ import {
   doubleClickResets,
   dragPosition,
   easeOut,
-  pipCardHeight,
+  pipCardSize,
   pipActivityForSession,
   pipDismissToken,
   pipLeaveDuration,
@@ -107,9 +107,10 @@ export function ComputerUsePip({
   windowsRef.current = view.windows
   const viewRef = useRef(view)
   viewRef.current = view
-  const heights = view.windows.map((card) => pipCardHeight(card.frame))
-  const cardH = heights.reduce((max, height) => Math.max(max, height), 0)
-  const stage = pipStage(cardH, view.windows.length)
+  // 所有卡片共用一个尺寸：取最前那张卡的窗口形状，塞进 16:9 框。
+  // 多窗口时形状取前者、其余用 object-contain 信箱对齐。
+  const cardSize = pipCardSize(view.windows[0]?.frame ?? null)
+  const stage = pipStage(cardSize.w, cardSize.h, view.windows.length)
   const stageRef = useRef(stage)
   stageRef.current = stage
 
@@ -381,6 +382,8 @@ export function ComputerUsePip({
           <PipCard
             key={card.key}
             card={card}
+            width={cardSize.w}
+            height={cardSize.h}
             isFront={card.key === frontKey || (frontKey === null && index === 0)}
             cardRef={(node) => {
               cardNodes.current[index] = node

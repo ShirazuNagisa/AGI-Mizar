@@ -4,7 +4,7 @@ use serde_json::Value;
 // Intentional contract changes must update this literal together with the
 // regenerated artifacts: `node scripts/generate-cua-contract.mjs --write`.
 const EXPECTED_FINGERPRINT: &str =
-    "sha256:e69c528d473221d9683a80c6614bda4163e3dd5e9240b9099afd4e1d399d60c6";
+    "sha256:1ab920879eac62beca26d730d8d89d07a00dbe7815b2cd5d4efa92628cbc6ab6";
 
 #[test]
 fn fingerprint_is_exact_and_schema_has_no_version() {

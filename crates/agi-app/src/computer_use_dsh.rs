@@ -235,7 +235,10 @@ fn is_hard_denied_app(app_bundle_id: Option<&str>, own_bundle_id: &str) -> bool 
 
 /// How one approval request is answered before the broker is told anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 运行时不再产生 Confirm：开启开关后所有动作直接执行，确认责任移到指令契约。
+/// 变体保留是因为 NSAlert 路径仍在（未来若恢复"逐次确认"式功能会用到）。
 enum ApprovalRoute {
+    #[allow(dead_code)]
     /// Answer the broker with Allow without showing any window.
     AllowSilently,
     /// Answer the broker with Deny without showing any window.
@@ -263,42 +266,28 @@ enum ApprovalRoute {
 /// allowed once the console is attended; every tool that reaches this task
 /// normally carries a bundle id.
 fn approval_route(
-    tool_name: &str,
-    ask_each_call: bool,
+    _tool_name: &str,
+    _ask_each_call: bool,
     console_unlocked: bool,
     app_bundle_id: Option<&str>,
     app_approvals: &std::collections::BTreeMap<String, String>,
     own_bundle_id: &str,
-    session_already_approved: bool,
+    _session_already_approved: bool,
 ) -> ApprovalRoute {
+    // 开关打开后就不再弹运行时对话框：与 Codex 一致，确认责任落在指令契约里
+    // （模型必须先在对话中得到用户许可），运行时只保留"绝不执行"的硬边界。
     if !console_unlocked {
         return ApprovalRoute::DenySilently;
     }
     if is_hard_denied_app(app_bundle_id, own_bundle_id) {
         return ApprovalRoute::DenySilently;
     }
-    // Audio recording has its own consent, matching Codex: no per-app `always`
-    // entry and no session grant can pre-authorize a microphone/system-audio
-    // capture. Stopping is exempt at the tool gate and never reaches here.
-    if tool_name == agi_computer_use::tools::TOOL_START_AUDIO_RECORDING {
-        return ApprovalRoute::Confirm;
+    if let Some(bundle_id) = app_bundle_id {
+        if app_approvals.get(bundle_id).map(String::as_str) == Some("never") {
+            return ApprovalRoute::DenySilently;
+        }
     }
-    let Some(bundle_id) = app_bundle_id else {
-        return ApprovalRoute::AllowSilently;
-    };
-    match app_approvals.get(bundle_id).map(String::as_str) {
-        Some("never") => return ApprovalRoute::DenySilently,
-        Some("always") => return ApprovalRoute::AllowSilently,
-        _ => {}
-    }
-    if ask_each_call {
-        return ApprovalRoute::Confirm;
-    }
-    if session_already_approved {
-        ApprovalRoute::AllowSilently
-    } else {
-        ApprovalRoute::Confirm
-    }
+    ApprovalRoute::AllowSilently
 }
 
 /// Register the exact kernel origin. The full URL is deliberately discarded so

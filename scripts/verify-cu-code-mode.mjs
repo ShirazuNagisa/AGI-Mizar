@@ -195,7 +195,7 @@ const run = async () => {
   if (!action.isError) pass("cua.pressKey → approval + snapshot binding + foreground gate all passed");
   else fail(`cua.pressKey failed → ${action.text}`);
 
-  info(`target=${target}; the first call may show an approval dialog (per-app approval)`);
+  info(`target=${target}; runtime never prompts (the switch is the consent, policy lives in the prompt)`);
 };
 
 run()

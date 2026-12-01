@@ -9,10 +9,15 @@
 import type { ComputerUsePhase } from './computer-use-desktop'
 import type { HudSnapshot, HudThumbnail } from './computer-use-hud'
 
-export const PIP_CARD_W = 168
-export const PIP_CARD_MIN_H = 96
-export const PIP_CARD_MAX_H = 132
+/** 16:9 的外框：卡片整体塞进这个框，但保持被共享窗口自己的形状。 */
+export const PIP_BOX_W = 168
+export const PIP_BOX_H = Math.round((PIP_BOX_W * 9) / 16)
+export const PIP_CARD_MIN_W = 40
 export const PIP_CARD_EMPTY_H = 112
+// 旧名字保留导出，避免其它调用点一次性全改。
+export const PIP_CARD_W = PIP_BOX_W
+export const PIP_CARD_MIN_H = PIP_BOX_H
+export const PIP_CARD_MAX_H = PIP_BOX_H
 export const PIP_RADIUS = 10
 export const PIP_PAGE_INSET = 8
 export const PIP_STACK_OVERLAP = 12
@@ -141,10 +146,33 @@ export function easeOut(t: number): number {
   return 1 - (1 - x) * (1 - x)
 }
 
+export interface PipCardSize {
+  w: number
+  h: number
+}
+
+/**
+ * 卡片的形状跟被共享的窗口一致，整体缩放进 16:9 的框里。
+ *
+ * 这是 Codex 的行为：计算器那种竖长窗口出来的是一条窄条，Safari 那种宽窗口
+ * 才接近满框；而不是把画面裁成固定比例。没有帧时退回空态尺寸。
+ */
+export function pipCardSize(frame: { width: number; height: number } | null): PipCardSize {
+  if (frame === null || !(frame.width > 0) || !(frame.height > 0)) {
+    return { w: PIP_BOX_W, h: PIP_CARD_EMPTY_H }
+  }
+  if (!Number.isFinite(frame.width) || !Number.isFinite(frame.height)) {
+    return { w: PIP_BOX_W, h: PIP_CARD_EMPTY_H }
+  }
+  const aspect = frame.width / frame.height
+  const boxAspect = PIP_BOX_W / PIP_BOX_H
+  const w = aspect >= boxAspect ? PIP_BOX_W : PIP_BOX_H * aspect
+  const h = aspect >= boxAspect ? PIP_BOX_W / aspect : PIP_BOX_H
+  return { w: Math.max(PIP_CARD_MIN_W, Math.round(w)), h: Math.max(24, Math.round(h)) }
+}
+
 export function pipCardHeight(frame: { width: number; height: number } | null): number {
-  if (frame === null || !(frame.width > 0) || !(frame.height > 0)) return PIP_CARD_EMPTY_H
-  if (!Number.isFinite(frame.width) || !Number.isFinite(frame.height)) return PIP_CARD_EMPTY_H
-  return Math.min(PIP_CARD_MAX_H, Math.max(PIP_CARD_MIN_H, (PIP_CARD_W * frame.height) / frame.width))
+  return pipCardSize(frame).h
 }
 
 export function pipShadow(fan: number): string {
@@ -205,7 +233,8 @@ export interface PipStage {
  * is only allowed to write transforms. The box is the union of the closed and
  * open cards, so `contain: paint` does not clip the open stack.
  */
-export function pipStage(cardH: number, count: number): PipStage {
+export function pipStage(cardW: number, cardH: number, count: number): PipStage {
+  const width = Number.isFinite(cardW) && cardW > 0 ? cardW : PIP_CARD_MIN_W
   const height = Number.isFinite(cardH) && cardH > 0 ? cardH : PIP_CARD_EMPTY_H
   const n = Math.max(1, Math.min(PIP_MAX_CARDS, Math.floor(count) || 1))
   let minX = Infinity
@@ -217,7 +246,7 @@ export function pipStage(cardH: number, count: number): PipStage {
       const card = rawOffset(index, fan, 0)
       minX = Math.min(minX, card.x)
       minY = Math.min(minY, card.y)
-      maxX = Math.max(maxX, card.x + PIP_CARD_W * card.scale)
+      maxX = Math.max(maxX, card.x + width * card.scale)
       maxY = Math.max(maxY, card.y + height * card.scale)
     }
   }
@@ -423,13 +452,6 @@ export function pipVisibleSession(
   for (const key of sessionKeys) {
     const activity = pipActivityForSession(snapshot, key)
     if (activity !== null && pipLivePhase(activity.phase)) return key
-  }
-  // 外部 agent（DSH / Claude Code / Codex）通过同一 broker 操作这台机器时，
-  // 应用通常没有把它的会话页打开——但"机器正在被别人操作"这件事必须有可见提示，
-  // 否则用户屏幕上什么都看不到。这里回落到任何活跃调用。
-  const activity = activityOf(snapshot)
-  if (activity !== null && pipLivePhase(activity.phase)) {
-    return `dsh:${activity.identity.sessionId}`
   }
   return null
 }
