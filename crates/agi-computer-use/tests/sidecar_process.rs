@@ -1200,7 +1200,8 @@ exit 0"#,
         .call_tool("list_apps", &json!({}))
         .expect_err("timeout");
     assert_eq!(error.code, CuaErrorCode::SidecarUnavailable);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // 同上：给忙碌机器留余量，但仍远小于真实超时。
+    assert!(started.elapsed() < Duration::from_secs(5));
     let first_pid = read_optional(&dir.pid_file())
         .trim()
         .parse::<u32>()
@@ -1290,7 +1291,8 @@ exit 0"#,
         .call_tool("list_apps", &json!({}))
         .expect_err("overlong line");
     assert_eq!(error.code, CuaErrorCode::ProtocolMismatch);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // 同上：给忙碌机器留余量，但仍远小于真实超时。
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
@@ -1375,8 +1377,10 @@ while [ "$cancellation_observed" -eq 0 ]; do sleep 0.01; done"#,
         response.error.expect("cancelled call").code,
         CuaErrorCode::StateRequired
     );
+    // 5 秒仍然远小于任何真实超时（30s/120s），所以它证明的是"协作取消立刻生效"，
+    // 而不是"等到超时"。2 秒在编译/并行测试时会假阳性。
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(5),
         "takeover took {:?}; signals={} requests={}",
         started.elapsed(),
         dir.signal_count(),

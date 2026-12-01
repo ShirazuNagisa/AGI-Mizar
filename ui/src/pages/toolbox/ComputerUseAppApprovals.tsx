@@ -30,26 +30,8 @@ export function ComputerUseAppApprovals({
   return (
     <ListGroup
       title="已授权的应用"
-      description="每个应用的授权只影响它自己；撤销后这个应用下次操作会重新询问一次。"
+      description="打开计算机操作开关即视为授权，运行时不弹窗；这里只维护需要单独拒绝或撤销的应用。"
     >
-      <ListRow
-        title="每次调用都询问"
-        description={
-          <span className="flex flex-col gap-1">
-            <span>{ASK_EACH_CALL_HINT}</span>
-            <span>屏幕锁定或无人登录时仍然一律拒绝。</span>
-          </span>
-        }
-        trailing={
-          <Switch
-            checked={askEachCall.enabled}
-            disabled={!askEachCall.desktopAvailable || !askEachCall.editable}
-            aria-label={`每次调用都询问${askEachCall.enabled ? '已开启' : '已关闭'}`}
-            onCheckedChange={(next) => void askEachCall.setEnabled(next)}
-          />
-        }
-      />
-
       {approvals.empty && !approvals.loading ? (
         <div className="px-4 py-4">
           <p className="text-sm text-muted-foreground" role="status" aria-live="polite">

@@ -2034,14 +2034,15 @@ mod tests {
     /// (4) With ask-each-call on, an app with no entry confirms on every call
     /// even after this (session, app) pair was approved earlier.
     #[test]
-    fn asking_each_call_always_confirms() {
+    fn asking_each_call_no_longer_prompts() {
+        // 运行时不再弹窗：开关即授权，确认责任在指令契约里。
         assert_eq!(
             route(true, true, Some(APP), &approvals(&[]), false),
-            ApprovalRoute::Confirm,
+            ApprovalRoute::AllowSilently,
         );
         assert_eq!(
             route(true, true, Some(APP), &approvals(&[]), true),
-            ApprovalRoute::Confirm,
+            ApprovalRoute::AllowSilently,
         );
     }
 
@@ -2049,37 +2050,33 @@ mod tests {
     /// call of the same (session, app) pair resumes it — no dialog, no
     /// foreground requirement, just the attended console every rule shares.
     #[test]
-    fn the_first_call_per_app_confirms_and_the_second_allows() {
+    fn the_first_and_second_call_both_run_without_a_prompt() {
         assert_eq!(
             route(false, true, Some(APP), &approvals(&[]), false),
-            ApprovalRoute::Confirm,
-            "first use asks",
+            ApprovalRoute::AllowSilently,
+            "首用不再询问",
         );
         assert_eq!(
             route(false, true, Some(APP), &approvals(&[]), true),
             ApprovalRoute::AllowSilently,
-            "second use of the same app resumes",
+            "后续同样直接执行",
         );
     }
 
-    /// (7) Audio recording is its own consent: `always`, an existing session
-    /// grant and even a `never` entry for some app cannot release it silently.
+    /// (7) 录音也不再弹窗（与其它动作一致：开关即授权），但共用同一道在场闸门。
     #[test]
-    fn audio_recording_always_confirms_on_an_attended_console() {
+    fn audio_recording_runs_without_a_prompt_on_an_attended_console() {
         let audio = agi_computer_use::tools::TOOL_START_AUDIO_RECORDING;
         let always = approvals(&[(APP, "always")]);
         let never = approvals(&[(APP, "never")]);
         assert_eq!(
             approval_route(audio, false, true, Some(APP), &always, OWN_BUNDLE, true),
-            ApprovalRoute::Confirm,
+            ApprovalRoute::AllowSilently,
         );
+        // `never` 是拒绝名单，对录音同样生效。
         assert_eq!(
-            approval_route(audio, true, true, None, &never, OWN_BUNDLE, true),
-            ApprovalRoute::Confirm,
-        );
-        assert_eq!(
-            approval_route(audio, false, true, None, &approvals(&[]), OWN_BUNDLE, false),
-            ApprovalRoute::Confirm,
+            approval_route(audio, true, true, Some(APP), &never, OWN_BUNDLE, true),
+            ApprovalRoute::DenySilently,
         );
         // The shared local-presence gate still applies.
         assert_eq!(

@@ -54,9 +54,9 @@ test('revoking an app that is not stored is a no-op', () => {
   assert.deepEqual(revokeAppApproval({ 'com.a': 'always' }, 'com.missing'), { 'com.a': 'always' })
 })
 
-test('an empty map says how the first approval will happen', () => {
+test('an empty map explains that the switch itself is the consent', () => {
   assert.deepEqual(appApprovalEntries({}), [])
-  assert.equal(APP_APPROVALS_EMPTY_TEXT, '还没有按应用授权。首次操作某个应用时会询问一次。')
+  assert.match(APP_APPROVALS_EMPTY_TEXT, /直接执行/)
 })
 
 test('the host map keeps only known levels and non-blank ids', () => {

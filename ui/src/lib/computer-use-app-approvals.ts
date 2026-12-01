@@ -16,7 +16,7 @@ export type ComputerUseAppApprovals = Record<string, ComputerUseAppApprovalLevel
 export type ComputerUseAppNames = Record<string, string>
 
 /** The empty list explains the first-run flow instead of showing nothing. */
-export const APP_APPROVALS_EMPTY_TEXT = '还没有按应用授权。首次操作某个应用时会询问一次。'
+export const APP_APPROVALS_EMPTY_TEXT = '还没有单独拒绝或撤销任何应用。开关打开后所有操作直接执行，确认由模型在对话里完成。'
 
 /** One line under the ask-each-call switch: what the next app operation does. */
 export const ASK_EACH_CALL_HINT =
