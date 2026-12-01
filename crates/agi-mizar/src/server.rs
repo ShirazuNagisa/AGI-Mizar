@@ -1699,6 +1699,42 @@ impl MizarServer {
                 )
             }
 
+            // The phone's goal and plan cards. Both values come from the session
+            // projections, so an engine without them answers two nulls rather
+            // than an error: the cards simply stay hidden, which is what an old
+            // desktop or another agent product should look like.
+            "session.goalPlan" => {
+                let Some(key) = self.scoped_session_of(device, scope, frame) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.goalPlan needs a sessionId",
+                    );
+                };
+                let Some(engine) = self.core.engine(key.engine) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::RemoteError,
+                        format!("no engine for {}", key.engine),
+                    );
+                };
+                match engine.goal_plan(&key).await {
+                    Ok(goal_plan) => ServerFrame::ok(
+                        id,
+                        json!({
+                            "sessionId": key.to_string(),
+                            "goal": goal_plan.goal,
+                            "plan": goal_plan.plan,
+                        }),
+                    ),
+                    Err(error) => ServerFrame::error(
+                        Some(id),
+                        ErrorCode::from_engine(error.code()),
+                        error.to_string(),
+                    ),
+                }
+            }
+
             // The composer's Git pill: how much is uncommitted in the directory
             // this session works in. Read-only and additive; a session whose
             // directory holds no repository answers `null`, while a Git that ran

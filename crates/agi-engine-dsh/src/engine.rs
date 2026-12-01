@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use agi_engine::{Answer, Engine, EngineError, EngineEvent};
+use agi_engine::{Answer, Engine, EngineError, EngineEvent, GoalPlan};
 use agi_protocol::domain::{
     ActivityEntry, ActivityKind, Balance, ContextPressure, DeliveredFile, Interaction,
     InteractionKind, ModelInfo, PermissionPreset, Question, Record, RecordKind, Session,
@@ -2073,6 +2073,32 @@ impl Engine for DshEngine {
     ) -> Result<agi_protocol::usage::SessionUsage, EngineError> {
         let values = self.projections(session).await?;
         Ok(crate::usage::from_projections(&values))
+    }
+
+    async fn goal_plan(&self, session: &SessionKey) -> Result<GoalPlan, EngineError> {
+        if session.engine != EngineId::Dsh {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        // One projections read answers both halves: `goal` and `todos` are
+        // separate keys of the same values object, so two calls would be two
+        // chances to describe the session at two different cuts.
+        match self.projections(session).await {
+            Ok(values) => Ok(crate::goal_plan::from_values(&values)),
+            Err(error) => {
+                // A session this engine lists but whose projections it cannot
+                // answer (an older host, a plugin without the units) degrades
+                // to "nothing to draw". A session it does not list is not a
+                // degrade: the caller asked about something that is not there,
+                // and that is the same error the other per-session methods
+                // return.
+                if self.inner().sessions.contains_key(session.raw()) {
+                    tracing::debug!("dsh: no goal/plan projections for {session} — {error}");
+                    Ok(GoalPlan::default())
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     async fn fork(&self, session: &SessionKey, at_seq: i64) -> Result<SessionKey, EngineError> {

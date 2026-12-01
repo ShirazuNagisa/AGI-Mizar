@@ -144,7 +144,7 @@ mizar://pair?h=100.64.0.1:19390&c=K7QP-3M2X&n=Mac-mini&v=1
 
 ## 方法表
 
-34 个方法（自建中继时没有 `relay.set`，为 33 个）。`payload` 里的键：
+35 个方法（自建中继时没有 `relay.set`，为 34 个）。`payload` 里的键：
 
 ### 主机与会话
 
@@ -158,6 +158,7 @@ mizar://pair?h=100.64.0.1:19390&c=K7QP-3M2X&n=Mac-mini&v=1
 | `session.activity` | `sessionId`, `maxEntries?`（默认 200，最多 300）, `beforeSeq?`, `turn?`（见下） | `{sessionId, asOfSeq, turn, entries[], hasMore, oldestSeq}` —— **只返回正在跑的那一轮的紧凑过程**，付费账户的「全量细节」来源：`entries` 里每行是 `{id, seq, at, kind, title, text}`，`kind` 为 `thinking` / `command` / `output` / `tool`，`text` 一行、最多 240 字符；没有正在跑的轮次时 `turn: null, entries: [], hasMore: false`。详细语义见下。 |
 | `session.stream` | `sessionId` | `{sessionId, turn, state, interval, textSeq, truncated, entries[]}` —— 把**本轮已产出的状态区间**整轮重放给手机：`entries` 由旧到新，每项是 `{interval, state, text, final}`；`state`/`interval`/`textSeq` 是此刻线上的那一个区间，`turn` 可为 `null`。只读方法，不唤醒 agent。见下「`session.stream`：断线期间的状态区间」。 |
 | `session.stats` | `sessionId` | `{sessionId, asOfSeq, stats}` —— `stats` 里的每个字段来自主机各自的 projection，**谁有就答谁**：agent 还没跑过的会话没有 `context`（上下文占用）也没有 `title`（标题要等模型读完对话才有），只有 `tokenUsage` 一类。所以「这次的帧比上一帧少几个字段」是**正常回答**，不是失败——实测一台真主机上 12 个会话里有 4 个是这样（缺 `context, title`）。手机必须把新帧**合并**进旧帧（有新值用新值，没有的保留），直接替换会把屏幕上已经画出来的标题、模型、上下文用量抹掉。 |
+| `session.goalPlan` | `sessionId` | `{sessionId, goal, plan}` —— 该会话的目标与计划。`goal` 是 `{id, revision, objective, phase, blockedReason, roundsStarted, maxGoalRounds, createdAt, updatedAt}`（后三个是毫秒时间戳，`blockedReason` 缺省为 `null`），`plan` 是 `{steps: [{content, status}]}`（`status` 为 `pending` / `in_progress` / `completed`）。没有目标 / 待办时两者都是 `null`；非 DSH 引擎或没有 projections 的老宿主也回两个 `null`，不报错（客户端据此不画卡片）。只读。 |
 | `session.workspaceGit` | `sessionId` | `{sessionId, git}` —— 会话工作目录所在仓库的未提交统计；`git` 是 `{files, additions, deletions}`，不在仓库里（或目录不可信）时是 `null`。只读、按需，见下「工作区 Git 统计」。 |
 | `session.enhancePrompt` | `sessionId`, `provider`, `model`, `system`, `draft`, `maxTokens` | `{text}` —— 用这台电脑的模型服务把输入框里的草稿改写一遍。一次性补全：不开轮次、不写会话日志；`system` 是改写指令，`draft` 是用户原文。空字段回 `MALFORMED_FRAME`，`maxTokens` 被夹在 64–2048（缺省 1024）。见下「输入框改写」。 |
 | `session.create` | `cwd?`, `sessionId?`, `agentPreset?` | `{sessionId, agentPreset}` —— 传 `cwd` 时适配器先在工作区注册表里找**根目录相同**的工作区；找到就只把 `workspaceId` 交给 DSH，找不到才退回 `cwd`。不自动创建工作区。原因见下。 |
