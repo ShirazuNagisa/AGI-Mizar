@@ -2,9 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+  PIP_BADGE_MS,
   PIP_CARD_EMPTY_H,
   PIP_CARD_MAX_H,
   PIP_CARD_MIN_H,
+  PIP_LEAVE_MS,
   PIP_MAX_CARDS,
   PIP_PAGE_INSET,
   clampToPage,
@@ -12,8 +14,13 @@ import {
   doubleClickResets,
   dragPosition,
   nextPipPresence,
+  pipAppNameFor,
   pipCardHeight,
   pipDismissToken,
+  pipLeaveDuration,
+  pipLeavingView,
+  pipStillFor,
+  pipViewSettled,
   pipRoleOffset,
   pipShouldMount,
   pipStage,
@@ -372,4 +379,103 @@ test('leaving is immediate when the page changes and animated when the call ends
   assert.equal(doubleClickResets(3, 400), true)
   assert.equal(doubleClickResets(5, 100), false)
   assert.equal(doubleClickResets(0, 401), false)
+})
+
+const JPEG_FRAME = (overrides = {}) => ({
+  clientId: 'enrollment-a',
+  sessionId: 'session-a',
+  windowId: 'window-1',
+  width: 480,
+  height: 320,
+  scale: 2,
+  jpegBase64: JPEG_PIXEL,
+  capturedAtUnixMs: NOW - 200,
+  ...overrides,
+})
+
+test('bug-1: leaving freezes the last view, then lets one terminal view paint the badge', () => {
+  const running = toPipView(snapshot(), 'dsh:session-a', NOW)
+  assert.equal(running.windows[0].action, 'running')
+  assert.equal(pipViewSettled(running), false)
+  assert.equal(pipLeaveDuration(running), PIP_LEAVE_MS)
+
+  // The same tick that stops the call live carries `completed`: the frozen
+  // view must switch once so ✓ can be drawn during the fade.
+  const done = snapshot({ activity: activity({ phase: 'completed' }) })
+  const terminal = pipLeavingView(done, 'dsh:session-a', running, NOW + 250)
+  assert.equal(terminal.windows[0].action, 'ok')
+  assert.equal(pipViewSettled(terminal), true)
+  assert.equal(pipLeaveDuration(terminal), PIP_BADGE_MS + PIP_LEAVE_MS)
+
+  // Once frozen, a later snapshot (another call, another phase) loses.
+  const later = snapshot({ activity: activity({ phase: 'failed', tool: 'click' }) })
+  assert.equal(pipLeavingView(later, 'dsh:session-a', terminal, NOW + 500), terminal)
+})
+
+test('bug-1: a failed terminal call also reaches the frozen view', () => {
+  const running = toPipView(snapshot(), 'dsh:session-a', NOW)
+  const failed = pipLeavingView(
+    snapshot({ activity: activity({ phase: 'failed' }) }),
+    'dsh:session-a',
+    running,
+    NOW + 100,
+  )
+  assert.equal(failed.windows[0].action, 'failed')
+  assert.equal(failed.windows[0].pointer, null)
+})
+
+test('bug-2: one pointer belongs to the activity\'s window, not to every card', () => {
+  const view = toPipView(
+    snapshot({
+      activity: activity({ windowId: 'window-2', pointer: { x: 0.25, y: 0.75 } }),
+      thumbnails: [
+        thumbnail({ windowId: 'window-1', capturedAtUnixMs: NOW - 100 }),
+        thumbnail({ windowId: 'window-2', capturedAtUnixMs: NOW - 300 }),
+      ],
+    }),
+    'dsh:session-a',
+    NOW,
+  )
+  assert.equal(view.windows.length, 2)
+  const front = view.windows[0]
+  assert.ok(front.key.endsWith('/window-2'))
+  assert.deepEqual(front.pointer, { x: 0.25, y: 0.75 })
+  for (const card of view.windows.slice(1)) assert.equal(card.pointer, null)
+})
+
+test('bug-2: a named snapshot wins over the window when both are known', () => {
+  const view = toPipView(
+    snapshot({
+      activity: activity({
+        windowId: null,
+        snapshotId: 'snapshot-2',
+        pointer: { x: 0.1, y: 0.2 },
+      }),
+      thumbnails: [
+        thumbnail({ windowId: 'window-1', snapshotId: 'snapshot-1', capturedAtUnixMs: NOW - 100 }),
+        thumbnail({ windowId: 'window-2', snapshotId: 'snapshot-2', capturedAtUnixMs: NOW - 300 }),
+      ],
+    }),
+    'dsh:session-a',
+    NOW,
+  )
+  const pointed = view.windows.filter((card) => card.pointer !== null)
+  assert.equal(pointed.length, 1)
+  assert.ok(pointed[0].key.endsWith('/window-2'))
+  assert.deepEqual(pointed[0].pointer, { x: 0.1, y: 0.2 })
+})
+
+test('a frame card borrows its app name from the stills the broker kept', () => {
+  const view = toPipView(
+    snapshot({
+      frames: [JPEG_FRAME()],
+      stills: [thumbnail({ windowId: 'window-1', appName: 'Safari' })],
+    }),
+    'dsh:session-a',
+    NOW,
+  )
+  assert.equal(view.windows[0].appName, 'Safari')
+  assert.equal(pipAppNameFor(snapshot({ stills: [thumbnail({ appName: 'Safari' })] }), 'session-a', 'window-1'), 'Safari')
+  assert.equal(pipAppNameFor(snapshot({ stills: [thumbnail({ appName: 'Safari' })] }), 'session-a', 'window-9'), null)
+  assert.equal(pipStillFor(snapshot({ stills: [] }), 'session-a', 'window-1'), null)
 })

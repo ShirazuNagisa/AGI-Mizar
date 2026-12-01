@@ -1,0 +1,16 @@
+{
+  "name": "cua-js",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency Node sandbox runtime for AGI Mizar C-mode computer use (js / js_reset / turn_ended).",
+  "main": "runtime.mjs",
+  "bin": {
+    "cua-js-runtime": "runtime.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

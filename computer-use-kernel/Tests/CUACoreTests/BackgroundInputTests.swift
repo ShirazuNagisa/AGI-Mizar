@@ -240,3 +240,84 @@ final class BackgroundInputTests: XCTestCase {
         }
     }
 }
+
+// MARK: - 键盘前台闸门
+
+/// 前台判定的测试替身：只由测试驱动，不碰真实窗口服务器。
+final class StubFrontmostProbe: CUAFrontmostProbing {
+    var pid: pid_t?
+
+    init(pid: pid_t?) { self.pid = pid }
+
+    func frontmostPID() -> pid_t? { pid }
+}
+
+/// 激活替身：记录调用，并可模拟「激活后目标真的到了前台/没到前台」。
+final class ProbeActivatingStub: CUAApplicationActivating {
+    let probe: StubFrontmostProbe
+    var succeeds = true
+    private(set) var activatedPids: [pid_t] = []
+
+    init(probe: StubFrontmostProbe) { self.probe = probe }
+
+    @discardableResult
+    func activate(pid: pid_t) -> Bool {
+        activatedPids.append(pid)
+        if succeeds { probe.pid = pid }
+        return succeeds
+    }
+}
+
+final class KeyboardForegroundGateTests: XCTestCase {
+    func testRejectsKeyboardWhenTargetIsNotFrontAndAutoActivateIsOff() {
+        let probe = StubFrontmostProbe(pid: 999)
+        let activator = ProbeActivatingStub(probe: probe)
+        let service = CUAService(
+            activator: activator,
+            frontmostProbe: probe,
+            autoActivateKeyboardTarget: false
+        )
+
+        XCTAssertThrowsError(try service.ensureKeyboardTarget(pid: 42, appName: "Notes")) { error in
+            XCTAssertEqual((error as? CUAError)?.code, "WINDOW_NOT_FRONT")
+        }
+        XCTAssertTrue(activator.activatedPids.isEmpty, "关闭自动激活时不得偷偷切前台")
+    }
+
+    func testActivatesThroughTheSingleActivationChannel() throws {
+        let probe = StubFrontmostProbe(pid: 999)
+        let activator = ProbeActivatingStub(probe: probe)
+        let service = CUAService(
+            activator: activator,
+            frontmostProbe: probe,
+            autoActivateKeyboardTarget: true
+        )
+
+        try service.ensureKeyboardTarget(pid: 42, appName: "Notes")
+        XCTAssertEqual(activator.activatedPids, [42])
+        XCTAssertEqual(probe.pid, 42)
+    }
+
+    func testFailsClosedWhenActivationCannotBringTargetToFront() {
+        let probe = StubFrontmostProbe(pid: 999)
+        let activator = ProbeActivatingStub(probe: probe)
+        activator.succeeds = false
+        let service = CUAService(
+            activator: activator,
+            frontmostProbe: probe,
+            autoActivateKeyboardTarget: true
+        )
+
+        XCTAssertThrowsError(try service.ensureKeyboardTarget(pid: 42, appName: "Notes")) { error in
+            XCTAssertEqual((error as? CUAError)?.code, "WINDOW_NOT_FRONT")
+        }
+        XCTAssertEqual(activator.activatedPids, [42])
+    }
+
+    func testInvalidPidFailsAsWindowNotFound() {
+        let service = CUAService(autoActivateKeyboardTarget: false)
+        XCTAssertThrowsError(try service.ensureKeyboardTarget(pid: 0, appName: "Notes")) { error in
+            XCTAssertEqual((error as? CUAError)?.code, "WINDOW_NOT_FOUND")
+        }
+    }
+}

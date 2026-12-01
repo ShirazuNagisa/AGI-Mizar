@@ -139,6 +139,11 @@ rm -rf crates/agi-app/resources/dsh-mizar
 mkdir -p crates/agi-app/resources/dsh-mizar
 cp -R "$DSH_LIB" crates/agi-app/resources/dsh-mizar/lib
 
+# Node code-mode runtime (js / js_reset / turn_ended). Tracked in `cua-js/`,
+# staged here because `crates/agi-app/resources/` is generated and gitignored.
+rm -rf crates/agi-app/resources/cua-js
+cp -R cua-js crates/agi-app/resources/cua-js
+
 # Signing and notarization, when the machine can do them.
 #
 # Tauri's bundler signs and notarizes on its own when these are set. Checking

@@ -23,6 +23,8 @@ import {
   pipCardHeight,
   pipActivityForSession,
   pipDismissToken,
+  pipLeaveDuration,
+  pipLeavingView,
   pipShadow,
   pipStage,
   pipSnapshot,
@@ -91,6 +93,7 @@ export function ComputerUsePip({
   const release = useRef({ at: 0, moved: 0 })
   const appearAt = useRef(0)
   const leaveAt = useRef<number | null>(null)
+  const leaveMs = useRef(PIP_LEAVE_MS)
   const frame = useRef<number>(0)
   const lastFrame = useRef<number | null>(null)
   const userSelect = useRef('')
@@ -102,6 +105,8 @@ export function ComputerUsePip({
 
   const windowsRef = useRef(view.windows)
   windowsRef.current = view.windows
+  const viewRef = useRef(view)
+  viewRef.current = view
   const heights = view.windows.map((card) => pipCardHeight(card.frame))
   const cardH = heights.reduce((max, height) => Math.max(max, height), 0)
   const stage = pipStage(cardH, view.windows.length)
@@ -121,7 +126,7 @@ export function ComputerUsePip({
     }
     let opacity = appear
     if (leaveAt.current !== null) {
-      opacity = reduced.current ? 0 : 1 - easeOut((now - leaveAt.current) / PIP_LEAVE_MS)
+      opacity = reduced.current ? 0 : 1 - easeOut((now - leaveAt.current) / leaveMs.current)
     }
     const scale = reduced.current ? 1 : 0.96 + 0.04 * appear
     root.style.opacity = String(Math.max(0, Math.min(1, opacity)))
@@ -206,7 +211,7 @@ export function ComputerUsePip({
     }
     paint()
     const leavingNow = leaveAt.current !== null
-    const leaveDone = leavingNow && (reduced.current || now - (leaveAt.current ?? now) >= PIP_LEAVE_MS)
+    const leaveDone = leavingNow && (reduced.current || now - (leaveAt.current ?? now) >= leaveMs.current)
     if (leaveDone) {
       onLeftRef.current()
       return
@@ -267,17 +272,25 @@ export function ComputerUsePip({
     }
   }, [sessionKey, stopBodyDrag])
 
+  // A settled ✓/× needs its 1200 ms of paint before the 150 ms fade. The host
+  // hands over the terminal view together with `leaving`, so the decision is
+  // made once, at the start of the fade.
+  const settled = view.windows.some(
+    (card) => card.action === 'ok' || card.action === 'failed',
+  )
   useEffect(() => {
     if (!leaving) {
       leaveAt.current = null
+      leaveMs.current = PIP_LEAVE_MS
       return
     }
+    leaveMs.current = settled ? pipLeaveDuration(viewRef.current) : PIP_LEAVE_MS
     leaveAt.current = performance.now()
     motion.current = motion.current === 'dragging' ? 'settling' : motion.current
     fanTarget.current = 0
     stopBodyDrag()
     ensureLoop()
-  }, [ensureLoop, leaving, stopBodyDrag])
+  }, [ensureLoop, leaving, settled, stopBodyDrag])
 
   function endDrag(event: ReactPointerEvent<HTMLDivElement>) {
     if (motion.current !== 'dragging') return
@@ -413,6 +426,9 @@ export function ComputerUsePipHost({
   const [leaving, setLeaving] = useState(false)
   const [controlOpen, setControlOpen] = useState(false)
   const heldKey = useRef<string | null>(null)
+  // The view the fade keeps. Set once when the call stops being live, so the
+  // terminal phase can replace the "running" badge exactly once.
+  const frozenView = useRef<PipView | null>(null)
   const sessionKeyList = useRef(sessionKeys)
   sessionKeyList.current = sessionKeys
   const keys = sessionKeys.join('\u0000')
@@ -463,6 +479,7 @@ export function ComputerUsePipHost({
     const sessionGone = currentKey !== null && !list.includes(currentKey)
     if (!enabled || sessionGone) {
       heldKey.current = null
+      frozenView.current = null
       setLeaving(false)
       setHeld(null)
       setControlOpen(false)
@@ -472,16 +489,27 @@ export function ComputerUsePipHost({
       const next = toPipView(source, liveKey)
       if (next !== null) {
         heldKey.current = liveKey
+        frozenView.current = null
         setHeld({ key: liveKey, view: next })
         setLeaving(false)
       }
       return
     }
-    if (currentKey !== null) setLeaving(true)
+    if (currentKey !== null) {
+      // Freeze the last view, but let a terminal snapshot replace the running
+      // one once: that is the render the ok/failed badge needs.
+      const frozen = pipLeavingView(source, currentKey, frozenView.current)
+      if (frozen !== null && frozen !== frozenView.current) {
+        frozenView.current = frozen
+        setHeld({ key: currentKey, view: frozen })
+      }
+      setLeaving(true)
+    }
   }, [enabled, keys, live, liveKey, source])
 
   const close = useCallback(() => {
     heldKey.current = null
+    frozenView.current = null
     setLeaving(false)
     setHeld(null)
     setControlOpen(false)

@@ -3,10 +3,13 @@
 use std::fmt;
 
 pub const PROTOCOL_FINGERPRINT: &str =
-    "sha256:09e73ebfb8a31103c5c2b0f9595d86229f189b3b5920f5ff58af13916814690a";
+    "sha256:e45b763e6d9c30cb5c6075a0fa24a3a91660d6bbd4dbc198220deb13e0d2f5b1";
 pub const BRIDGE_CAPABILITIES: &[&str] = &["cancel", "original-result"];
 pub const SIDECAR_CAPABILITIES: &[&str] = &["approved-window-binding", "stdio-mcp"];
-pub const AGENT_TOOL_NAMES: &[&str] = &[
+/// Model-visible tool names (code mode, contract §1). Order is the contract order.
+pub const AGENT_TOOL_NAMES: &[&str] = &["js", "js_reset", "turn_ended"];
+/// Internal action tools the broker routes to the sidecar (contract §3 `cua.*`).
+pub const ACTION_TOOL_NAMES: &[&str] = &[
     "list_apps",
     "get_app_state",
     "click",
@@ -19,7 +22,66 @@ pub const AGENT_TOOL_NAMES: &[&str] = &[
     "type_text",
     "paste",
 ];
+pub const ERROR_CODES: &[&str] = &[
+    "STATE_REQUIRED",
+    "STALE_ELEMENT",
+    "APP_DENIED",
+    "APPROVAL_DENIED",
+    "BUSY",
+    "WINDOW_GONE",
+    "WINDOW_NOT_FRONT",
+    "PERMISSION_MISSING",
+    "SIDECAR_UNAVAILABLE",
+    "PROTOCOL_MISMATCH",
+    "SANDBOX_VIOLATION",
+    "JS_SYNTAX_ERROR",
+    "JS_RUNTIME_ERROR",
+    "BUDGET_EXCEEDED",
+    "APPROVAL_CANCELLED",
+];
 pub const TAGGED_SNAPSHOT_KINDS: &[&str] = &["appState", "frame", "brokerSnapshot"];
+
+/// One model-visible tool, generated from the contract's `inputSchema`.
+///
+/// `input_schema_json` is the schema as JSON text; `tools::agent_tools()`
+/// parses it so no hand-written copy can drift from the contract.
+#[derive(Debug, Clone, Copy)]
+pub struct ContractTool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub requires_approval: bool,
+    pub input_schema_json: &'static str,
+}
+
+pub const AGENT_TOOLS: &[ContractTool] = &[
+    ContractTool {
+        name: "js",
+        description: "Execute JavaScript in a persistent Node sandbox to operate the computer. Globals: `cua` (lazy Proxy over the Computer Use actions), `nodeRepl` (write/emitImage/emitAudio/setResponseMeta/createElicitation/requestMeta), `console`, `setTimeout`/`clearTimeout`. No `require`/`import`/`process`/`Buffer`/`fetch`/`fs`. Call `cua.getAppState()` first: every action must carry the `stateEpoch` and `snapshotId` from the latest state, and stale identifiers throw STALE_ELEMENT. After each action, fetch the state again before deciding the next step; never sleep to wait for the UI. One call may read state, branch, act, and read state again; the last expression becomes `result.value`, and emitted text/images become the tool result.",
+        requires_approval: false,
+        input_schema_json: "{\"additionalProperties\":false,\"properties\":{\"code\":{\"description\":\"JavaScript source. Top-level await is allowed. The value of the last expression is returned as `result.value`.\",\"minLength\":1,\"type\":\"string\"},\"title\":{\"description\":\"Optional short title for the UI tool card.\",\"type\":\"string\"}},\"required\":[\"code\"],\"type\":\"object\"}",
+    },
+    ContractTool {
+        name: "js_reset",
+        description: "Reset the JavaScript sandbox context without killing the runtime. Declared globals and module state are discarded; the next `js` call starts from a clean context.",
+        requires_approval: false,
+        input_schema_json: "{\"additionalProperties\":false,\"properties\":{},\"required\":[],\"type\":\"object\"}",
+    },
+    ContractTool {
+        name: "turn_ended",
+        description: "Notify the runtime that the current turn ended. Idle runtimes are reclaimed after an idle timeout; this call never kills a running `js` call.",
+        requires_approval: false,
+        input_schema_json: "{\"additionalProperties\":false,\"properties\":{\"hookEventName\":{\"description\":\"Host hook event name, for example `turn_ended`.\",\"minLength\":1,\"type\":\"string\"},\"sessionId\":{\"type\":\"string\"},\"turnId\":{\"type\":\"string\"}},\"required\":[\"hookEventName\"],\"type\":\"object\"}",
+    },
+];
+
+impl ContractTool {
+    /// Parse the generated schema text. Panics only if the generator emitted
+    /// invalid JSON, which the generator's own round-trip prevents.
+    pub fn input_schema(&self) -> serde_json::Value {
+        serde_json::from_str(self.input_schema_json)
+            .expect("generated tool inputSchema must be valid JSON")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContractError {

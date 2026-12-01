@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::broker::{ActionTarget, SidecarCancelToken, SidecarClient};
 use crate::error::{CuaError, CuaErrorCode};
-use crate::tools::AGENT_TOOL_NAMES;
+use crate::tools::ACTION_TOOL_NAMES;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const SIDECAR_SERVER_NAME: &str = "cua-kernel";
@@ -1492,7 +1492,7 @@ fn validate_tools_list_result(result: &Value) -> Result<(), AttemptError> {
         }
     }
 
-    for required in AGENT_TOOL_NAMES
+    for required in ACTION_TOOL_NAMES
         .iter()
         .copied()
         .chain(std::iter::once("cua_stop"))

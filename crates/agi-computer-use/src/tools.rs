@@ -3,8 +3,18 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::contract::{AGENT_TOOLS, AGENT_TOOL_NAMES as CONTRACT_AGENT_TOOL_NAMES};
 use crate::error::{CuaError, CuaErrorCode};
 
+/// Model-visible code-mode tool (contract §1).
+pub const TOOL_JS: &str = "js";
+/// Model-visible code-mode tool (contract §1).
+pub const TOOL_JS_RESET: &str = "js_reset";
+/// Model-visible code-mode tool (contract §1).
+pub const TOOL_TURN_ENDED: &str = "turn_ended";
+
+/// Internal action tool, routed through the broker to the sidecar. Not
+/// model-visible in code mode; the Agent reaches it through `cua.<method>`.
 pub const TOOL_LIST_APPS: &str = "list_apps";
 pub const TOOL_GET_APP_STATE: &str = "get_app_state";
 pub const TOOL_CLICK: &str = "click";
@@ -17,7 +27,16 @@ pub const TOOL_PRESS_KEY: &str = "press_key";
 pub const TOOL_TYPE_TEXT: &str = "type_text";
 pub const TOOL_PASTE: &str = "paste";
 
-pub const AGENT_TOOL_NAMES: [&str; 11] = [
+/// The three tools the model sees (contract §1).
+pub const MODEL_TOOL_NAMES: [&str; 3] = [TOOL_JS, TOOL_JS_RESET, TOOL_TURN_ENDED];
+
+/// Same set as [`MODEL_TOOL_NAMES`], under the name `lib.rs` re-exports as the
+/// Agent-facing tool list. Kept equal on purpose: a caller asking for "the
+/// Agent tools" always gets the model-visible surface, never the action table.
+pub const AGENT_TOOL_NAMES: [&str; 3] = MODEL_TOOL_NAMES;
+
+/// The eleven internal action tools the broker still routes by name.
+pub const ACTION_TOOL_NAMES: [&str; 11] = [
     TOOL_LIST_APPS,
     TOOL_GET_APP_STATE,
     TOOL_CLICK,
@@ -39,11 +58,33 @@ pub struct ToolDefinition {
     pub input_schema: Value,
 }
 
+/// True for every tool name this crate accepts from a bridge: the three
+/// model-visible tools plus the eleven internal action tools the broker routes.
+///
+/// `broker.rs` uses this as its routability gate, so it must cover both sets —
+/// a nested `cua.click()` arrives at the broker as `tool: "click"`. Use
+/// [`is_model_tool`] or [`is_action_tool`] when the distinction matters.
 pub fn is_agent_tool(name: &str) -> bool {
+    is_model_tool(name) || is_action_tool(name)
+}
+
+/// True only for the model-visible code-mode tools (contract §1).
+pub fn is_model_tool(name: &str) -> bool {
     AGENT_TOOL_NAMES.contains(&name)
 }
 
+/// True only for the internal action tools (contract §3 `cua.*`).
+pub fn is_action_tool(name: &str) -> bool {
+    ACTION_TOOL_NAMES.contains(&name)
+}
+
+/// Approval gate. `js` / `js_reset` / `turn_ended` never ask: the code itself
+/// has no side effect, and each nested `cua.*` action reaches the broker on its
+/// own and passes this same gate there with its action-tool name.
 pub fn tool_requires_approval(name: &str) -> bool {
+    if is_model_tool(name) {
+        return false;
+    }
     name != TOOL_LIST_APPS
 }
 
@@ -74,15 +115,47 @@ pub(crate) fn coordinate_input_requires_screenshot(
     Ok(normalized.get("x").is_some() && normalized.get("y").is_some())
 }
 
+/// The model-visible tool list, read from the generated contract so the
+/// `inputSchema` the model sees has exactly one author (the generator).
 pub fn agent_tools() -> Vec<ToolDefinition> {
-    AGENT_TOOL_NAMES
+    AGENT_TOOLS
+        .iter()
+        .map(|tool| ToolDefinition {
+            name: tool.name.to_string(),
+            description: tool.description.to_string(),
+            input_schema: tool.input_schema(),
+        })
+        .collect()
+}
+
+/// The internal action table the broker routes by name (schema lives here, not
+/// in the model-visible contract).
+pub fn action_tools() -> Vec<ToolDefinition> {
+    ACTION_TOOL_NAMES
         .iter()
         .map(|name| ToolDefinition {
             name: (*name).to_string(),
-            description: description(name).to_string(),
-            input_schema: input_schema(name),
+            description: action_description(name).to_string(),
+            input_schema: action_input_schema(name),
         })
         .collect()
+}
+
+/// Look one internal action tool up by the method name a JS `cua.*` call used.
+pub fn action_tool(name: &str) -> Option<ToolDefinition> {
+    ACTION_TOOL_NAMES.contains(&name).then(|| ToolDefinition {
+        name: name.to_string(),
+        description: action_description(name).to_string(),
+        input_schema: action_input_schema(name),
+    })
+}
+
+/// True when the generated contract and this module agree on the tool surface.
+/// Guards against the two lists drifting after a generator edit.
+pub fn contract_matches_tool_table() -> bool {
+    AGENT_TOOL_NAMES.as_slice() == CONTRACT_AGENT_TOOL_NAMES
+        && ACTION_TOOL_NAMES.as_slice() == crate::contract::ACTION_TOOL_NAMES
+        && MODEL_TOOL_NAMES.as_slice() == CONTRACT_AGENT_TOOL_NAMES
 }
 
 /// Validate an Agent-facing tool call and convert it into the snake_case shape
@@ -93,8 +166,8 @@ pub fn agent_tools() -> Vec<ToolDefinition> {
 /// and element modes. Broker-owned checks (client/session ownership, approval,
 /// policies, and sidecar health) happen after this conversion.
 pub fn normalize_tool_arguments(tool: &str, agent: &Value) -> Result<Value, CuaError> {
-    if !is_agent_tool(tool) {
-        return Err(protocol("tool is not Agent-visible"));
+    if !is_action_tool(tool) {
+        return Err(protocol("tool is not an internal action tool"));
     }
     let object = agent
         .as_object()
@@ -113,14 +186,14 @@ pub fn normalize_tool_arguments(tool: &str, agent: &Value) -> Result<Value, CuaE
         TOOL_PRESS_KEY => normalize_press_key(&mut args)?,
         TOOL_TYPE_TEXT => normalize_type_text(&mut args)?,
         TOOL_PASTE => normalize_paste(&mut args)?,
-        _ => unreachable!("is_agent_tool checked above"),
+        _ => unreachable!("is_action_tool checked above"),
     };
 
     args.finish()?;
     Ok(normalized)
 }
 
-fn description(name: &str) -> &'static str {
+fn action_description(name: &str) -> &'static str {
     match name {
         TOOL_LIST_APPS => "List apps and windows visible to Computer Use.",
         TOOL_GET_APP_STATE => {
@@ -139,11 +212,11 @@ fn description(name: &str) -> &'static str {
         TOOL_PRESS_KEY => "Press a parsed key or key combination.",
         TOOL_TYPE_TEXT => "Type text into the current input target.",
         TOOL_PASTE => "Paste text, Markdown, or HTML through the controlled clipboard.",
-        _ => "Unknown Agent tool.",
+        _ => "Unknown internal action tool.",
     }
 }
 
-fn input_schema(name: &str) -> Value {
+fn action_input_schema(name: &str) -> Value {
     match name {
         TOOL_LIST_APPS => object_schema(
             json!({
@@ -795,24 +868,66 @@ mod tests {
     }
 
     #[test]
-    fn agent_tool_list_is_exactly_the_fixed_eleven() {
+    fn agent_tool_list_is_exactly_the_three_code_mode_tools() {
         let tools = agent_tools();
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-        assert_eq!(names, AGENT_TOOL_NAMES);
-        assert_eq!(tools.len(), 11);
-        assert_eq!(
-            AGENT_TOOL_NAMES
-                .iter()
-                .filter(|name| name.starts_with("cua_"))
-                .count(),
-            0
-        );
+        assert_eq!(names, AGENT_TOOL_NAMES.to_vec());
+        assert_eq!(names, MODEL_TOOL_NAMES.to_vec());
+        assert_eq!(names, CONTRACT_AGENT_TOOL_NAMES.to_vec());
+        assert_eq!(tools.len(), 3);
+        assert_eq!(names, vec!["js", "js_reset", "turn_ended"]);
+        // The old 11-tool surface must be gone from the model-visible list.
+        assert!(ACTION_TOOL_NAMES
+            .iter()
+            .all(|action| !names.contains(action)));
         assert!(tools.iter().all(|tool| !tool.name.starts_with("cua_")));
+        assert!(tools
+            .iter()
+            .all(|tool| tool.input_schema["additionalProperties"] == Value::Bool(false)));
+        assert_eq!(tools[0].input_schema["required"], json!(["code"]));
+        assert_eq!(tools[2].input_schema["required"], json!(["hookEventName"]));
+    }
+
+    #[test]
+    fn internal_action_table_stays_complete_and_routable() {
+        let tools = action_tools();
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, ACTION_TOOL_NAMES.to_vec());
+        assert_eq!(tools.len(), 11);
+        for name in ACTION_TOOL_NAMES {
+            let tool = action_tool(name).unwrap_or_else(|| panic!("missing action tool {name}"));
+            assert_eq!(tool.name, name);
+            assert_eq!(tool, *tools.iter().find(|tool| tool.name == name).unwrap());
+            assert!(is_action_tool(name));
+            assert!(is_agent_tool(name));
+            assert!(!is_model_tool(name));
+        }
+        assert!(action_tool("js").is_none());
+        assert!(action_tool("cua_stop").is_none());
+    }
+
+    #[test]
+    fn approval_gate_is_off_for_code_mode_and_on_for_actions() {
+        for name in MODEL_TOOL_NAMES {
+            assert!(!tool_requires_approval(name), "{name} must not ask");
+        }
+        assert!(!tool_requires_approval(TOOL_LIST_APPS));
+        for name in ACTION_TOOL_NAMES
+            .iter()
+            .filter(|name| **name != TOOL_LIST_APPS)
+        {
+            assert!(tool_requires_approval(name), "{name} must ask");
+        }
+    }
+
+    #[test]
+    fn tool_tables_match_the_generated_contract() {
+        assert!(contract_matches_tool_table());
     }
 
     #[test]
     fn schemas_mark_exact_bound_context_required() {
-        for tool in agent_tools()
+        for tool in action_tools()
             .into_iter()
             .filter(|tool| tool.name != TOOL_LIST_APPS)
         {
@@ -860,7 +975,7 @@ mod tests {
 
     #[test]
     fn get_app_state_default_remains_schema_compatible_but_requests_screenshot() {
-        let state = agent_tools()
+        let state = action_tools()
             .into_iter()
             .find(|tool| tool.name == TOOL_GET_APP_STATE)
             .expect("get_app_state schema");

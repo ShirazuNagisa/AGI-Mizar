@@ -23,9 +23,6 @@ import { DependencyCard } from './DependencyCard'
 import { PluginCard } from './PluginCard'
 import { RecentSessions } from './RecentSessions'
 
-/** 「最近会话」暂时从界面移除（源码与组件保留）：改回 true 即可恢复。 */
-const RECENT_SESSIONS_VISIBLE = false
-
 interface AgentPageProps {
   engine: EngineId
   /**
@@ -180,17 +177,15 @@ export function AgentPage({
         {ready ? (
           <div className="mx-auto flex w-full max-w-[960px] flex-col gap-8 px-8 pt-6 pb-10">
             {notice === null ? null : <Notice tone="error">{notice}</Notice>}
-            {RECENT_SESSIONS_VISIBLE ? (
-              <RecentSessions
-                key={`${engine}:${surface ?? ''}`}
-                engine={engine}
-                surface={surface}
-                sessions={sessions}
-                kernel={kernel}
-                focusSession={focusSession}
-                onFocusSessionConsumed={onFocusSessionConsumed}
-              />
-            ) : null}
+            <RecentSessions
+              key={`${engine}:${surface ?? ''}`}
+              engine={engine}
+              surface={surface}
+              sessions={sessions}
+              kernel={kernel}
+              focusSession={focusSession}
+              onFocusSessionConsumed={onFocusSessionConsumed}
+            />
             <div className="@container">
               <div className="grid grid-cols-1 gap-3 @min-[720px]:grid-cols-2">
                 <DependencyCard kernel={kernel} engine={engine} revision={dependencyRevision} />

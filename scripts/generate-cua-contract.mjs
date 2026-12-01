@@ -1,9 +1,111 @@
 #!/usr/bin/env node
 
+// Generates the CUA contract artifacts from a single source of truth.
+//
+// The model-visible tool surface (code mode, contract §1) is declared here as
+// `CODE_MODE_TOOLS`, and the internal action routing table as `ACTION_TOOLS`.
+// Both are written into `cua-contract.json`, so the Rust contract carries the
+// tools' `inputSchema` as generated data and no language hand-writes a second
+// copy. The 11 internal action *schemas* stay in `src/tools.rs`: they are not
+// model-visible, and only the broker/sidecar boundary normalizes them.
+
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+/** Model-visible tools (contract §1). Only these three are advertised. */
+const CODE_MODE_TOOLS = [
+  {
+    name: "js",
+    description:
+      "Execute JavaScript in a persistent Node sandbox to operate the computer. Globals: `cua` (lazy Proxy over the Computer Use actions), `nodeRepl` (write/emitImage/emitAudio/setResponseMeta/createElicitation/requestMeta), `console`, `setTimeout`/`clearTimeout`. No `require`/`import`/`process`/`Buffer`/`fetch`/`fs`. Call `cua.getAppState()` first: every action must carry the `stateEpoch` and `snapshotId` from the latest state, and stale identifiers throw STALE_ELEMENT. After each action, fetch the state again before deciding the next step; never sleep to wait for the UI. One call may read state, branch, act, and read state again; the last expression becomes `result.value`, and emitted text/images become the tool result.",
+    requiresApproval: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        code: {
+          type: "string",
+          minLength: 1,
+          description:
+            "JavaScript source. Top-level await is allowed. The value of the last expression is returned as `result.value`.",
+        },
+        title: {
+          type: "string",
+          description: "Optional short title for the UI tool card.",
+        },
+      },
+      required: ["code"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "js_reset",
+    description:
+      "Reset the JavaScript sandbox context without killing the runtime. Declared globals and module state are discarded; the next `js` call starts from a clean context.",
+    requiresApproval: false,
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "turn_ended",
+    description:
+      "Notify the runtime that the current turn ended. Idle runtimes are reclaimed after an idle timeout; this call never kills a running `js` call.",
+    requiresApproval: false,
+    inputSchema: {
+      type: "object",
+      properties: {
+        hookEventName: {
+          type: "string",
+          minLength: 1,
+          description: "Host hook event name, for example `turn_ended`.",
+        },
+        sessionId: { type: "string" },
+        turnId: { type: "string" },
+      },
+      required: ["hookEventName"],
+      additionalProperties: false,
+    },
+  },
+];
+
+/** Internal action tools routed to the broker (contract §3 `cua.*`). */
+const ACTION_TOOLS = [
+  { name: "list_apps", requiresApproval: false },
+  { name: "get_app_state", requiresApproval: true },
+  { name: "click", requiresApproval: true },
+  { name: "perform_secondary_action", requiresApproval: true },
+  { name: "set_value", requiresApproval: true },
+  { name: "select_text", requiresApproval: true },
+  { name: "scroll", requiresApproval: true },
+  { name: "drag", requiresApproval: true },
+  { name: "press_key", requiresApproval: true },
+  { name: "type_text", requiresApproval: true },
+  { name: "paste", requiresApproval: true },
+];
+
+/** Stable Agent-facing String error codes (contract §7). */
+const ERROR_CODES = [
+  "STATE_REQUIRED",
+  "STALE_ELEMENT",
+  "APP_DENIED",
+  "APPROVAL_DENIED",
+  "BUSY",
+  "WINDOW_GONE",
+  "WINDOW_NOT_FRONT",
+  "PERMISSION_MISSING",
+  "SIDECAR_UNAVAILABLE",
+  "PROTOCOL_MISMATCH",
+  "SANDBOX_VIOLATION",
+  "JS_SYNTAX_ERROR",
+  "JS_RUNTIME_ERROR",
+  "BUDGET_EXCEEDED",
+  "APPROVAL_CANCELLED",
+];
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const contractPath = join(root, "crates/agi-computer-use/cua-contract.json");
@@ -23,6 +125,12 @@ const source = JSON.parse(readFileSync(contractPath, "utf8"));
 if (!isObject(source.schema)) {
   throw new Error("cua-contract.json: schema must be an object");
 }
+
+// The tool surface is declared by this script, not copied by hand.
+source.schema.agentTools = CODE_MODE_TOOLS;
+source.schema.actionTools = ACTION_TOOLS;
+source.schema.errorCodes = ERROR_CODES;
+source.goldenVectors.toolOrdering = CODE_MODE_TOOLS.map((tool) => tool.name);
 
 const canonicalSchema = canonicalStringify(source.schema);
 const fingerprint =
@@ -91,6 +199,40 @@ function relative(path) {
   return path.slice(root.length + 1);
 }
 
+/// A Rust string literal that carries exactly `value`. The generated contract
+/// is ASCII-only, so a JSON string literal is also a valid Rust literal; the
+/// guard keeps that assumption honest instead of silently emitting `\uXXXX`.
+function rustString(value) {
+  const text = String(value);
+  if (!/^[\x20-\x7e\n\t]*$/.test(text)) {
+    throw new Error(`generated Rust literals must stay ASCII: ${JSON.stringify(text)}`);
+  }
+  return JSON.stringify(text);
+}
+
+function renderContractTool(tool, indent) {
+  const schemaJson = canonicalStringify(tool.inputSchema);
+  if (/[^\x20-\x7e]/.test(schemaJson)) {
+    throw new Error(`tool schema must stay ASCII: ${tool.name}`);
+  }
+  return [
+    `${indent}ContractTool {`,
+    `${indent}    name: ${rustString(tool.name)},`,
+    `${indent}    description: ${rustString(tool.description)},`,
+    `${indent}    requires_approval: ${tool.requiresApproval === true},`,
+    `${indent}    input_schema_json: ${rustString(schemaJson)},`,
+    `${indent}},`,
+  ].join("\n");
+}
+
+/// Renders a Rust slice literal in the shape rustfmt would produce: inline when
+/// the whole declaration fits in 100 columns, one element per line otherwise.
+function rustArray(values, indent, declaration) {
+  const inline = inlineStringArray(values);
+  if (declaration.length + inline.length <= 100) return inline;
+  return stringArray(values, indent);
+}
+
 function stringArray(values, indent) {
   if (values.length === 0) return "[]";
   return "[\n" + values.map((value) => `${indent}    ${JSON.stringify(value)},`).join("\n") + `\n${indent}]`;
@@ -105,8 +247,13 @@ function renderRust(contract) {
   const bridgeCapabilities = schema.capabilities.bridgeRequired;
   const sidecarCapabilities = schema.capabilities.sidecarRequired;
   const toolNames = schema.agentTools.map((tool) => tool.name);
+  const actionToolNames = schema.actionTools.map((tool) => tool.name);
+  const errorCodes = schema.errorCodes;
   const snapshotKinds = schema.taggedSnapshots.kinds;
   const fingerprint = contract.protocolFingerprint;
+  const agentTools = schema.agentTools
+    .map((tool) => renderContractTool(tool, "    "))
+    .join("\n");
 
   return `// Generated by scripts/generate-cua-contract.mjs. Do not edit by hand.
 
@@ -116,8 +263,37 @@ pub const PROTOCOL_FINGERPRINT: &str =
     ${JSON.stringify(fingerprint)};
 pub const BRIDGE_CAPABILITIES: &[&str] = &${inlineStringArray(bridgeCapabilities)};
 pub const SIDECAR_CAPABILITIES: &[&str] = &${inlineStringArray(sidecarCapabilities)};
-pub const AGENT_TOOL_NAMES: &[&str] = &${stringArray(toolNames, "")};
+/// Model-visible tool names (code mode, contract §1). Order is the contract order.
+pub const AGENT_TOOL_NAMES: &[&str] = &${rustArray(toolNames, "", "pub const AGENT_TOOL_NAMES: &[&str] = &")};
+/// Internal action tools the broker routes to the sidecar (contract §3 \`cua.*\`).
+pub const ACTION_TOOL_NAMES: &[&str] = &${rustArray(actionToolNames, "", "pub const ACTION_TOOL_NAMES: &[&str] = &")};
+pub const ERROR_CODES: &[&str] = &${rustArray(errorCodes, "", "pub const ERROR_CODES: &[&str] = &")};
 pub const TAGGED_SNAPSHOT_KINDS: &[&str] = &${inlineStringArray(snapshotKinds)};
+
+/// One model-visible tool, generated from the contract's \`inputSchema\`.
+///
+/// \`input_schema_json\` is the schema as JSON text; \`tools::agent_tools()\`
+/// parses it so no hand-written copy can drift from the contract.
+#[derive(Debug, Clone, Copy)]
+pub struct ContractTool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub requires_approval: bool,
+    pub input_schema_json: &'static str,
+}
+
+pub const AGENT_TOOLS: &[ContractTool] = &[
+${agentTools}
+];
+
+impl ContractTool {
+    /// Parse the generated schema text. Panics only if the generator emitted
+    /// invalid JSON, which the generator's own round-trip prevents.
+    pub fn input_schema(&self) -> serde_json::Value {
+        serde_json::from_str(self.input_schema_json)
+            .expect("generated tool inputSchema must be valid JSON")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContractError {

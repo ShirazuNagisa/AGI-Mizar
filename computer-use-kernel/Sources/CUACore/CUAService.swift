@@ -79,8 +79,13 @@ public final class CUAService {
     public let input: CUAInput
     /// 键盘输入前的进程内焦点绑定（AX 层，不抢系统前台）。
     public let focusBinder: CUAFocusBinding
-    /// 唯一能把应用切到前台的通道，只被显式的 `activate_window` 使用。
+    /// 唯一能把应用切到前台的通道：显式 `activate_window` 与键盘动作的前台闸门共用。
     public let activator: CUAApplicationActivating
+    /// 系统前台判定（AX `AXFocusedApplication` 权威，`NSWorkspace` 兜底）。
+    public let frontmostProbe: CUAFrontmostProbing
+    /// 键盘动作前目标不在前台时，是否允许用 `activator` 把它切到前台。
+    /// 关掉后键盘动作在后台目标上直接返回 `WINDOW_NOT_FRONT`。
+    public var autoActivateKeyboardTarget: Bool
     public var log: (String) -> Void
 
     private var sessions: [String: AppSession] = [:]
@@ -97,6 +102,8 @@ public final class CUAService {
                 input: CUAInput = .shared,
                 focusBinder: CUAFocusBinding = CUAAXFocusBinder(),
                 activator: CUAApplicationActivating = CUAWindowActivator(),
+                frontmostProbe: CUAFrontmostProbing = CUAAXFrontmostProbe(),
+                autoActivateKeyboardTarget: Bool = true,
                 log: @escaping (String) -> Void = { _ in }) {
         var effectivePolicy = policy
         if brokerMode {
@@ -111,6 +118,8 @@ public final class CUAService {
         self.input = input
         self.focusBinder = focusBinder
         self.activator = activator
+        self.frontmostProbe = frontmostProbe
+        self.autoActivateKeyboardTarget = autoActivateKeyboardTarget
         self.log = log
         if installCancelSignal {
             self.cancellation.installSignalHandler()
@@ -424,7 +433,9 @@ public final class CUAService {
             currentWindowFrame: target?.window.frame,
             currentWindowScale: target.map { CUAScreen.scale(for: $0.window.frame) }
         )
-        let point = CUAPoint(x: x / scale, y: y / scale)
+        let point = CUAGeometry.toScreenPoint(
+            window: windowGeometry(for: session, scale: scale), x: x, y: y
+        )
         try postClick(
             pid: info.pid ?? 0,
             point: point,
@@ -455,13 +466,14 @@ public final class CUAService {
             currentWindowFrame: target?.window.frame,
             currentWindowScale: target.map { CUAScreen.scale(for: $0.window.frame) }
         )
-        let from = CUAPoint(x: fromX / scale, y: fromY / scale)
-        let to = CUAPoint(x: toX / scale, y: toY / scale)
+        let geometry = windowGeometry(for: session, scale: scale)
+        let from = CUAGeometry.toScreenPoint(window: geometry, x: fromX, y: fromY)
+        let to = CUAGeometry.toScreenPoint(window: geometry, x: toX, y: toY)
         let flags = try key.map { try CUAKeyParser.parse($0).flags } ?? []
         try postDrag(pid: info.pid ?? 0, from: from, to: to, flags: flags)
         try checkpoint("drag")
-        log("drag app=\(info.name) from=\(Int(from.x)),\(Int(from.y)) to=\(Int(to.x)),\(Int(to.y))")
-        return "已在 \(info.name) 从 (\(Int(fromX)),\(Int(fromY))) 拖到 (\(Int(toX)),\(Int(toY)))（截图像素）"
+        log("drag app=\(info.name) from=\(Int(fromX)),\(Int(fromY)) origin=\(Int(geometry.origin.x)),\(Int(geometry.origin.y)) to=\(Int(to.x)),\(Int(to.y))")
+        return "已在 \(info.name) 从 (\(Int(fromX)),\(Int(fromY))) 拖到 (\(Int(toX)),\(Int(toY)))（截图像素，窗口原点 \(Int(geometry.origin.x)),\(Int(geometry.origin.y))）"
     }
 
     public func scroll(app query: String, elementIndex: String, direction: String, pages: Double = 1,
@@ -555,6 +567,9 @@ public final class CUAService {
         let chord = try CUAKeyParser.parse(key)
         try verifyBrokerTargetIfNeeded(session)
         let pid = info.pid ?? 0
+        // 键盘事件虽然按 pid 投递，但仍要求目标应用是系统前台：窗口不在前台时
+        // 先走唯一的激活通道，2s 内确认不到就失败关闭（WINDOW_NOT_FRONT）。
+        try ensureKeyboardTarget(pid: pid, appName: info.name)
         // 纯虚拟键（Return / Tab / super+c）不能要求文本 marker；字面量键（中文等
         // 走 unicode 直塞）与 type_text 走同一条自校验路径。
         if let literal = chord.literal, !literal.isEmpty {
@@ -590,6 +605,7 @@ public final class CUAService {
         )
         try verifyBrokerTargetIfNeeded(session)
         let pid = info.pid ?? 0
+        try ensureKeyboardTarget(pid: pid, appName: info.name)
         guard !text.isEmpty else {
             log("type_text app=\(info.name) chars=0")
             return "已向 \(info.name) 输入 0 个字符"
@@ -730,6 +746,7 @@ public final class CUAService {
         try CUASecureField.requireMutable(element: target, operation: "paste")
         try verifyBrokerTargetIfNeeded(session)
         let pid = info.pid ?? 0
+        try ensureKeyboardTarget(pid: pid, appName: info.name)
         // HTML 粘贴进 AXValue 的不是原文（标签会被渲染），只有纯文本/markdown 能
         // 用原文做 marker 自校验；富文本仍做焦点绑定，但不做文本回读判定。
         let marker: String? = format == .html ? nil : text
@@ -895,6 +912,15 @@ public final class CUAService {
         }
     }
 
+    /// 会话快照对应的窗口坐标系（截图原点 + scale）。坐标换算只允许用这一个入口，
+    /// 调用点不得自己除 scale（否则窗口不在 (0,0) 时整体偏移一个窗口原点）。
+    func windowGeometry(for session: AppSession, scale: Double) -> CUAWindowGeometry {
+        CUAWindowGeometry(
+            windowFrame: session.snapshot.windowFrame ?? CUARect(x: 0, y: 0, width: 0, height: 0),
+            scale: scale
+        )
+    }
+
     func requireCoordinateScreenshotEvidence(
         _ session: AppSession,
         operation: String,
@@ -974,7 +1000,7 @@ public final class CUAService {
         return pid
     }
 
-    // MARK: - 输入投递（只投给目标进程，不激活应用）
+    // MARK: - 输入投递（只投给目标进程；键盘动作另经前台闸门）
 
     /// 键盘输入目标：显式元素 → 当前 focused 元素 → 快照里 focused 的元素 →
     /// 窗口内面积最大的可编辑元素。解析失败、元素 secure 或不可聚焦都失败关闭。
@@ -990,6 +1016,23 @@ public final class CUAService {
         )
         let snapshotMatch = session.snapshot.nodes.first(where: { $0.element == target })
         return target
+    }
+
+    /// 键盘动作的前台闸门。键盘事件按 pid 投递，但目标窗口未必是系统前台：
+    /// 先用 `frontmostProbe`（AX `AXFocusedApplication` 权威、`NSWorkspace` 兜底）确认；
+    /// 不在前台时只走唯一的激活通道 `activator`，最多等 2s 再确认，仍不成立就
+    /// 失败关闭成 `WINDOW_NOT_FRONT`（不猜、不把事件投给别的窗口）。
+    func ensureKeyboardTarget(pid: pid_t, appName: String) throws {
+        guard pid > 0 else { throw CUAError.windowNotFound(appName) }
+        if frontmostProbe.frontmostPID() == pid { return }
+        guard autoActivateKeyboardTarget else { throw CUAError.windowNotFront(appName) }
+        guard activator.activate(pid: pid) else { throw CUAError.windowNotFront(appName) }
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            if frontmostProbe.frontmostPID() == pid { return }
+            usleep(50_000)
+        }
+        throw CUAError.windowNotFront(appName)
     }
 
     /// 键盘事件的前提：目标窗口是该进程的 key window（进程内焦点）。

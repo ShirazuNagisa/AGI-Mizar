@@ -1,8 +1,10 @@
 use agi_computer_use::contract;
 use serde_json::Value;
 
+// Intentional contract changes must update this literal together with the
+// regenerated artifacts: `node scripts/generate-cua-contract.mjs --write`.
 const EXPECTED_FINGERPRINT: &str =
-    "sha256:09e73ebfb8a31103c5c2b0f9595d86229f189b3b5920f5ff58af13916814690a";
+    "sha256:e45b763e6d9c30cb5c6075a0fa24a3a91660d6bbd4dbc198220deb13e0d2f5b1";
 
 #[test]
 fn fingerprint_is_exact_and_schema_has_no_version() {
@@ -74,6 +76,10 @@ fn fingerprint_errors_are_typed() {
 fn tool_order_and_snapshot_kinds_match_the_contract() {
     assert_eq!(
         contract::AGENT_TOOL_NAMES,
+        &["js", "js_reset", "turn_ended"]
+    );
+    assert_eq!(
+        contract::ACTION_TOOL_NAMES,
         &[
             "list_apps",
             "get_app_state",
@@ -92,6 +98,54 @@ fn tool_order_and_snapshot_kinds_match_the_contract() {
         contract::TAGGED_SNAPSHOT_KINDS,
         &["appState", "frame", "brokerSnapshot"]
     );
+}
+
+#[test]
+fn generated_tool_schemas_are_the_model_visible_surface() {
+    assert_eq!(contract::AGENT_TOOLS.len(), 3);
+    for tool in contract::AGENT_TOOLS {
+        assert!(contract::AGENT_TOOL_NAMES.contains(&tool.name));
+        assert!(!tool.requires_approval, "{} must not ask", tool.name);
+        let schema = tool.input_schema();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(schema["properties"].is_object());
+    }
+
+    let js = contract::AGENT_TOOLS
+        .iter()
+        .find(|tool| tool.name == "js")
+        .expect("js is model visible");
+    assert_eq!(js.input_schema()["required"], serde_json::json!(["code"]));
+    assert_eq!(js.input_schema()["properties"]["code"]["type"], "string");
+
+    let reset = contract::AGENT_TOOLS
+        .iter()
+        .find(|tool| tool.name == "js_reset")
+        .expect("js_reset is model visible");
+    assert_eq!(reset.input_schema()["required"], serde_json::json!([]));
+
+    let turn_ended = contract::AGENT_TOOLS
+        .iter()
+        .find(|tool| tool.name == "turn_ended")
+        .expect("turn_ended is model visible");
+    assert_eq!(
+        turn_ended.input_schema()["required"],
+        serde_json::json!(["hookEventName"])
+    );
+}
+
+#[test]
+fn error_codes_in_the_contract_match_the_rust_enum() {
+    assert_eq!(contract::ERROR_CODES.len(), 15);
+    for code in contract::ERROR_CODES {
+        let parsed: agi_computer_use::error::CuaErrorCode =
+            serde_json::from_value(serde_json::json!(code)).unwrap();
+        assert_eq!(parsed.as_str(), *code);
+    }
+    for code in agi_computer_use::error::CuaErrorCode::ALL {
+        assert!(contract::ERROR_CODES.contains(&code.as_str()));
+    }
 }
 
 #[test]

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  PIP_BADGE_MS,
   PIP_CARD_W,
   PIP_RADIUS,
   pipCardHeight,
@@ -63,7 +64,7 @@ export function PipCard({
       return
     }
     setBadge(true)
-    const timer = window.setTimeout(() => setBadge(false), 1200)
+    const timer = window.setTimeout(() => setBadge(false), PIP_BADGE_MS)
     return () => window.clearTimeout(timer)
   }, [card.action, card.actionAtMs, card.key])
 
@@ -94,7 +95,7 @@ export function PipCard({
         <img
           ref={imgRef}
           data-pip-frame={card.key}
-          alt=""
+          alt={label}
           draggable={false}
           decoding="async"
           className="h-full w-full object-contain"
@@ -107,6 +108,11 @@ export function PipCard({
             setBroken(true)
           }}
         />
+      )}
+      {card.appName === null ? null : (
+        <span className="pointer-events-none absolute left-1.5 top-1.5 z-[2] max-w-[calc(100%-12px)] truncate rounded bg-card/85 px-1.5 py-0.5 text-[10px] leading-tight text-muted-foreground">
+          {card.appName}
+        </span>
       )}
       <PipPointer
         pointer={card.pointer}

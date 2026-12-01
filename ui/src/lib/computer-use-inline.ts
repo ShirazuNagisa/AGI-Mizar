@@ -47,6 +47,8 @@ export interface TurnBlock {
   assistantText: string[]
   tools: CuToolLine[]
   card: CuCard | null
+  /** The badge state for the turn, whether or not a frame exists. */
+  status: CuCardStatus
   startedAtMs: number | null
   endedAtMs: number | null
   durationMs: number | null
@@ -61,14 +63,25 @@ export const CU_TOOL_PREFIXES = [
   'computer-use__',
 ] as const
 
-/** `true` when this tool name is one of the eleven Computer Use tools. */
+/**
+ * The code-mode surface: one `js` tool carries every action instead of eleven
+ * structured calls. `js_reset` and `turn_ended` belong to the same server, so
+ * a turn that only resets or reports its end still draws the card.
+ */
+export const CODE_MODE_TOOLS = ['js', 'js_reset', 'turn_ended'] as const
+export const CODE_MODE_PREFIXES = ['mcp__node_repl__', 'node_repl__'] as const
+
+/** `true` when this tool name belongs to a Computer Use surface. */
 export function isComputerUseTool(name: string): boolean {
-  return CU_TOOL_PREFIXES.some((prefix) => name.startsWith(prefix))
+  if (CU_TOOL_PREFIXES.some((prefix) => name.startsWith(prefix))) return true
+  // DSH records the server-qualified name; a bare `js` is what a future
+  // surface that drops the prefix would hand us.
+  return (CODE_MODE_TOOLS as readonly string[]).includes(computerUseToolName(name))
 }
 
 /** The tool's own name, without the MCP server prefix. */
 export function computerUseToolName(name: string): string {
-  for (const prefix of CU_TOOL_PREFIXES) {
+  for (const prefix of [...CU_TOOL_PREFIXES, ...CODE_MODE_PREFIXES]) {
     if (name.startsWith(prefix)) return name.slice(prefix.length)
   }
   return name
@@ -117,6 +130,16 @@ export function toolSummary(name: string, args: string | null): string {
       return '选择文本'
     case 'perform_secondary_action':
       return '次级操作'
+    case 'js': {
+      const code = stringField(parsed, 'code')
+      if (code === null) return '运行代码'
+      const line = firstLine(code)
+      return line === null ? '运行代码' : `运行代码 · ${truncate(line, 40)}`
+    }
+    case 'js_reset':
+      return '重置代码环境'
+    case 'turn_ended':
+      return '结束本轮'
     default:
       return tool
   }
@@ -129,6 +152,37 @@ export function formatDuration(ms: number): string {
   const minutes = Math.floor(total / 60)
   const seconds = total % 60
   return `${minutes}分${String(seconds).padStart(2, '0')}秒`
+}
+
+/**
+ * How old a transcript frame may be before the card stops drawing it. The PiP
+ * uses the same 1500 ms bound; a frame older than that is not "what the agent
+ * saw just now".
+ */
+export const INLINE_FRAME_STALE_MS = 1500
+
+/** `true` while a frame may still be drawn as the current picture. */
+export function frameWithinAge(
+  capturedAtMs: number,
+  now: number,
+  maxAgeMs: number = INLINE_FRAME_STALE_MS,
+): boolean {
+  if (!Number.isFinite(capturedAtMs) || !Number.isFinite(now)) return false
+  if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0) return false
+  return Math.abs(now - capturedAtMs) <= maxAgeMs
+}
+
+/** How long a turn has been going: live while open, final once it ends. */
+export function elapsedMs(block: TurnBlock, now: number): number | null {
+  if (block.startedAtMs === null) return null
+  const end = block.endedAtMs === null ? now : block.endedAtMs
+  return Math.max(0, end - block.startedAtMs)
+}
+
+/** The status as the card's caption reads it. */
+export function cardStatusLabel(status: CuCardStatus): string {
+  if (status === 'running') return '运行中'
+  return status === 'ok' ? '已完成' : '失败'
 }
 
 /** The cache key for one turn's card. */
@@ -156,6 +210,7 @@ export function groupTurns(rows: TurnRecord[]): TurnBlock[] {
         assistantText: [],
         tools: [],
         card: null,
+        status: 'running',
         startedAtMs: null,
         endedAtMs: null,
         durationMs: null,
@@ -198,6 +253,7 @@ export function groupTurns(rows: TurnRecord[]): TurnBlock[] {
       block.startedAtMs !== null && block.endedAtMs !== null
         ? Math.max(0, block.endedAtMs - block.startedAtMs)
         : null
+    block.status = block.running ? 'running' : cardStatusOf(rows, block.turn)
   }
   return blocks
 }
@@ -257,4 +313,13 @@ function numberField(source: Record<string, unknown> | null, key: string): numbe
 
 function truncate(value: string, limit: number): string {
   return value.length <= limit ? value : `${value.slice(0, limit)}…`
+}
+
+/** The first non-blank line of a code argument, without its indentation. */
+function firstLine(code: string): string | null {
+  for (const line of code.split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed !== '') return trimmed
+  }
+  return null
 }

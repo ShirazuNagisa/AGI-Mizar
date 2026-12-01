@@ -29,6 +29,11 @@ public struct CUAError: Error, CustomStringConvertible {
     public static func windowNotFound(_ app: String) -> CUAError {
         CUAError("WINDOW_NOT_FOUND", "应用 \(app) 当前没有可操作的窗口", hint: "先用 list_apps / get_app_state 确认窗口存在，或激活窗口")
     }
+    /// 键盘类动作（press_key / type_text / paste）要求目标应用在前台：窗口还在，但焦点不归它。
+    /// 与 Rust broker 的 `WINDOW_NOT_FRONT`（`crates/agi-computer-use/src/error.rs`）同名同义。
+    public static func windowNotFront(_ app: String) -> CUAError {
+        CUAError("WINDOW_NOT_FRONT", "\(app) 不在前台，键盘事件会打进别的应用", hint: "先用 cua_activate_window 激活目标窗口，或保持自动激活开启，确认后重试")
+    }
     public static func windowGone(_ window: String) -> CUAError {
         CUAError("WINDOW_GONE", "受控窗口已消失或不再可安全操作：\(window)", hint: "重新调用 get_app_state 获取新的 windowId / stateEpoch")
     }

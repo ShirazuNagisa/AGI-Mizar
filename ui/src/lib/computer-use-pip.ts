@@ -21,6 +21,8 @@ export const PIP_CHROME_ICON = 12
 export const PIP_CHROME_INSET = 6
 export const PIP_POINTER_H = 18
 export const PIP_BADGE = 16
+/** How long a finished call's ✓/× badge stays painted. */
+export const PIP_BADGE_MS = 1200
 export const PIP_MAX_CARDS = 4
 export const PIP_Z = 20
 export const PIP_DEFAULT_MARGIN = 16
@@ -50,7 +52,15 @@ export interface PipPreviewFrame {
 }
 
 /** Broker view for PiP polling: control snapshot plus optional preview frames. */
-export type PipSnapshot = HudSnapshot & { frames?: PipPreviewFrame[] }
+export type PipSnapshot = HudSnapshot & {
+  frames?: PipPreviewFrame[]
+  /**
+   * One still per action. Unlike the preview frames these carry the app's
+   * display name and the snapshot they belong to, so the card can label
+   * itself and the pointer can be tied to one snapshot.
+   */
+  stills?: HudThumbnail[]
+}
 
 type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>
 
@@ -315,6 +325,8 @@ export interface PipActivity {
   phase: PipActivityPhase
   appBundleId?: string | null
   windowId?: string | null
+  /** The broker snapshot this action belongs to, when it reports one. */
+  snapshotId?: string | null
   pointer?: { x: number; y: number } | null
 }
 
@@ -480,12 +492,82 @@ function previewFrameOf(frame: PipPreviewFrame, now: number): PipFrame | null {
   }
 }
 
+/** The newest still the broker kept for a window, or `null`. */
+export function pipStillFor(
+  snapshot: PipSnapshot | null,
+  sessionId: string,
+  windowId: string | null,
+): HudThumbnail | null {
+  if (snapshot === null) return null
+  let newest: HudThumbnail | null = null
+  for (const still of snapshot.stills ?? []) {
+    if (still.sessionId !== sessionId) continue
+    if (windowId !== null && still.windowId !== windowId) continue
+    if (newest === null || still.capturedAtUnixMs >= newest.capturedAtUnixMs) newest = still
+  }
+  return newest
+}
+
+/** The app's display name for a window, or `null` when no still carried one. */
+export function pipAppNameFor(
+  snapshot: PipSnapshot | null,
+  sessionId: string,
+  windowId: string | null,
+): string | null {
+  return emptyToNull(pipStillFor(snapshot, sessionId, windowId)?.appName ?? null)
+}
+
+/** window id → display name, taken from the stills the broker kept. */
+function appNamesFor(snapshot: PipSnapshot, sessionId: string): Map<string, string> {
+  const names = new Map<string, string>()
+  const sources = [...(snapshot.stills ?? []), ...(snapshot.thumbnails ?? [])].sort(
+    (left, right) => right.capturedAtUnixMs - left.capturedAtUnixMs,
+  )
+  for (const source of sources) {
+    if (source.sessionId !== sessionId) continue
+    const name = emptyToNull(source.appName)
+    if (name !== null && !names.has(source.windowId)) names.set(source.windowId, name)
+  }
+  return names
+}
+
+interface ScopedCard extends PipWindow {
+  capturedAtMs: number
+  windowId: string
+  snapshotId: string | null
+}
+
+interface ClaimedScope {
+  windowId: string | null
+  snapshotId: string | null
+}
+
+/**
+ * The one card an activity's pointer belongs on.
+ *
+ * The pointer is one normalized point per *activity*, not per window, so it is
+ * attached to the card of the snapshot the activity names; failing that, to the
+ * card of the window it names; failing that, to the front card. It is never
+ * copied onto every window.
+ */
+function pointerTarget(cards: ScopedCard[], claimed: ClaimedScope): ScopedCard | undefined {
+  if (claimed.snapshotId !== null) {
+    const bySnapshot = cards.find((card) => card.snapshotId === claimed.snapshotId)
+    if (bySnapshot !== undefined) return bySnapshot
+  }
+  if (claimed.windowId !== null) {
+    return cards.find((card) => card.windowId === claimed.windowId)
+  }
+  return cards[0]
+}
+
 /**
  * Cards for one session, or `null` when this snapshot has no activity for it.
  *
  * A stale or undecodable frame becomes an empty card. It never keeps another
  * window's pixels. Pointer coordinates are taken only from a field the
- * activity itself carries.
+ * activity itself carries, and only the card that activity names receives
+ * them.
  */
 export function toPipView(
   snapshot: PipSnapshot | null,
@@ -496,9 +578,9 @@ export function toPipView(
   const activity = pipActivityForSession(snapshot, sessionKey)
   if (activity === null) return null
   const sessionId = activity.identity.sessionId
-  const pointer = pointerOf(activity)
   const action = actionOf(activity.phase)
-  const cards: Array<PipWindow & { capturedAtMs: number }> = []
+  const names = appNamesFor(snapshot, sessionId)
+  const cards: ScopedCard[] = []
   if (Object.prototype.hasOwnProperty.call(snapshot, 'frames')) {
     const newest = new Map<string, PipPreviewFrame>()
     for (const preview of snapshot.frames ?? []) {
@@ -512,13 +594,16 @@ export function toPipView(
       const frame = previewFrameOf(preview, now)
       cards.push({
         key: `${preview.clientId}/${preview.sessionId}/${preview.windowId}`,
-        appName: null,
+        appName: names.get(preview.windowId) ?? null,
         windowTitle: null,
         frame,
-        pointer,
+        pointer: null,
         action,
         actionAtMs: now,
         capturedAtMs: preview.capturedAtUnixMs,
+        windowId: preview.windowId,
+        // Preview frames carry no snapshot id; the window is their identity.
+        snapshotId: null,
       })
     }
   } else {
@@ -537,10 +622,12 @@ export function toPipView(
         appName: emptyToNull(thumbnail.appName),
         windowTitle: emptyToNull(thumbnail.windowTitle ?? null),
         frame,
-        pointer,
+        pointer: null,
         action,
         actionAtMs: now,
         capturedAtMs: thumbnail.capturedAtUnixMs,
+        windowId: thumbnail.windowId,
+        snapshotId: emptyToNull(thumbnail.snapshotId),
       })
     }
   }
@@ -550,10 +637,12 @@ export function toPipView(
       appName: null,
       windowTitle: null,
       frame: null,
-      pointer,
+      pointer: null,
       action,
       actionAtMs: now,
       capturedAtMs: 0,
+      windowId: '',
+      snapshotId: null,
     })
   }
   cards.sort((left, right) => right.capturedAtMs - left.capturedAtMs)
@@ -561,14 +650,26 @@ export function toPipView(
   const front =
     wanted === null
       ? cards[0]
-      : cards.find((card) => card.key.endsWith(`/${wanted}`)) ?? cards[0]
+      : cards.find((card) => card.windowId === wanted) ?? cards[0]
   const frontKey = front?.key ?? null
   cards.sort((left, right) => {
     if (left.key === frontKey) return -1
     if (right.key === frontKey) return 1
     return right.capturedAtMs - left.capturedAtMs
   })
-  const windows = cards.slice(0, PIP_MAX_CARDS).map(({ capturedAtMs: _captured, ...card }) => card)
+  const pointer = pointerOf(activity)
+  if (pointer !== null) {
+    const claimed: ClaimedScope = {
+      windowId: wanted,
+      snapshotId: emptyToNull(activity.snapshotId ?? null),
+    }
+    const target = pointerTarget(cards, claimed)
+    if (target !== undefined) target.pointer = pointer
+  }
+  const windows = cards.slice(0, PIP_MAX_CARDS).map((card) => {
+    const { capturedAtMs: _captured, windowId: _window, snapshotId: _snapshot, ...window } = card
+    return window
+  })
   return {
     sessionKey,
     phase: snapshot.phase ?? 'unavailable',
@@ -577,6 +678,38 @@ export function toPipView(
     frontKey,
     updatedAtMs: now,
   }
+}
+
+/** `true` when any card already carries a settled ✓/× action. */
+export function pipViewSettled(view: PipView | null): boolean {
+  if (view === null) return false
+  return view.windows.some((card) => card.action === 'ok' || card.action === 'failed')
+}
+
+/**
+ * The view the fading layer keeps.
+ *
+ * The layer leaves the moment the call stops being live, so a naive hold would
+ * freeze the last `running` view and the ok/failed badge would never paint.
+ * The first snapshot naming a terminal phase replaces that view once; every
+ * later snapshot loses to the frozen view.
+ */
+export function pipLeavingView(
+  snapshot: PipSnapshot | null,
+  sessionKey: string,
+  frozen: PipView | null,
+  now: number = Date.now(),
+): PipView | null {
+  const next = toPipView(snapshot, sessionKey, now)
+  if (next === null) return frozen
+  if (frozen === null) return next
+  if (!pipViewSettled(frozen) && pipViewSettled(next)) return next
+  return frozen
+}
+
+/** How long the fade lasts; a settled badge gets its full 1200 ms first. */
+export function pipLeaveDuration(view: PipView | null): number {
+  return pipViewSettled(view) ? PIP_BADGE_MS + PIP_LEAVE_MS : PIP_LEAVE_MS
 }
 
 /** A double-click resets only when the second release barely moved. */

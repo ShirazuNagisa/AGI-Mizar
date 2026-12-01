@@ -1,11 +1,17 @@
 import Foundation
 import ApplicationServices
 
+/// frame 归一化到 4pt 网格：截图抖动/亚像素误差不该让节点「换了身份」，也不该算成变化。
+/// 4pt 与 `CUAService.validate` 的过期判定阈值保持一致。
+func gridKey(_ value: Double) -> Int { Int((value / 4).rounded()) }
+
 /// 树里一个节点：既保存给模型看的文本，也保存回去操作时需要的 AX 元素。
 public struct AXNodeSnapshot {
     public let index: Int
     public let role: String
     public let subrole: String?
+    /// 应用自己给的稳定标识（AXIdentifier）；有它时 diff 优先用它对齐节点。
+    public let identifier: String?
     public let title: String?
     public let value: String?
     public let isSecure: Bool
@@ -18,13 +24,15 @@ public struct AXNodeSnapshot {
     public let parentIndex: Int?
     public let element: AXElement
 
-    public init(index: Int, role: String, subrole: String? = nil, title: String? = nil, value: String? = nil,
+    public init(index: Int, role: String, subrole: String? = nil, identifier: String? = nil,
+                title: String? = nil, value: String? = nil,
                 isSecure: Bool = false,
                 frame: CUARect? = nil, actions: [String] = [], enabled: Bool? = nil, focused: Bool? = nil,
                 childCount: Int = 0, depth: Int = 0, parentIndex: Int? = nil, element: AXElement) {
         self.index = index
         self.role = role
         self.subrole = subrole
+        self.identifier = identifier
         self.title = title
         self.value = value
         self.isSecure = isSecure
@@ -38,14 +46,14 @@ public struct AXNodeSnapshot {
         self.element = element
     }
 
-    /// 用于 diff 的指纹（不含 index，index 每次重排）。
+    /// 用于 diff 的「内容指纹」（不含 index，也不含 frame）：
+    /// 列表插入一行时后面所有行的 frame 都会下移，但内容没变，不该算成变化。
     public var signature: String {
         var parts = [role]
         if let subrole { parts.append(subrole) }
         if let title { parts.append("t:" + title) }
         if let value { parts.append("v:" + value) }
         if isSecure { parts.append("secure") }
-        if let frame { parts.append("f:\(Int(frame.x)),\(Int(frame.y)),\(Int(frame.width)),\(Int(frame.height))") }
         if let enabled { parts.append("e:\(enabled)") }
         if !actions.isEmpty { parts.append("a:" + actions.joined(separator: "+")) }
         parts.append("c:\(childCount)")
@@ -138,38 +146,137 @@ public struct AXSnapshot {
         return out.joined(separator: "\n")
     }
 
-    /// 只输出变化的部分（新节点 / 指纹变化的节点及其子树）；上一帧为 nil 时输出全量。
+    /// 无变化时给模型看的固定一句话（照契约文案）。
+    public static func noChangeMessage(appName: String) -> String {
+        "There has been no change in the accessibility tree for \(appName)."
+    }
+
+    /// 节点身份 key（只用于 diff 对齐，不参与元素索引——索引每次快照重新分配）。
+    /// 优先级：AXIdentifier → (role,subrole,title) → 归一化 frame → (role,文本,深度路径)。
+    /// 有标题时不再把 frame 拼进 key：插入一行会让后面各行的 frame 平移，但身份没变。
+    /// 没有标题可用时（图标按钮这类）才用归一化到 4pt 的 frame 兜底，容忍亚像素抖动。
+    public func identityKey(for node: AXNodeSnapshot) -> String {
+        if let identifier = node.identifier?.trimmingCharacters(in: .whitespaces), !identifier.isEmpty {
+            return "id:\(identifier)"
+        }
+        let title = node.title ?? ""
+        if !title.isEmpty {
+            return "t:\(node.role)|\(node.subrole ?? "")|\(title)"
+        }
+        if let frame = node.frame, !frame.isEmpty {
+            let f = "\(gridKey(frame.x)),\(gridKey(frame.y)),\(gridKey(frame.width)),\(gridKey(frame.height))"
+            return "k:\(node.role)|\(node.subrole ?? "")|\(f)"
+        }
+        let text = node.value ?? ""
+        return "p:\(node.role)|\(AXNodeSnapshot.clip(text, 60))|\(depthPath(of: node))"
+    }
+
+    /// 从根到该节点的祖先角色链（不含自身），第三级 key 用它区分结构位置。
+    private func depthPath(of node: AXNodeSnapshot) -> String {
+        var parts: [String] = []
+        var cursor = node.parentIndex
+        var guardCount = 0
+        while let index = cursor, guardCount < 64, let parent = indexMap[index] {
+            parts.append(parent.role)
+            cursor = parent.parentIndex
+            guardCount += 1
+        }
+        return parts.reversed().joined(separator: ">")
+    }
+
+    /// 最长公共子序列：返回按新下标升序的 (旧下标, 新下标) 对。
+    public static func longestCommonSubsequence(_ a: [String], _ b: [String]) -> [(old: Int, new: Int)] {
+        guard !a.isEmpty, !b.isEmpty else { return [] }
+        // 3000×3000 的 DP 表约 36 MB；超大快照退回「同下标同 key」的保守对齐。
+        if a.count * b.count > 4_000_000 {
+            return (0..<min(a.count, b.count)).compactMap { i in a[i] == b[i] ? (i, i) : nil }
+        }
+        let width = b.count + 1
+        var table = [Int32](repeating: 0, count: (a.count + 1) * width)
+        for i in stride(from: a.count - 1, through: 0, by: -1) {
+            for j in stride(from: b.count - 1, through: 0, by: -1) {
+                table[i * width + j] = a[i] == b[j]
+                    ? table[(i + 1) * width + j + 1] + 1
+                    : max(table[(i + 1) * width + j], table[i * width + j + 1])
+            }
+        }
+        var pairs: [(old: Int, new: Int)] = []
+        var i = 0
+        var j = 0
+        while i < a.count, j < b.count {
+            if a[i] == b[j] {
+                pairs.append((i, j))
+                i += 1
+                j += 1
+            } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+        return pairs
+    }
+
+    /// 只输出变化的部分，按节点身份（LCS）对齐：`+` 新增 / `-` 删除 / `~` 同一节点内容变了。
+    /// 上一帧为 nil 时输出全量。
     public func diff(against previous: AXSnapshot?, maxDepth: Int = 30) -> (text: String, changed: Int) {
         guard let previous else { return (text(maxDepth: maxDepth), nodes.count) }
-        let previousByIndex = Dictionary(uniqueKeysWithValues: previous.nodes.map { ($0.index, $0) })
-        var parentOf: [Int: Int?] = [:]
-        for node in nodes { parentOf[node.index] = node.parentIndex }
 
-        var changed = Set<Int>()
-            for node in nodes {
-                if let old = previousByIndex[node.index], old.signature == node.signature { continue }
-                changed.insert(node.index)
+        let oldKeys = previous.nodes.map { previous.identityKey(for: $0) }
+        let newKeys = nodes.map { identityKey(for: $0) }
+        let matches = Self.longestCommonSubsequence(oldKeys, newKeys)
+
+        var lines: [String] = []
+        var changed = 0
+        var unchanged = 0
+
+        func indent(_ depth: Int) -> String { String(repeating: "  ", count: min(depth, 20)) }
+        func emitRemoved(_ node: AXNodeSnapshot) {
+            guard node.depth <= maxDepth else { return }
+            lines.append(indent(node.depth) + "- " + node.line())
+            changed += 1
+        }
+        func emitAdded(_ node: AXNodeSnapshot) {
+            guard node.depth <= maxDepth else { return }
+            lines.append(indent(node.depth) + "+ " + node.line())
+            changed += 1
+        }
+
+        var matchIndex = 0
+        var oldCursor = 0
+        for (newIndex, node) in nodes.enumerated() {
+            let match = matchIndex < matches.count && matches[matchIndex].new == newIndex ? matches[matchIndex] : nil
+            // 下一个匹配点之前的旧节点都是「被删掉的」；没有更多匹配时才一路扫到旧树末尾。
+            let oldBoundary = matchIndex < matches.count ? matches[matchIndex].old : previous.nodes.count
+            // 新树这个位置之前、没被 LCS 匹配上的旧节点 = 被删掉的。
+            while oldCursor < oldBoundary {
+                emitRemoved(previous.nodes[oldCursor])
+                oldCursor += 1
             }
-            guard !changed.isEmpty else { return ("（界面无变化）", 0) }
-
-            var emit = Set<Int>()
-            var lines: [String] = []
-            for node in nodes where node.depth <= maxDepth {
-                var chainChanged = false
-                var cursor = node.parentIndex
-                while let current = cursor {
-                    if changed.contains(current) { chainChanged = true; break }
-                    cursor = parentOf[current] ?? nil
+            if let match {
+                oldCursor = match.old + 1
+                matchIndex += 1
+                if previous.nodes[match.old].signature != node.signature {
+                    guard node.depth <= maxDepth else { continue }
+                    lines.append(indent(node.depth) + "~ " + node.line())
+                    changed += 1
+                } else {
+                    unchanged += 1
                 }
-                guard changed.contains(node.index) || chainChanged else { continue }
-                if emit.contains(node.index) { continue }
-                lines.append(String(repeating: "  ", count: min(node.depth, 20)) + node.line())
-                emit.insert(node.index)
+            } else {
+                emitAdded(node)
             }
-        let unchanged = max(0, nodes.count - emit.count)
+        }
+        // 新树末尾之后剩下的旧节点 = 被删掉的。
+        while oldCursor < previous.nodes.count {
+            emitRemoved(previous.nodes[oldCursor])
+            oldCursor += 1
+        }
+
+        guard changed > 0 else { return (Self.noChangeMessage(appName: appName), 0) }
         var text = lines.joined(separator: "\n")
         if unchanged > 0 { text += "\n…（另有 \(unchanged) 个节点未变化）" }
-        return (text, emit.count)
+        return (text, changed)
     }
 }
 
@@ -290,6 +397,8 @@ public struct AXTreeBuilder {
                 index: index,
                 role: el.role,
                 subrole: el.subrole,
+                // secure 元素不把标识写进快照：标识可能暗示字段用途，diff 改用 frame 兜底。
+                identifier: node.security.isSecure ? nil : el.identifier,
                 title: node.safeTitle,
                 value: node.safeValue,
                 isSecure: node.security.isSecure,
