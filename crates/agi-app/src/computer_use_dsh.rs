@@ -238,12 +238,15 @@ fn is_hard_denied_app(app_bundle_id: Option<&str>, own_bundle_id: &str) -> bool 
 /// 运行时不再产生 Confirm：开启开关后所有动作直接执行，确认责任移到指令契约。
 /// 变体保留是因为 NSAlert 路径仍在（未来若恢复"逐次确认"式功能会用到）。
 enum ApprovalRoute {
-    #[allow(dead_code)]
     /// Answer the broker with Allow without showing any window.
     AllowSilently,
     /// Answer the broker with Deny without showing any window.
     DenySilently,
     /// Show the ordinary native confirmation (window or floating alert).
+    ///
+    /// Unconstructed since the runtime popup was retired; kept for the future
+    /// "ask each time" route the NSAlert path is still wired for.
+    #[allow(dead_code)]
     Confirm,
 }
 
