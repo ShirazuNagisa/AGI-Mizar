@@ -221,7 +221,7 @@ public enum ToolRegistry {
 
             ToolDefinition(
                 name: "get_app_state",
-                description: "Start an app use session if needed, then get the state of the app's key window and return a screenshot and accessibility tree. This must be called once per assistant turn before interacting with the app.",
+                description: "Start an app use session if needed, then get the state of the app's key window and return a screenshot and accessibility tree. This must be called once per assistant turn before interacting with the app. A full tree of a busy page can be tens of thousands of tokens: when you already know what you are looking for, pass `query` to keep only matching nodes, or `maxNodes` (default 3000) / `maxDepth` (default 40) to bound it.",
                 inputSchema: schema([
                     "app": prop("string", "App name, full app path, or unambiguous bundle identifier"),
                     "query": prop("string", "Optional: only keep accessibility nodes matching this text"),
