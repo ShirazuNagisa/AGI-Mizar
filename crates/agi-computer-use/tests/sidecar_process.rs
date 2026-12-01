@@ -122,7 +122,7 @@ impl Default for FakeResponses<'_> {
             startup: "",
             capabilities: SIDECAR_CAPABILITIES,
             initialize: r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"cua-kernel"},"_meta":__SIDECAR_META__}}\n' "$id""#,
-            tools: r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"list_apps"},{"name":"get_app_state"},{"name":"click"},{"name":"perform_secondary_action"},{"name":"set_value"},{"name":"select_text"},{"name":"scroll"},{"name":"drag"},{"name":"press_key"},{"name":"type_text"},{"name":"paste"},{"name":"cua_stop"},{"name":"cua_extension"}]}}\n' "$id""#,
+            tools: r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"list_apps"},{"name":"get_app_state"},{"name":"click"},{"name":"perform_secondary_action"},{"name":"set_value"},{"name":"select_text"},{"name":"scroll"},{"name":"drag"},{"name":"press_key"},{"name":"type_text"},{"name":"paste"},{"name":"start_audio_recording"},{"name":"stop_audio_recording"},{"name":"cua_stop"},{"name":"cua_extension"}]}}\n' "$id""#,
             after_tools: "",
             call: r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}],"structuredContent":{"app":{"bundleId":"com.apple.Notes"},"window":{"id":42},"stateEpoch":1,"snapshotId":"snap-1"}}}\n' "$id""#,
             stop: r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[],"structuredContent":{"stopped":true}}}\n' "$id""#,

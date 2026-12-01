@@ -209,10 +209,35 @@ export function nodeReplBootstrap() {
   }
 
   function emitAudio(input) {
-    if (typeof input !== "string" || !/^data:/i.test(input)) {
-      throw makeError("INVALID_ARGUMENT", "emitAudio expects an audio data URL");
+    // 与 emitImage 一致：接受 data URL、file:// 路径、{ bytes, mimeType } 与字节数组。
+    // 内核的音频接口只回 fileUrl，所以 file:// 必须由宿主读盘转成 data URL。
+    if (typeof input === "string") {
+      if (/^data:/i.test(input)) {
+        hostEmitAudio(input);
+        return;
+      }
+      if (/^file:\/\//i.test(input)) {
+        // 宿主把文件读成 { ok, dataUrl }；内核只回 fileUrl，这一步是必需的。
+        let parsed;
+        try {
+          parsed = JSON.parse(hostReadFile(input));
+        } catch (_err) {
+          throw makeError("INVALID_ARGUMENT", "emitAudio could not read " + input);
+        }
+        if (!parsed || parsed.ok !== true || typeof parsed.dataUrl !== "string") {
+          throw errorFrom(parsed && parsed.error, "INVALID_ARGUMENT", "emitAudio could not read " + input);
+        }
+        hostEmitAudio(parsed.dataUrl);
+        return;
+      }
+      throw makeError("INVALID_ARGUMENT", "emitAudio expects a data URL or a file:// path");
     }
-    hostEmitAudio(input);
+    if (input && typeof input === "object" && input.bytes) {
+      const mimeType = typeof input.mimeType === "string" && input.mimeType ? input.mimeType : "audio/wav";
+      hostEmitAudio("data:" + mimeType + ";base64," + toBase64(input.bytes));
+      return;
+    }
+    throw makeError("INVALID_ARGUMENT", "emitAudio expects an audio data URL");
   }
 
   function write(value) {

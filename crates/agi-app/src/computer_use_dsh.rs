@@ -255,12 +255,15 @@ enum ApprovalRoute {
 /// 4. an explicit `always` entry allows;
 /// 5. `ask_each_call` confirms;
 /// 6. otherwise the first call of this `(session, application)` pair confirms,
-///    and later calls resume the granted approval.
+///    and later calls resume the granted approval;
+/// 7. `start_audio_recording` short-circuits rules 3-6 and always confirms:
+///    audio capture is a separate consent that no app grant may skip.
 ///
 /// A request that names no application cannot be authorized per app, so it is
 /// allowed once the console is attended; every tool that reaches this task
 /// normally carries a bundle id.
 fn approval_route(
+    tool_name: &str,
     ask_each_call: bool,
     console_unlocked: bool,
     app_bundle_id: Option<&str>,
@@ -273,6 +276,12 @@ fn approval_route(
     }
     if is_hard_denied_app(app_bundle_id, own_bundle_id) {
         return ApprovalRoute::DenySilently;
+    }
+    // Audio recording has its own consent, matching Codex: no per-app `always`
+    // entry and no session grant can pre-authorize a microphone/system-audio
+    // capture. Stopping is exempt at the tool gate and never reaches here.
+    if tool_name == agi_computer_use::tools::TOOL_START_AUDIO_RECORDING {
+        return ApprovalRoute::Confirm;
     }
     let Some(bundle_id) = app_bundle_id else {
         return ApprovalRoute::AllowSilently;
@@ -1248,10 +1257,18 @@ fn spawn_approval_task(
                                 &allowed_enrollment_id,
                             )
                         });
-                    let message = takeover_target
-                        .as_ref()
-                        .map(|target| scoped_approval_message(&before_approval, target))
-                        .unwrap_or_else(|| approval_message(&before_approval));
+                    let message = if before_approval.tool
+                        == agi_computer_use::tools::TOOL_START_AUDIO_RECORDING
+                    {
+                        // Audio has no target app, so the ordinary "which app /
+                        // window" wording would be both wrong and alarming.
+                        "允许 Computer Use 录制电脑音频？".to_string()
+                    } else {
+                        takeover_target
+                            .as_ref()
+                            .map(|target| scoped_approval_message(&before_approval, target))
+                            .unwrap_or_else(|| approval_message(&before_approval))
+                    };
                     // Both switches and the per-app map are read here, per
                     // call: a change takes effect on the next request without
                     // restarting.
@@ -1267,6 +1284,7 @@ fn spawn_approval_task(
                     let console_unlocked =
                         crate::computer_use_confirmation::local_console_unlocked(&app).await;
                     let route = approval_route(
+                        &before_approval.tool,
                         ask_each_call,
                         console_unlocked,
                         before_approval.app_bundle_id.as_deref(),
@@ -1840,6 +1858,7 @@ mod tests {
         session_already_approved: bool,
     ) -> ApprovalRoute {
         approval_route(
+            "click",
             ask_each_call,
             console_unlocked,
             app_bundle_id,
@@ -2051,6 +2070,32 @@ mod tests {
             route(false, true, Some(APP), &approvals(&[]), true),
             ApprovalRoute::AllowSilently,
             "second use of the same app resumes",
+        );
+    }
+
+    /// (7) Audio recording is its own consent: `always`, an existing session
+    /// grant and even a `never` entry for some app cannot release it silently.
+    #[test]
+    fn audio_recording_always_confirms_on_an_attended_console() {
+        let audio = agi_computer_use::tools::TOOL_START_AUDIO_RECORDING;
+        let always = approvals(&[(APP, "always")]);
+        let never = approvals(&[(APP, "never")]);
+        assert_eq!(
+            approval_route(audio, false, true, Some(APP), &always, OWN_BUNDLE, true),
+            ApprovalRoute::Confirm,
+        );
+        assert_eq!(
+            approval_route(audio, true, true, None, &never, OWN_BUNDLE, true),
+            ApprovalRoute::Confirm,
+        );
+        assert_eq!(
+            approval_route(audio, false, true, None, &approvals(&[]), OWN_BUNDLE, false),
+            ApprovalRoute::Confirm,
+        );
+        // The shared local-presence gate still applies.
+        assert_eq!(
+            approval_route(audio, false, false, None, &approvals(&[]), OWN_BUNDLE, true),
+            ApprovalRoute::DenySilently,
         );
     }
 

@@ -568,7 +568,7 @@ mod unix_bridge {
     enum JsItem {
         Text(String),
         Image { data: String, mime_type: String },
-        Audio { mime_type: String, bytes: usize },
+        Audio { data: String, mime_type: String },
     }
 
     impl JsOutput {
@@ -589,9 +589,16 @@ mod unix_bridge {
                 return;
             };
             if kind == "audio" {
+                // 文件读出来的 WAV 常被嗅探成 octet-stream；音频一律按 audio/wav 交付，
+                // 否则宿主与模型侧都不知道该怎么放。
+                let audio_type = if media_type.starts_with("audio/") {
+                    media_type.to_string()
+                } else {
+                    "audio/wav".to_string()
+                };
                 self.items.push(JsItem::Audio {
-                    mime_type: media_type,
-                    bytes: data.len(),
+                    data: data.to_string(),
+                    mime_type: audio_type,
                 });
             } else {
                 self.items.push(JsItem::Image {
@@ -1041,11 +1048,10 @@ mod unix_bridge {
                     "data": data,
                     "mimeType": mime_type,
                 })),
-                JsItem::Audio { mime_type, bytes } => content.push(json!({
-                    "type": "text",
-                    "text": format!(
-                        "[audio omitted: {mime_type}, {bytes} base64 characters; MCP content has no audio item]"
-                    ),
+                JsItem::Audio { data, mime_type } => content.push(json!({
+                    "type": "audio",
+                    "data": data,
+                    "mimeType": mime_type,
                 })),
             }
         }

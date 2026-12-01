@@ -88,9 +88,19 @@ public final class CUAService {
     public var autoActivateKeyboardTarget: Bool
     public var log: (String) -> Void
 
+    /// 音频落盘目录（`~/Library/Caches/agi-mizar/cu/audio`），与截图同族。
+    public let audioDirectory: String
+    /// 音频采集通道工厂：默认系统声音优先、麦克风回退；测试注入假实现。
+    public let audioCaptureFactory: CUAAudioCaptureFactory
+
     private var sessions: [String: AppSession] = [:]
     private let lock = NSLock()
     private let previewSession = CUAPreviewSession()
+    private let audioLock = NSLock()
+    private let audioQueue = DispatchQueue(label: "me.shirazu.agimizar.cua.audio-timer")
+    private var audioSession: AudioRecordingSession?
+    /// 自动停止（到达 maxDuration）后保留一次结果：之后补发的 stop 仍返回已录内容。
+    private var lastAutoStoppedAudio: CUAAudioResult?
 
     public init(policy: CUAPolicy = .default,
                 approval: CUAApprovalProvider = AllowAllApproval(),
@@ -104,6 +114,8 @@ public final class CUAService {
                 activator: CUAApplicationActivating = CUAWindowActivator(),
                 frontmostProbe: CUAFrontmostProbing = CUAAXFrontmostProbe(),
                 autoActivateKeyboardTarget: Bool = true,
+                audioDirectory: String = CUAService.defaultAudioDirectory(),
+                audioCaptureFactory: @escaping CUAAudioCaptureFactory = CUAAudioCaptures.startBestAvailable,
                 log: @escaping (String) -> Void = { _ in }) {
         var effectivePolicy = policy
         if brokerMode {
@@ -120,6 +132,8 @@ public final class CUAService {
         self.activator = activator
         self.frontmostProbe = frontmostProbe
         self.autoActivateKeyboardTarget = autoActivateKeyboardTarget
+        self.audioDirectory = audioDirectory
+        self.audioCaptureFactory = audioCaptureFactory
         self.log = log
         if installCancelSignal {
             self.cancellation.installSignalHandler()
@@ -791,6 +805,118 @@ public final class CUAService {
             windowNumber: number,
             frameHint: frame,
             checkpoint: { try self.checkpoint("screenshot") }
+        )
+    }
+
+    // MARK: - 音频录制
+
+    /// `~/Library/Caches/agi-mizar/cu/audio`。`cua-mcp` 以 App 身份运行时
+    /// 由 `FileManager` 解析当前用户的 Caches 目录，测试可覆写。
+    public static func defaultAudioDirectory() -> String {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return base
+            .appendingPathComponent("agi-mizar", isDirectory: true)
+            .appendingPathComponent("cu", isDirectory: true)
+            .appendingPathComponent("audio", isDirectory: true)
+            .path
+    }
+
+    public static let defaultAudioMaxDurationMs = 60_000
+    public static let maximumAudioDurationMs = 300_000
+
+    private struct AudioRecordingSession {
+        let capture: CUAAudioCapture
+        let fileURL: URL
+        let maxDurationMs: Int
+        let timer: DispatchSourceTimer
+    }
+
+    /// 开始录制。重复 start、非法时长都抛 `INVALID_ARGUMENT`。
+    @discardableResult
+    public func startAudioRecording(maxDurationMs: Int? = nil) throws -> (maxDurationMs: Int, source: CUAAudioSource) {
+        let duration = maxDurationMs ?? Self.defaultAudioMaxDurationMs
+        guard duration > 0, duration <= Self.maximumAudioDurationMs else {
+            throw CUAError.invalidArgument(
+                "maxDurationMs 必须在 1...\(Self.maximumAudioDurationMs) 之间（收到 \(duration)）"
+            )
+        }
+
+        audioLock.lock()
+        defer { audioLock.unlock() }
+        guard audioSession == nil else {
+            throw CUAError.invalidArgument("音频录制已在进行中，先调用 stop_audio_recording")
+        }
+        // 新的 start 作废上一轮自动停止留下的一次性结果。
+        lastAutoStoppedAudio = nil
+
+        let directory = URL(fileURLWithPath: audioDirectory, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            throw CUAError.internalError("无法创建音频目录：\(error.localizedDescription)")
+        }
+        let fileURL = directory.appendingPathComponent("\(UUID().uuidString).wav")
+        let capture = try audioCaptureFactory(fileURL)
+        try capture.start(fileURL: fileURL)
+
+        let timer = DispatchSource.makeTimerSource(queue: audioQueue)
+        timer.schedule(deadline: .now() + .milliseconds(duration))
+        timer.setEventHandler { [weak self] in
+            self?.finishAudioRecording(automatically: true)
+        }
+        timer.resume()
+        audioSession = AudioRecordingSession(
+            capture: capture,
+            fileURL: fileURL,
+            maxDurationMs: duration,
+            timer: timer
+        )
+        log("audio recording started source=\(capture.source.rawValue) maxDurationMs=\(duration)")
+        return (duration, capture.source)
+    }
+
+    /// 停止录制并返回落盘结果。若已因 maxDuration 自动停止，仍返回那次结果；
+    /// 从未开始或已显式 stop 过则抛 `INVALID_ARGUMENT`。
+    public func stopAudioRecording() throws -> CUAAudioResult {
+        audioLock.lock()
+        defer { audioLock.unlock() }
+        if let session = audioSession {
+            let result = finishAudioLocked(session)
+            lastAutoStoppedAudio = nil
+            log("audio recording stopped source=\(result.source.rawValue) durationMs=\(result.durationMs)")
+            return result
+        }
+        if let result = lastAutoStoppedAudio {
+            lastAutoStoppedAudio = nil
+            log("audio recording auto-stopped result returned durationMs=\(result.durationMs)")
+            return result
+        }
+        throw CUAError.invalidArgument("当前没有进行中的音频录制")
+    }
+
+    private func finishAudioRecording(automatically: Bool) {
+        audioLock.lock()
+        defer { audioLock.unlock() }
+        guard let session = audioSession else { return }
+        let result = finishAudioLocked(session)
+        if automatically {
+            lastAutoStoppedAudio = result
+            log("audio recording auto-stopped source=\(result.source.rawValue) durationMs=\(result.durationMs)")
+        }
+    }
+
+    /// 调用方必须持有 `audioLock`。
+    private func finishAudioLocked(_ session: AudioRecordingSession) -> CUAAudioResult {
+        session.timer.cancel()
+        audioSession = nil
+        let summary = session.capture.stop()
+        return CUAAudioResult(
+            fileURL: session.fileURL,
+            durationMs: summary.durationMs,
+            sampleRate: summary.sampleRate,
+            channels: summary.channels,
+            source: session.capture.source
         )
     }
 

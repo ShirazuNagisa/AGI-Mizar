@@ -86,6 +86,9 @@ const ACTION_TOOLS = [
   { name: "press_key", requiresApproval: true },
   { name: "type_text", requiresApproval: true },
   { name: "paste", requiresApproval: true },
+  { name: "start_audio_recording", requiresApproval: true },
+  // Stopping an active capture must never queue behind an approval dialog.
+  { name: "stop_audio_recording", requiresApproval: false },
 ];
 
 /** Stable Agent-facing String error codes (contract §7). */

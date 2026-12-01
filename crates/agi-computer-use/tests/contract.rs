@@ -4,7 +4,7 @@ use serde_json::Value;
 // Intentional contract changes must update this literal together with the
 // regenerated artifacts: `node scripts/generate-cua-contract.mjs --write`.
 const EXPECTED_FINGERPRINT: &str =
-    "sha256:e45b763e6d9c30cb5c6075a0fa24a3a91660d6bbd4dbc198220deb13e0d2f5b1";
+    "sha256:e69c528d473221d9683a80c6614bda4163e3dd5e9240b9099afd4e1d399d60c6";
 
 #[test]
 fn fingerprint_is_exact_and_schema_has_no_version() {
@@ -92,12 +92,33 @@ fn tool_order_and_snapshot_kinds_match_the_contract() {
             "press_key",
             "type_text",
             "paste",
+            "start_audio_recording",
+            "stop_audio_recording",
         ]
     );
     assert_eq!(
         contract::TAGGED_SNAPSHOT_KINDS,
         &["appState", "frame", "brokerSnapshot"]
     );
+}
+
+#[test]
+fn audio_action_tools_are_advertised_with_the_expected_approval_flags() {
+    assert!(contract::ACTION_TOOL_NAMES.contains(&"start_audio_recording"));
+    assert!(contract::ACTION_TOOL_NAMES.contains(&"stop_audio_recording"));
+
+    let source: Value = serde_json::from_str(include_str!("../cua-contract.json")).unwrap();
+    let actions = source["schema"]["actionTools"].as_array().unwrap();
+    let start = actions
+        .iter()
+        .find(|tool| tool["name"] == "start_audio_recording")
+        .expect("start_audio_recording is in the action table");
+    assert_eq!(start["requiresApproval"], true);
+    let stop = actions
+        .iter()
+        .find(|tool| tool["name"] == "stop_audio_recording")
+        .expect("stop_audio_recording is in the action table");
+    assert_eq!(stop["requiresApproval"], false);
 }
 
 #[test]

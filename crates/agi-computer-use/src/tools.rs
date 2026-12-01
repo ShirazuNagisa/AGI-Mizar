@@ -26,6 +26,10 @@ pub const TOOL_DRAG: &str = "drag";
 pub const TOOL_PRESS_KEY: &str = "press_key";
 pub const TOOL_TYPE_TEXT: &str = "type_text";
 pub const TOOL_PASTE: &str = "paste";
+/// Audio capture uses its own approval; it is an internal action so the Agent
+/// reaches it through `cua.startAudioRecording` / `cua.stopAudioRecording`.
+pub const TOOL_START_AUDIO_RECORDING: &str = "start_audio_recording";
+pub const TOOL_STOP_AUDIO_RECORDING: &str = "stop_audio_recording";
 
 /// The three tools the model sees (contract §1).
 pub const MODEL_TOOL_NAMES: [&str; 3] = [TOOL_JS, TOOL_JS_RESET, TOOL_TURN_ENDED];
@@ -35,8 +39,8 @@ pub const MODEL_TOOL_NAMES: [&str; 3] = [TOOL_JS, TOOL_JS_RESET, TOOL_TURN_ENDED
 /// Agent tools" always gets the model-visible surface, never the action table.
 pub const AGENT_TOOL_NAMES: [&str; 3] = MODEL_TOOL_NAMES;
 
-/// The eleven internal action tools the broker still routes by name.
-pub const ACTION_TOOL_NAMES: [&str; 11] = [
+/// The thirteen internal action tools the broker still routes by name.
+pub const ACTION_TOOL_NAMES: [&str; 13] = [
     TOOL_LIST_APPS,
     TOOL_GET_APP_STATE,
     TOOL_CLICK,
@@ -48,6 +52,8 @@ pub const ACTION_TOOL_NAMES: [&str; 11] = [
     TOOL_PRESS_KEY,
     TOOL_TYPE_TEXT,
     TOOL_PASTE,
+    TOOL_START_AUDIO_RECORDING,
+    TOOL_STOP_AUDIO_RECORDING,
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,7 +65,7 @@ pub struct ToolDefinition {
 }
 
 /// True for every tool name this crate accepts from a bridge: the three
-/// model-visible tools plus the eleven internal action tools the broker routes.
+/// model-visible tools plus the thirteen internal action tools the broker routes.
 ///
 /// `broker.rs` uses this as its routability gate, so it must cover both sets —
 /// a nested `cua.click()` arrives at the broker as `tool: "click"`. Use
@@ -85,7 +91,10 @@ pub fn tool_requires_approval(name: &str) -> bool {
     if is_model_tool(name) {
         return false;
     }
-    name != TOOL_LIST_APPS
+    // Stopping a recording must always be possible: asking again here can
+    // strand an active capture behind a dialog (or a locked console). Only
+    // starting one is gated.
+    !matches!(name, TOOL_LIST_APPS | TOOL_STOP_AUDIO_RECORDING)
 }
 
 /// Production adapters opt into this only after they can deliver an
@@ -186,6 +195,8 @@ pub fn normalize_tool_arguments(tool: &str, agent: &Value) -> Result<Value, CuaE
         TOOL_PRESS_KEY => normalize_press_key(&mut args)?,
         TOOL_TYPE_TEXT => normalize_type_text(&mut args)?,
         TOOL_PASTE => normalize_paste(&mut args)?,
+        TOOL_START_AUDIO_RECORDING => normalize_start_audio_recording(&mut args)?,
+        TOOL_STOP_AUDIO_RECORDING => Value::Object(Map::new()),
         _ => unreachable!("is_action_tool checked above"),
     };
 
@@ -212,6 +223,10 @@ fn action_description(name: &str) -> &'static str {
         TOOL_PRESS_KEY => "Press a parsed key or key combination.",
         TOOL_TYPE_TEXT => "Type text into the current input target.",
         TOOL_PASTE => "Paste text, Markdown, or HTML through the controlled clipboard.",
+        TOOL_START_AUDIO_RECORDING => {
+            "Start recording computer audio (system audio first, default microphone fallback)."
+        }
+        TOOL_STOP_AUDIO_RECORDING => "Stop the audio recording and return the written WAV file.",
         _ => "Unknown internal action tool.",
     }
 }
@@ -383,6 +398,19 @@ fn action_input_schema(name: &str) -> Value {
                 "text",
             ],
         ),
+        TOOL_START_AUDIO_RECORDING => object_schema(
+            json!({
+                "maxDurationMs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 300000,
+                    "default": 60000,
+                    "description": "Maximum recording duration in milliseconds."
+                }
+            }),
+            &[],
+        ),
+        TOOL_STOP_AUDIO_RECORDING => object_schema(json!({}), &[]),
         TOOL_PASTE => object_schema(
             json!({
                 "appBundleId": bundle_id_schema(),
@@ -818,6 +846,17 @@ fn normalize_type_text(args: &mut Args) -> Result<Value, CuaError> {
     Ok(Value::Object(out))
 }
 
+fn normalize_start_audio_recording(args: &mut Args) -> Result<Value, CuaError> {
+    let mut out = Map::new();
+    if let Some(max_duration_ms) = args.optional_u64("maxDurationMs")? {
+        if !(1..=300_000).contains(&max_duration_ms) {
+            return Err(protocol("maxDurationMs must be in 1...300000"));
+        }
+        out.insert("max_duration_ms".to_string(), json!(max_duration_ms));
+    }
+    Ok(Value::Object(out))
+}
+
 fn normalize_paste(args: &mut Args) -> Result<Value, CuaError> {
     let mut out = take_bound(args)?;
     let text = args.required_string("text")?;
@@ -893,7 +932,7 @@ mod tests {
         let tools = action_tools();
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(names, ACTION_TOOL_NAMES.to_vec());
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 13);
         for name in ACTION_TOOL_NAMES {
             let tool = action_tool(name).unwrap_or_else(|| panic!("missing action tool {name}"));
             assert_eq!(tool.name, name);
@@ -912,9 +951,12 @@ mod tests {
             assert!(!tool_requires_approval(name), "{name} must not ask");
         }
         assert!(!tool_requires_approval(TOOL_LIST_APPS));
+        assert!(tool_requires_approval(TOOL_START_AUDIO_RECORDING));
+        // Stopping must never wait for a fresh approval.
+        assert!(!tool_requires_approval(TOOL_STOP_AUDIO_RECORDING));
         for name in ACTION_TOOL_NAMES
             .iter()
-            .filter(|name| **name != TOOL_LIST_APPS)
+            .filter(|name| !matches!(**name, TOOL_LIST_APPS | TOOL_STOP_AUDIO_RECORDING))
         {
             assert!(tool_requires_approval(name), "{name} must ask");
         }
@@ -927,10 +969,12 @@ mod tests {
 
     #[test]
     fn schemas_mark_exact_bound_context_required() {
-        for tool in action_tools()
-            .into_iter()
-            .filter(|tool| tool.name != TOOL_LIST_APPS)
-        {
+        for tool in action_tools().into_iter().filter(|tool| {
+            !matches!(
+                tool.name.as_str(),
+                TOOL_LIST_APPS | TOOL_START_AUDIO_RECORDING | TOOL_STOP_AUDIO_RECORDING
+            )
+        }) {
             let required = tool.input_schema["required"].as_array().unwrap();
             assert!(required.iter().any(|v| v == "appBundleId"));
             assert!(required.iter().any(|v| v == "windowId"));
@@ -1113,6 +1157,40 @@ mod tests {
         assert_eq!(scroll["element_index"], "8");
         assert_eq!(scroll["direction"], "down");
         assert_eq!(scroll["pages"], 1.0);
+    }
+
+    #[test]
+    fn audio_tools_are_in_the_action_table_and_map_to_swift_names() {
+        for name in [TOOL_START_AUDIO_RECORDING, TOOL_STOP_AUDIO_RECORDING] {
+            assert!(ACTION_TOOL_NAMES.contains(&name));
+            assert!(is_action_tool(name));
+            assert!(action_tool(name).is_some());
+        }
+
+        let start = normalize_tool_arguments(
+            TOOL_START_AUDIO_RECORDING,
+            &json!({ "maxDurationMs": 60000 }),
+        )
+        .unwrap();
+        assert_eq!(start["max_duration_ms"], 60000);
+
+        let defaulted = normalize_tool_arguments(TOOL_START_AUDIO_RECORDING, &json!({})).unwrap();
+        assert_eq!(defaulted, json!({}));
+
+        let out_of_range = normalize_tool_arguments(
+            TOOL_START_AUDIO_RECORDING,
+            &json!({ "maxDurationMs": 300001 }),
+        )
+        .unwrap_err();
+        assert_eq!(out_of_range.code, CuaErrorCode::ProtocolMismatch);
+
+        let unknown =
+            normalize_tool_arguments(TOOL_START_AUDIO_RECORDING, &json!({ "maxDuration": 1000 }))
+                .unwrap_err();
+        assert!(unknown.message.contains("unknown field"));
+
+        let stop = normalize_tool_arguments(TOOL_STOP_AUDIO_RECORDING, &json!({})).unwrap();
+        assert_eq!(stop, json!({}));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::fmt;
 
 pub const PROTOCOL_FINGERPRINT: &str =
-    "sha256:e45b763e6d9c30cb5c6075a0fa24a3a91660d6bbd4dbc198220deb13e0d2f5b1";
+    "sha256:e69c528d473221d9683a80c6614bda4163e3dd5e9240b9099afd4e1d399d60c6";
 pub const BRIDGE_CAPABILITIES: &[&str] = &["cancel", "original-result"];
 pub const SIDECAR_CAPABILITIES: &[&str] = &["approved-window-binding", "stdio-mcp"];
 /// Model-visible tool names (code mode, contract §1). Order is the contract order.
@@ -21,6 +21,8 @@ pub const ACTION_TOOL_NAMES: &[&str] = &[
     "press_key",
     "type_text",
     "paste",
+    "start_audio_recording",
+    "stop_audio_recording",
 ];
 pub const ERROR_CODES: &[&str] = &[
     "STATE_REQUIRED",

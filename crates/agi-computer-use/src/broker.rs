@@ -1378,7 +1378,7 @@ impl BrokerActor {
         // evidence just validated for this exact screenshot, read before the
         // call consumes that evidence below.
         let pointer = coordinate_pointer(tool, agent_arguments, self.snapshot_evidence.get(&owner));
-        if tool != crate::tools::TOOL_LIST_APPS {
+        if !is_target_free_tool(tool) {
             if let Err(error) = self.sidecar.validate_target(&target) {
                 return BridgeResponse::err(request_id, error);
             }
@@ -1398,7 +1398,7 @@ impl BrokerActor {
         }
 
         let epoch_before_call = self.runtime.state_epoch();
-        if tool != crate::tools::TOOL_LIST_APPS && tool != crate::tools::TOOL_GET_APP_STATE {
+        if !is_target_free_tool(tool) && tool != crate::tools::TOOL_GET_APP_STATE {
             self.runtime.acquire_input_lease(owner.clone());
             self.sync_lifecycle();
         }
@@ -2450,13 +2450,22 @@ fn run_actor(mut actor: BrokerActor, mut rx: mpsc::Receiver<RuntimeMessage>) {
     }
 }
 
+/// Tools that do not address a window: they carry no app/window target and must
+/// not consume the session snapshot. Audio capture is machine-wide, like the app
+/// inventory.
+fn is_target_free_tool(tool: &str) -> bool {
+    tool == crate::tools::TOOL_LIST_APPS
+        || tool == crate::tools::TOOL_START_AUDIO_RECORDING
+        || tool == crate::tools::TOOL_STOP_AUDIO_RECORDING
+}
+
 fn approval_target(
     tool: &str,
     arguments: &Value,
     current_state_epoch: u64,
     current_snapshot_id: Option<&str>,
 ) -> Result<ActionTarget, CuaError> {
-    if tool == crate::tools::TOOL_LIST_APPS {
+    if is_target_free_tool(tool) {
         return Ok(ActionTarget {
             app_bundle_id: String::new(),
             window_id: String::new(),

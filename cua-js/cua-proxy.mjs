@@ -40,6 +40,10 @@ nodeRepl.createElicitation({message, meta}) -> {action:"accept"|"decline"|"cance
 nodeRepl.requestMeta  // 只读 {sessionId, turnId, callId}
 nodeRepl.cwd / nodeRepl.homeDir / nodeRepl.tmpDir
 
+## 音频
+cua.startAudioRecording({ maxDurationMs? })  // 默认 60000，上限 300000
+cua.stopAudioRecording()                     // {present,fileUrl,durationMs,sampleRate,channels,source}
+
 ## 错误码
 PERMISSION_DENIED, APP_NOT_FOUND, WINDOW_NOT_FOUND, STATE_REQUIRED, STALE_ELEMENT,
 ELEMENT_NOT_FOUND, ACTION_UNSUPPORTED, INVALID_ARGUMENT, CAPTURE_FAILED,
@@ -53,7 +57,7 @@ APPROVAL_DENIED, SIDECAR_UNAVAILABLE
 export const ACTION_HINT =
   "Action completed. Call get_app_state to fetch the updated UI state.";
 
-/** 契约 §3 的 12 个方法（11 个 broker 内部工具 + rewriteDocumentation）。 */
+/** 契约 §3 的方法（13 个 broker 内部工具 + rewriteDocumentation）。 */
 export const CUA_METHODS = Object.freeze([
   "listApps",
   "getState",
@@ -66,6 +70,8 @@ export const CUA_METHODS = Object.freeze([
   "pressKey",
   "typeText",
   "paste",
+  "startAudioRecording",
+  "stopAudioRecording",
   "rewriteDocumentation",
 ]);
 
