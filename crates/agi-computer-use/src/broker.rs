@@ -1195,11 +1195,21 @@ impl BrokerActor {
                 if self.runtime.state() == ControlState::Running
                     && self.runtime.control_owner() != Some(&owner)
                 {
-                    let _ = responder.send(BridgeResponse::err(
-                        request_id,
-                        CuaError::busy("another client/session owns control"),
-                    ));
-                    return;
+                    // Control used to stay with the owner for its whole bridge
+                    // lifetime, so a second Session (a delegated agent, another
+                    // conversation) was locked out for minutes after one call.
+                    // It is a per-call lock: hand it over once the owner has no
+                    // call in flight and nothing waiting for approval.
+                    let owner_is_idle = self.pending.is_empty() && !self.shared.has_active_call();
+                    if owner_is_idle {
+                        self.runtime.take_control(owner.clone());
+                    } else {
+                        let _ = responder.send(BridgeResponse::err(
+                            request_id,
+                            CuaError::busy("another client/session owns control"),
+                        ));
+                        return;
+                    }
                 }
                 let response = self.execute_tool(
                     request_id.clone(),
