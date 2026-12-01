@@ -6,6 +6,7 @@
  */
 import { shellAvailable } from '../shell'
 import { desktopPlatform } from '../platform'
+import type { ComputerUseAppApprovalLevel } from './computer-use-app-approvals'
 
 export interface ComputerUseDshStatus {
   available: boolean
@@ -213,6 +214,68 @@ export function computerUseAskEachCallGet(): Promise<ComputerUseAskEachCall> {
  */
 export function computerUseAskEachCallSet(enabled: boolean): Promise<ComputerUseAskEachCall> {
   return call<ComputerUseAskEachCall>('computer_use_ask_each_call_set', { enabled })
+}
+
+/**
+ * The stored per-app approvals, `tools.computerUseAppApprovals` as a bundle id
+ * → level map. The host answers with the map so the page never reconstructs it
+ * from a write it did not see.
+ */
+export interface ComputerUseAppApprovalsView {
+  approvals: Record<string, ComputerUseAppApprovalLevel>
+}
+
+/** Read every stored per-app approval. */
+export function computerUseAppApprovalsGet(): Promise<ComputerUseAppApprovalsView> {
+  return call<ComputerUseAppApprovalsView>('computer_use_app_approvals_get')
+}
+
+/**
+ * Drop one bundle id from the stored map and answer with the new map.
+ *
+ * Revoking is a delete, not a write of "never": the next operation of that app
+ * asks once again, exactly like an app that was never approved. The host owns
+ * the delete so an unknown bundle id cannot create an entry.
+ */
+export function computerUseAppApprovalsRevoke(
+  bundleId: string,
+): Promise<ComputerUseAppApprovalsView> {
+  return call<ComputerUseAppApprovalsView>('computer_use_app_approval_clear', { bundleId })
+}
+
+/**
+ * The app's display name for one bundle id, or null when there is none.
+ *
+ * The approval list only needs this for apps the operator already acted on, so
+ * a failure reads as "show the bundle id" instead of an error.
+ */
+export async function computerUseAppName(bundleId: string): Promise<string | null> {
+  try {
+    const name = await call<string | null>('computer_use_app_name', { bundleId })
+    return typeof name === 'string' && name.trim() !== '' ? name : null
+  } catch {
+    return null
+  }
+}
+
+/** One bundle id's icon as a data URI, through the same command the transcript uses. */
+export async function computerUseAppIcon(bundleId: string): Promise<string | null> {
+  try {
+    const bytes = await call<number[] | null>('computer_use_app_icon', { bundleId })
+    if (!Array.isArray(bytes) || bytes.length === 0) return null
+    return `data:image/png;base64,${toBase64(new Uint8Array(bytes))}`
+  } catch {
+    return null
+  }
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const chunk = 0x8000
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk))
+  }
+  return btoa(binary)
 }
 
 /** Read the broker-owned snapshot and its metadata-only audit tail. */

@@ -523,6 +523,12 @@ fn main() {
             #[cfg(target_os = "macos")]
             computer_use_dsh::computer_use_ask_each_call_set,
             #[cfg(target_os = "macos")]
+            computer_use_dsh::computer_use_app_approvals_get,
+            #[cfg(target_os = "macos")]
+            computer_use_dsh::computer_use_app_approval_set,
+            #[cfg(target_os = "macos")]
+            computer_use_dsh::computer_use_app_approval_clear,
+            #[cfg(target_os = "macos")]
             computer_use_hud::computer_use_hud_snapshot,
             app_icons::computer_use_app_icon,
         ])

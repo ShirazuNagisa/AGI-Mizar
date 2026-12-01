@@ -11,7 +11,7 @@ import {
   computerUseAskEachCallSet,
   computerUseDshDesktopAvailable,
 } from './computer-use-desktop'
-import { askEachCallEditable, askEachCallSummary } from './computer-use-ask-each-call'
+import { askEachCallBackfill, askEachCallEditable, askEachCallSummary } from './computer-use-ask-each-call'
 import { shellFailure } from '../shell'
 
 export interface ComputerUseAskEachCallModel {
@@ -54,7 +54,7 @@ export function useComputerUseAskEachCall(
     void computerUseAskEachCallGet()
       .then((next) => {
         if (!mounted.current || requestId !== request.current) return
-        setEnabledState(next.enabled)
+        setEnabledState(askEachCallBackfill(next))
       })
       .catch((failure) => {
         if (!mounted.current || requestId !== request.current) return
@@ -73,7 +73,7 @@ export function useComputerUseAskEachCall(
     try {
       const answer = await computerUseAskEachCallSet(next)
       if (!mounted.current || requestId !== request.current) return
-      setEnabledState(answer.enabled)
+      setEnabledState(askEachCallBackfill(answer))
     } catch (failure) {
       if (mounted.current && requestId === request.current) setError(shellFailure(failure))
     } finally {

@@ -10,6 +10,7 @@
 //! settings page can never disagree. Computer use gets its own preference
 //! because nothing else in the app owns it yet.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
@@ -49,15 +50,12 @@ pub struct ToolPrefs {
     /// the tool would be a permission prompt with no context.
     #[serde(default)]
     pub computer_use: bool,
-    /// Whether a session this broker run already approved skips the per-call
-    /// native confirmation.
+    /// Legacy "do not ask again in this session" switch.
     ///
-    /// Off on a fresh install and off after every upgrade, because this is the
-    /// one switch that makes Computer Use stop asking: the first call of a
-    /// `(clientId, sessionId)` pair still asks, later calls of the same pair do
-    /// not. The approvals themselves are memory-only in the window process (see
-    /// `computer_use_dsh`), so toggling this is the only way to make the mode
-    /// survive a broker restart, and it deliberately does not.
+    /// The per-application first-use rule no longer depends on it: a yes for a
+    /// `(clientId, sessionId, appBundleId)` triple is always remembered for the
+    /// rest of the broker run. The switch is still stored because the settings
+    /// page owns the row; turning it off clears those memory-only grants.
     #[serde(default)]
     pub computer_use_session_approval: bool,
     /// Whether every Computer Use call still shows the native confirmation.
@@ -71,6 +69,16 @@ pub struct ToolPrefs {
     /// per-call dialog, including the floating alert and the takeover button.
     #[serde(default)]
     pub computer_use_ask_each_call: bool,
+    /// Per-application Computer Use decisions, keyed by bundle identifier.
+    ///
+    /// Only two levels are stored: `"always"` skips the native confirmation for
+    /// that application, `"never"` refuses it without showing anything. There
+    /// is deliberately no third value: "ask once per session" is the absence of
+    /// an entry, and the session grant itself stays in memory in the window
+    /// process. Older `preferences.json` files have no such field, so the serde
+    /// default keeps them readable with an empty map.
+    #[serde(default)]
+    pub computer_use_app_approvals: BTreeMap<String, String>,
 }
 
 /// Whether the per-session approval shortcut is on.
@@ -128,6 +136,76 @@ pub fn set_computer_use_ask_each_call(core: &Core, enabled: bool) -> bool {
             preferences.tools.computer_use_ask_each_call = enabled;
             true
         }
+    };
+    if changed {
+        core.save_preferences();
+    }
+    changed
+}
+
+/// The per-application Computer Use decisions, keyed by bundle identifier.
+///
+/// The returned map is a snapshot; the approval task reads it fresh on every
+/// request, so a change here takes effect on the next call without a restart.
+pub fn computer_use_app_approvals(core: &Core) -> BTreeMap<String, String> {
+    core.preferences_tool_prefs()
+        .computer_use_app_approvals
+        .clone()
+}
+
+/// Store one per-application decision; returns whether anything changed.
+///
+/// `level` must be `"always"` or `"never"`; anything else (including a blank
+/// bundle identifier) is ignored, so a bad caller cannot invent a third level
+/// that the approval task would not understand.
+pub fn set_computer_use_app_approval(core: &Core, bundle_id: &str, level: &str) -> bool {
+    let bundle_id = bundle_id.trim();
+    if bundle_id.is_empty() || !matches!(level, "always" | "never") {
+        return false;
+    }
+    let changed = {
+        let mut preferences = core
+            .preferences
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if preferences
+            .tools
+            .computer_use_app_approvals
+            .get(bundle_id)
+            .map(String::as_str)
+            == Some(level)
+        {
+            false
+        } else {
+            preferences
+                .tools
+                .computer_use_app_approvals
+                .insert(bundle_id.to_string(), level.to_string());
+            true
+        }
+    };
+    if changed {
+        core.save_preferences();
+    }
+    changed
+}
+
+/// Forget one per-application decision; returns whether anything changed.
+pub fn clear_computer_use_app_approval(core: &Core, bundle_id: &str) -> bool {
+    let bundle_id = bundle_id.trim();
+    if bundle_id.is_empty() {
+        return false;
+    }
+    let changed = {
+        let mut preferences = core
+            .preferences
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        preferences
+            .tools
+            .computer_use_app_approvals
+            .remove(bundle_id)
+            .is_some()
     };
     if changed {
         core.save_preferences();
@@ -1260,6 +1338,82 @@ mod tests {
         let old = crate::read_preferences(&path).unwrap();
         assert!(old.tools.computer_use);
         assert!(!old.tools.computer_use_ask_each_call);
+    }
+
+    /// Per-app decisions are their own durable map: only `always`/`never` are
+    /// accepted, an older file reads as empty, and clearing one bundle leaves
+    /// every other decision alone.
+    #[test]
+    fn the_per_app_approvals_round_trip_and_reject_unknown_levels() {
+        let core = Core::new(Vec::new());
+        assert!(computer_use_app_approvals(&core).is_empty());
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        core.load_preferences(path.clone());
+
+        assert!(set_computer_use_app_approval(
+            &core,
+            "com.example.app",
+            "always"
+        ));
+        assert!(
+            !set_computer_use_app_approval(&core, "com.example.app", "always"),
+            "no-op write"
+        );
+        assert!(set_computer_use_app_approval(
+            &core,
+            "com.example.other",
+            "never"
+        ));
+        // Anything but the two levels is ignored, including a blank bundle.
+        assert!(!set_computer_use_app_approval(
+            &core,
+            "com.example.app",
+            "session"
+        ));
+        assert!(!set_computer_use_app_approval(&core, "   ", "always"));
+        assert_eq!(
+            computer_use_app_approvals(&core)
+                .get("com.example.app")
+                .map(String::as_str),
+            Some("always")
+        );
+
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(stored.contains("\"computerUseAppApprovals\""), "{stored}");
+        assert!(
+            stored.contains("\"com.example.app\": \"always\""),
+            "{stored}"
+        );
+        let reloaded = crate::read_preferences(&path).unwrap();
+        assert_eq!(
+            reloaded
+                .tools
+                .computer_use_app_approvals
+                .get("com.example.other")
+                .map(String::as_str),
+            Some("never")
+        );
+
+        assert!(clear_computer_use_app_approval(&core, "com.example.app"));
+        assert!(!clear_computer_use_app_approval(&core, "com.example.app"));
+        let remaining = computer_use_app_approvals(&core);
+        assert!(!remaining.contains_key("com.example.app"));
+        assert_eq!(
+            remaining.get("com.example.other").map(String::as_str),
+            Some("never")
+        );
+
+        // A file written before this field existed reads as an empty map.
+        std::fs::write(
+            &path,
+            r#"{"theme":"system","tools":{"computerUse":true,"computerUseAskEachCall":true}}"#,
+        )
+        .unwrap();
+        let old = crate::read_preferences(&path).unwrap();
+        assert!(old.tools.computer_use_ask_each_call);
+        assert!(old.tools.computer_use_app_approvals.is_empty());
     }
 
     #[test]

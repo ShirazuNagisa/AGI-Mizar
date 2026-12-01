@@ -34,7 +34,7 @@ use crate::tools::{
     is_agent_tool, tool_requires_approval,
 };
 
-const DEFAULT_APPROVAL_TTL: Duration = Duration::from_secs(60);
+const DEFAULT_APPROVAL_TTL: Duration = Duration::from_secs(90);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1964,7 +1964,7 @@ impl BrokerActor {
                 }));
                 let _ = pending.responder.send(BridgeResponse::err(
                     pending.request_id,
-                    CuaError::approval_denied("approval expired"),
+                    CuaError::approval_denied("approval expired: 请重试"),
                 ));
             }
             self.runtime.remove_approval(&approval_id);

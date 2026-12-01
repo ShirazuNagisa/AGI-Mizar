@@ -100,6 +100,8 @@ impl LocalPresence {
 enum ConfirmationChoice {
     DenyOrDismiss,
     ExplicitAllow,
+    /// Allow this call and remember the decision for this application.
+    ExplicitAllowAlways,
     Takeover,
 }
 
@@ -111,6 +113,8 @@ enum ConfirmationChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfirmationDecision {
     Allow,
+    /// Allow this call and store `always` for the application that asked.
+    AllowAlways,
     Deny,
     Takeover,
 }
@@ -134,6 +138,7 @@ impl ConfirmationOutcome {
         }
         match self.choice {
             ConfirmationChoice::ExplicitAllow => ConfirmationDecision::Allow,
+            ConfirmationChoice::ExplicitAllowAlways => ConfirmationDecision::AllowAlways,
             // Handing the turn to the person needs them in this window: a
             // takeover chosen while another app owns the screen is a denial.
             ConfirmationChoice::Takeover => {
@@ -170,10 +175,12 @@ pub(crate) async fn confirm(
     Ok(confirm_call(app, title, message, allow_label, false).await? == ConfirmationDecision::Allow)
 }
 
-/// Same alert as [`confirm`], with a third button that takes over this turn.
+/// Same alert as [`confirm`], with "始终允许" and an optional takeover button.
 ///
-/// The third button has no Return key equivalent. Escape and the first button
-/// still deny. A takeover chosen while this app is no longer frontmost is a deny.
+/// Buttons are ordered deny / allow once / always allow / takeover. None of the
+/// non-deny buttons has a Return key equivalent; Escape and the first button
+/// still deny. A takeover chosen while this app is no longer frontmost is a
+/// deny.
 pub(crate) async fn confirm_call(
     app: &tauri::AppHandle,
     title: String,
@@ -351,6 +358,10 @@ fn run_native_alert(
         NSAlert, NSAlertSecondButtonReturn, NSAlertStyle, NSAlertThirdButtonReturn,
         NSFloatingWindowLevel,
     };
+
+    /// `NSAlertThirdButtonReturn + 1`: AppKit's own header documents further
+    /// buttons as offsets from the third return code.
+    const NS_ALERT_FOURTH_BUTTON_RETURN: isize = NSAlertThirdButtonReturn + 1;
     use objc2_foundation::NSString;
 
     let alert = NSAlert::new(mtm);
@@ -360,15 +371,18 @@ fn run_native_alert(
 
     let deny = alert.addButtonWithTitle(&NSString::from_str("拒绝"));
     let allow = alert.addButtonWithTitle(&NSString::from_str(allow_label));
+    let always = alert.addButtonWithTitle(&NSString::from_str("始终允许"));
     if offer_takeover {
         let takeover = alert.addButtonWithTitle(&NSString::from_str("接管此轮"));
         takeover.setKeyEquivalent(&NSString::from_str(""));
     }
 
-    // Escape dismisses as denial. Allow and takeover have no Return equivalent;
-    // Enter can only apply after the person has explicitly moved focus to a button.
+    // Escape dismisses as denial. Allow, always and takeover have no Return
+    // equivalent; Enter can only apply after the person has explicitly moved
+    // focus to a button.
     deny.setKeyEquivalent(&NSString::from_str("\u{1b}"));
     allow.setKeyEquivalent(&NSString::from_str(""));
+    always.setKeyEquivalent(&NSString::from_str(""));
     let _ = alert.window().makeFirstResponder(Some(deny.as_ref()));
 
     // Float above whatever app currently owns the screen. The person is at an
@@ -381,8 +395,15 @@ fn run_native_alert(
     let response = alert.runModal();
     if response == NSAlertSecondButtonReturn {
         Ok(ConfirmationChoice::ExplicitAllow)
-    } else if offer_takeover && response == NSAlertThirdButtonReturn {
-        Ok(ConfirmationChoice::Takeover)
+    } else if response == NSAlertThirdButtonReturn {
+        if offer_takeover {
+            Ok(ConfirmationChoice::Takeover)
+        } else {
+            // Without takeover, "始终允许" is the third button.
+            Ok(ConfirmationChoice::ExplicitAllowAlways)
+        }
+    } else if offer_takeover && response == NS_ALERT_FOURTH_BUTTON_RETURN {
+        Ok(ConfirmationChoice::ExplicitAllowAlways)
     } else {
         Ok(ConfirmationChoice::DenyOrDismiss)
     }
@@ -687,10 +708,31 @@ mod tests {
     }
 
     #[test]
+    fn explicit_allow_always_requires_presence_before_and_after() {
+        let allowed = ConfirmationOutcome {
+            before: present(),
+            choice: ConfirmationChoice::ExplicitAllowAlways,
+            after: present(),
+        };
+        assert_eq!(allowed.decision(), ConfirmationDecision::AllowAlways);
+        assert!(!allowed.takes_over());
+
+        let locked_after = ConfirmationOutcome {
+            after: LocalPresence {
+                lock_state: LockState::Locked,
+                ..present()
+            },
+            ..allowed
+        };
+        assert_eq!(locked_after.decision(), ConfirmationDecision::Deny);
+    }
+
+    #[test]
     fn allow_and_dismiss_are_not_takeover_choices() {
         for choice in [
             ConfirmationChoice::DenyOrDismiss,
             ConfirmationChoice::ExplicitAllow,
+            ConfirmationChoice::ExplicitAllowAlways,
         ] {
             let outcome = ConfirmationOutcome {
                 before: present(),

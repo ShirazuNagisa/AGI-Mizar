@@ -5,7 +5,7 @@ import { askEachCallEditable, askEachCallSummary } from './computer-use-ask-each
 
 test('the summary says exactly what the next call will do', () => {
   assert.match(askEachCallSummary(true), /已开启.*每次电脑操作前都会弹窗/)
-  assert.match(askEachCallSummary(false), /已关闭.*解锁且已登录.*不逐次弹窗/)
+  assert.match(askEachCallSummary(false), /已关闭.*每个应用首次操作时询问一次/)
 })
 
 test('the switch is only editable while the tool itself is on', () => {
