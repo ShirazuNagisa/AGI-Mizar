@@ -1068,6 +1068,31 @@ impl AttemptError {
         }
     }
 
+    /// The sidecar answered with its own JSON-RPC error.
+    ///
+    /// It used to be folded into [`Self::protocol`], which turned every real
+    /// refusal (`WINDOW_GONE`, a capture failure, a rejected argument) into
+    /// "sidecar protocol mismatch" and cost more time than the bug it reported.
+    fn rejected(error: &Value) -> Self {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("sidecar rejected the call");
+        let code = error
+            .get("data")
+            .and_then(|data| data.get("code"))
+            .and_then(Value::as_str)
+            .and_then(|code| {
+                serde_json::from_value::<CuaErrorCode>(Value::String(code.to_string())).ok()
+            })
+            .unwrap_or(CuaErrorCode::ProtocolMismatch);
+        Self {
+            error: CuaError::new(code, message.to_string()),
+            clear_session: true,
+        }
+    }
+
     fn protocol() -> Self {
         Self {
             error: CuaError::new(
@@ -1382,8 +1407,8 @@ fn response_for_id(line: &[u8], expected_id: u64) -> Result<Option<Value>, Attem
     if object.get("id").and_then(Value::as_u64) != Some(expected_id) {
         return Ok(None);
     }
-    if object.contains_key("error") {
-        return Err(AttemptError::protocol());
+    if let Some(error) = object.get("error") {
+        return Err(AttemptError::rejected(error));
     }
 
     object
@@ -1577,6 +1602,29 @@ mod tests {
         let error = AttemptError::unavailable();
         assert_eq!(error.error.message, "Computer Use sidecar is unavailable");
         assert_eq!(error.error.code, CuaErrorCode::SidecarUnavailable);
+    }
+
+    /// A JSON-RPC error from the sidecar is an answer, not a broken wire:
+    /// folding it into `protocol()` hid `WINDOW_GONE` and capture failures
+    /// behind "sidecar protocol mismatch" for hours.
+    #[test]
+    fn a_sidecar_rejection_keeps_its_code_and_message() {
+        let line: &[u8] =
+            br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32010,"message":"window gone","data":{"code":"WINDOW_GONE"}}}"#;
+        let error = response_for_id(line, 7).expect_err("a rejection is not a result");
+        assert_eq!(error.error.code, CuaErrorCode::WindowGone);
+        assert_eq!(error.error.message, "window gone");
+    }
+
+    /// An unknown code keeps the message but falls back to the stable
+    /// `PROTOCOL_MISMATCH`, so a newer sidecar cannot invent a code the Broker
+    /// does not know.
+    #[test]
+    fn an_unknown_sidecar_code_falls_back_to_protocol_mismatch() {
+        let line = br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32010,"message":"boom","data":{"code":"SOMETHING_NEW"}}}"#;
+        let error = response_for_id(line, 7).expect_err("a rejection is not a result");
+        assert_eq!(error.error.code, CuaErrorCode::ProtocolMismatch);
+        assert_eq!(error.error.message, "boom");
     }
 
     #[test]
