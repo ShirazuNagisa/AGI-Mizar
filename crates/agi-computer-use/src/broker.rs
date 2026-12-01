@@ -34,7 +34,12 @@ use crate::tools::{
     is_agent_tool, tool_requires_approval,
 };
 
-const DEFAULT_APPROVAL_TTL: Duration = Duration::from_secs(90);
+// A native dialog stays open until the user answers it. 90 s was long enough to
+// read the text but short enough that a slow decision arrived after the record
+// had expired, so the host's approve call bounced and the user saw "denied"
+// right after clicking Allow. Five minutes covers reading the dialog and
+// switching windows; the record still expires, it just waits like a human does.
+const DEFAULT_APPROVAL_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]

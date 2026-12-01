@@ -424,6 +424,13 @@ export function pipVisibleSession(
     const activity = pipActivityForSession(snapshot, key)
     if (activity !== null && pipLivePhase(activity.phase)) return key
   }
+  // 外部 agent（DSH / Claude Code / Codex）通过同一 broker 操作这台机器时，
+  // 应用通常没有把它的会话页打开——但"机器正在被别人操作"这件事必须有可见提示，
+  // 否则用户屏幕上什么都看不到。这里回落到任何活跃调用。
+  const activity = activityOf(snapshot)
+  if (activity !== null && pipLivePhase(activity.phase)) {
+    return `dsh:${activity.identity.sessionId}`
+  }
   return null
 }
 

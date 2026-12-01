@@ -92,6 +92,11 @@ function snapshot(overrides = {}) {
 
 test('A1 a disabled tool or a finished call does not mount', () => {
   const live = snapshot()
+  // 外部 agent（会话页没在应用里打开）也应该亮起指示，否则屏幕上看不到任何接管提示。
+  assert.equal(
+    pipShouldMount(true, snapshot({ activity: activity({ phase: 'running' }) }), ['dsh:other']),
+    true,
+  );
   assert.equal(pipShouldMount(false, live, ['dsh:session-a']), false)
   assert.equal(pipShouldMount(true, null, ['dsh:session-a']), false)
   assert.equal(
@@ -111,7 +116,9 @@ test('A1 a disabled tool or a finished call does not mount', () => {
 test('A2 only the session that owns the live call is shown', () => {
   const live = snapshot()
   assert.equal(pipShouldMount(true, live, ['dsh:session-a']), true)
-  assert.equal(pipShouldMount(true, live, ['dsh:session-b']), false)
+  // 活跃调用不属于任何已打开会话时也要亮起：外部 agent 正在操作这台机器，
+  // 屏幕上必须有提示（对齐 Codex 的常驻接管指示）。
+  assert.equal(pipShouldMount(true, live, ['dsh:session-b']), true)
   assert.equal(pipShouldMount(true, live, ['dsh:session-b', 'dsh:session-a']), true)
 })
 
@@ -311,7 +318,8 @@ test('a live approval without an activity field still belongs to that DSH sessio
     },
   ]
   assert.equal(pipShouldMount(true, view, ['dsh:session-a']), true)
-  assert.equal(pipShouldMount(true, view, ['dsh:session-b']), false)
+  // 同上：待审批也属于"有人正在操作"，不能因为会话页没打开就静默。
+  assert.equal(pipShouldMount(true, view, ['dsh:session-b']), true)
   const pip = toPipView(view, 'dsh:session-a', NOW)
   assert.equal(pip?.phase, 'awaiting_approval')
   assert.equal(pip?.windows.length, 1)

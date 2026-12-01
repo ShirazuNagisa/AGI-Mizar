@@ -24,7 +24,6 @@ import {
 import { useComputerUseEnrollment, type ComputerUseEnrollmentModel } from '@/lib/computer-use-enrollment'
 import { useComputerUseAppApprovals } from '@/lib/computer-use-app-approvals-hook'
 import { useComputerUseAskEachCall } from '@/lib/computer-use-ask-each-call-hook'
-import { useComputerUseSessionApproval } from '@/lib/computer-use-session-approval-hook'
 import {
   dependencyGate,
   setupReadiness,
@@ -86,7 +85,6 @@ export function ComputerUseSettings({
   const macOS = isMac()
   const enrollment = useComputerUseEnrollment(tool.enabled)
   const askEachCall = useComputerUseAskEachCall(tool.enabled)
-  const sessionApproval = useComputerUseSessionApproval(tool.enabled)
   const appApprovals = useComputerUseAppApprovals(tool.enabled)
   const selected = enrollment.profile.trim()
   const profileMatches = enrollment.status !== null && selected !== '' && enrollment.status.profile === selected
@@ -141,40 +139,6 @@ export function ComputerUseSettings({
 
       {macOS ? (
         <>
-          <ListGroup title="确认方式">
-            <ListRow
-              title="本会话内不再逐次确认（同一会话首次仍需确认）"
-              description={
-                <span className="flex flex-col gap-1">
-                  <span>
-                    {enabled
-                      ? sessionApproval.summary
-                      : '先启用 computer use，才能修改这个选项。'}
-                  </span>
-                  {enabled ? (
-                    <span>
-                      只对本次运行有效：批准过的会话记在内存里，broker 重启后从逐次确认重新开始；
-                      关掉开关立即恢复逐次确认。仅在打开「每次调用都询问」时有意义。
-                    </span>
-                  ) : null}
-                </span>
-              }
-              trailing={
-                <Switch
-                  checked={sessionApproval.enabled}
-                  disabled={!sessionApproval.desktopAvailable || !sessionApproval.editable}
-                  aria-label={`本会话内不再逐次确认${sessionApproval.enabled ? '已开启' : '已关闭'}`}
-                  onCheckedChange={(next) => void sessionApproval.setEnabled(next)}
-                />
-              }
-            />
-            {sessionApproval.error === null ? null : (
-              <div className="px-4 py-3">
-                <Notice tone="error">{sessionApproval.error}</Notice>
-              </div>
-            )}
-          </ListGroup>
-
           <ComputerUseAppApprovals
             approvals={appApprovals}
             askEachCall={askEachCall}
