@@ -14,6 +14,7 @@ import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { cn } from '@/lib/utils'
+import { isMac } from '@/platform'
 import {
   computerUseControlSnapshot,
   computerUseDshStatus,
@@ -35,6 +36,12 @@ import { failureMessage } from '@/lib/utils'
 import { ComputerUseControlPanel } from './ComputerUseControlPanel'
 
 const VERIFY_AUDIT_LIMIT = 20
+
+/**
+ * Computer Use ships on macOS only; the host reports the tool as unavailable
+ * elsewhere, and this page must not look broken on Windows and Linux.
+ */
+const MAC_ONLY_NOTE = 'Computer Use 目前仅在 macOS 提供，Windows / Linux 将在下个版本支持。'
 
 const STATE_LABELS: Record<SetupStepState, string> = {
   ready: '已就绪',
@@ -72,111 +79,140 @@ export function ComputerUseSettings({
   busy: boolean
   onToggle: (enabled: boolean) => void
 }) {
+  // The switch, the wizard and the approval policy are all macOS-only for now.
+  // Windows and Linux show a disabled switch and one sentence instead.
+  const macOS = isMac()
   const enrollment = useComputerUseEnrollment(tool.enabled)
   const askEachCall = useComputerUseAskEachCall(tool.enabled)
   const sessionApproval = useComputerUseSessionApproval(tool.enabled)
   const selected = enrollment.profile.trim()
   const profileMatches = enrollment.status !== null && selected !== '' && enrollment.status.profile === selected
   const controlProfile = profileMatches ? selected : ''
+  // Never present or report an enabled tool off macOS, whatever the snapshot says.
+  const enabled = macOS && tool.enabled
 
   return (
     <div className="flex flex-col gap-8">
       <p className="text-sm text-muted-foreground">
-        管理本机应用的电脑操作功能。下面的向导会逐步检查组件、系统权限和 DSH 接入。
+        {macOS
+          ? '管理本机应用的电脑操作功能。下面的向导会逐步检查组件、系统权限和 DSH 接入。'
+          : '管理本机应用的电脑操作功能。这个工具目前只在 macOS 桌面窗口里可设置。'}
       </p>
 
       <ListGroup title="开关">
         <ListRow
-          title="启用 computer use"
-          description={
-            tool.available
-              ? '初次使用前，请按向导完成依赖检查、系统授权和 DSH 接入。'
-              : tool.detail
-          }
-          trailing={
-            <Switch
-              checked={tool.enabled}
-              disabled={!tool.available || busy}
-              aria-label={`computer use${tool.enabled ? '已开启' : '已关闭'}`}
-              onCheckedChange={(next) => onToggle(next)}
-            />
-          }
-        />
-      </ListGroup>
-
-      <ListGroup title="确认方式">
-        <ListRow
-          title="每次操作前询问"
-          description={
-            <span className="flex flex-col gap-1">
-              <span>
-                {tool.enabled
-                  ? askEachCall.summary
-                  : '先启用 computer use，才能修改这个选项。'}
-              </span>
-              {tool.enabled ? (
-                <span>
-                  关闭时只要屏幕已解锁且已登录就直接允许，不再弹窗；锁屏或无人登录仍然一律拒绝。
-                  打开后恢复逐次弹框（包括浮在其他应用上方的审批框）。
-                </span>
-              ) : null}
+          title={
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="truncate">启用 computer use</span>
+              <Badge variant="warning" size="sm" className="shrink-0">
+                实验性
+              </Badge>
             </span>
           }
-          trailing={
-            <Switch
-              checked={askEachCall.enabled}
-              disabled={!askEachCall.desktopAvailable || !askEachCall.editable}
-              aria-label={`每次操作前询问${askEachCall.enabled ? '已开启' : '已关闭'}`}
-              onCheckedChange={(next) => void askEachCall.setEnabled(next)}
-            />
-          }
-        />
-        {askEachCall.error === null ? null : (
-          <div className="px-4 py-3">
-            <Notice tone="error">{askEachCall.error}</Notice>
-          </div>
-        )}
-        <ListRow
-          title="本会话内不再逐次确认（同一会话首次仍需确认）"
           description={
-            <span className="flex flex-col gap-1">
-              <span>
-                {tool.enabled
-                  ? sessionApproval.summary
-                  : '先启用 computer use，才能修改这个选项。'}
-              </span>
-              {tool.enabled ? (
-                <span>
-                  只对本次运行有效：批准过的会话记在内存里，broker 重启后从逐次确认重新开始；
-                  关掉开关立即恢复逐次确认。仅在打开「每次操作前询问」时有意义。
-                </span>
-              ) : null}
-            </span>
+            macOS
+              ? tool.available
+                ? '初次使用前，请按向导完成依赖检查、系统授权和 DSH 接入。'
+                : tool.detail
+              : undefined
           }
           trailing={
             <Switch
-              checked={sessionApproval.enabled}
-              disabled={!sessionApproval.desktopAvailable || !sessionApproval.editable}
-              aria-label={`本会话内不再逐次确认${sessionApproval.enabled ? '已开启' : '已关闭'}`}
-              onCheckedChange={(next) => void sessionApproval.setEnabled(next)}
+              checked={enabled}
+              disabled={!macOS || !tool.available || busy}
+              aria-label={`computer use${enabled ? '已开启' : '已关闭'}`}
+              onCheckedChange={(next) => {
+                // No host support yet: no code path may report an enable here.
+                if (!macOS) return
+                onToggle(next)
+              }}
             />
           }
         />
-        {sessionApproval.error === null ? null : (
+        {macOS ? null : (
           <div className="px-4 py-3">
-            <Notice tone="error">{sessionApproval.error}</Notice>
+            <Notice tone="warning">{MAC_ONLY_NOTE}</Notice>
           </div>
         )}
       </ListGroup>
 
-      <ComputerUseSetupWizard kernel={kernel} enrollment={enrollment} />
+      {macOS ? (
+        <>
+          <ListGroup title="确认方式">
+            <ListRow
+              title="每次操作前询问"
+              description={
+                <span className="flex flex-col gap-1">
+                  <span>
+                    {enabled
+                      ? askEachCall.summary
+                      : '先启用 computer use，才能修改这个选项。'}
+                  </span>
+                  {enabled ? (
+                    <span>
+                      关闭时只要屏幕已解锁且已登录就直接允许，不再弹窗；锁屏或无人登录仍然一律拒绝。
+                      打开后恢复逐次弹框（包括浮在其他应用上方的审批框）。
+                    </span>
+                  ) : null}
+                </span>
+              }
+              trailing={
+                <Switch
+                  checked={askEachCall.enabled}
+                  disabled={!askEachCall.desktopAvailable || !askEachCall.editable}
+                  aria-label={`每次操作前询问${askEachCall.enabled ? '已开启' : '已关闭'}`}
+                  onCheckedChange={(next) => void askEachCall.setEnabled(next)}
+                />
+              }
+            />
+            {askEachCall.error === null ? null : (
+              <div className="px-4 py-3">
+                <Notice tone="error">{askEachCall.error}</Notice>
+              </div>
+            )}
+            <ListRow
+              title="本会话内不再逐次确认（同一会话首次仍需确认）"
+              description={
+                <span className="flex flex-col gap-1">
+                  <span>
+                    {enabled
+                      ? sessionApproval.summary
+                      : '先启用 computer use，才能修改这个选项。'}
+                  </span>
+                  {enabled ? (
+                    <span>
+                      只对本次运行有效：批准过的会话记在内存里，broker 重启后从逐次确认重新开始；
+                      关掉开关立即恢复逐次确认。仅在打开「每次操作前询问」时有意义。
+                    </span>
+                  ) : null}
+                </span>
+              }
+              trailing={
+                <Switch
+                  checked={sessionApproval.enabled}
+                  disabled={!sessionApproval.desktopAvailable || !sessionApproval.editable}
+                  aria-label={`本会话内不再逐次确认${sessionApproval.enabled ? '已开启' : '已关闭'}`}
+                  onCheckedChange={(next) => void sessionApproval.setEnabled(next)}
+                />
+              }
+            />
+            {sessionApproval.error === null ? null : (
+              <div className="px-4 py-3">
+                <Notice tone="error">{sessionApproval.error}</Notice>
+              </div>
+            )}
+          </ListGroup>
 
-      {enrollment.desktopAvailable ? (
-        <ComputerUseControlPanel
-          profile={controlProfile}
-          desktopAvailable={enrollment.desktopAvailable}
-          computerUseEnabled={tool.enabled}
-        />
+          <ComputerUseSetupWizard kernel={kernel} enrollment={enrollment} />
+
+          {enrollment.desktopAvailable ? (
+            <ComputerUseControlPanel
+              profile={controlProfile}
+              desktopAvailable={enrollment.desktopAvailable}
+              computerUseEnabled={enabled}
+            />
+          ) : null}
+        </>
       ) : null}
     </div>
   )
