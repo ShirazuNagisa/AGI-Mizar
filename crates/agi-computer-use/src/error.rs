@@ -26,10 +26,12 @@ pub enum CuaErrorCode {
     JsRuntimeError,
     BudgetExceeded,
     ApprovalCancelled,
+    InputFocusUnavailable,
+    InvalidArgument,
 }
 
 impl CuaErrorCode {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::StateRequired,
         Self::StaleElement,
         Self::AppDenied,
@@ -45,6 +47,8 @@ impl CuaErrorCode {
         Self::JsRuntimeError,
         Self::BudgetExceeded,
         Self::ApprovalCancelled,
+        Self::InputFocusUnavailable,
+        Self::InvalidArgument,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -64,6 +68,8 @@ impl CuaErrorCode {
             Self::JsRuntimeError => "JS_RUNTIME_ERROR",
             Self::BudgetExceeded => "BUDGET_EXCEEDED",
             Self::ApprovalCancelled => "APPROVAL_CANCELLED",
+            Self::InputFocusUnavailable => "INPUT_FOCUS_UNAVAILABLE",
+            Self::InvalidArgument => "INVALID_ARGUMENT",
         }
     }
 
@@ -86,7 +92,8 @@ impl CuaErrorCode {
             Self::ProtocolMismatch => -10013,
             Self::SandboxViolation => -10004,
             Self::JsSyntaxError => -10003,
-            Self::JsRuntimeError | Self::BudgetExceeded => -10005,
+            Self::JsRuntimeError | Self::BudgetExceeded | Self::InvalidArgument => -10005,
+            Self::InputFocusUnavailable => -10011,
         }
     }
 }
@@ -215,7 +222,7 @@ mod tests {
 
     #[test]
     fn every_code_has_a_stable_string_and_numeric_form() {
-        assert_eq!(CuaErrorCode::ALL.len(), 15);
+        assert_eq!(CuaErrorCode::ALL.len(), 17);
         for code in CuaErrorCode::ALL {
             assert!(!code.as_str().is_empty());
             assert!(

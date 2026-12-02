@@ -3,7 +3,7 @@
 use std::fmt;
 
 pub const PROTOCOL_FINGERPRINT: &str =
-    "sha256:1ab920879eac62beca26d730d8d89d07a00dbe7815b2cd5d4efa92628cbc6ab6";
+    "sha256:a45c1e7583feffed9dfd36204217e1e1efc3ec8e5856dec7010a83396c11fb7f";
 pub const BRIDGE_CAPABILITIES: &[&str] = &["cancel", "original-result"];
 pub const SIDECAR_CAPABILITIES: &[&str] = &["approved-window-binding", "stdio-mcp"];
 /// Model-visible tool names (code mode, contract §1). Order is the contract order.
@@ -40,6 +40,8 @@ pub const ERROR_CODES: &[&str] = &[
     "JS_RUNTIME_ERROR",
     "BUDGET_EXCEEDED",
     "APPROVAL_CANCELLED",
+    "INPUT_FOCUS_UNAVAILABLE",
+    "INVALID_ARGUMENT",
 ];
 pub const TAGGED_SNAPSHOT_KINDS: &[&str] = &["appState", "frame", "brokerSnapshot"];
 

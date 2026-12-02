@@ -4,7 +4,7 @@ use serde_json::Value;
 // Intentional contract changes must update this literal together with the
 // regenerated artifacts: `node scripts/generate-cua-contract.mjs --write`.
 const EXPECTED_FINGERPRINT: &str =
-    "sha256:1ab920879eac62beca26d730d8d89d07a00dbe7815b2cd5d4efa92628cbc6ab6";
+    "sha256:a45c1e7583feffed9dfd36204217e1e1efc3ec8e5856dec7010a83396c11fb7f";
 
 #[test]
 fn fingerprint_is_exact_and_schema_has_no_version() {
@@ -158,7 +158,7 @@ fn generated_tool_schemas_are_the_model_visible_surface() {
 
 #[test]
 fn error_codes_in_the_contract_match_the_rust_enum() {
-    assert_eq!(contract::ERROR_CODES.len(), 15);
+    assert_eq!(contract::ERROR_CODES.len(), 17);
     for code in contract::ERROR_CODES {
         let parsed: agi_computer_use::error::CuaErrorCode =
             serde_json::from_value(serde_json::json!(code)).unwrap();

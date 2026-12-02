@@ -109,6 +109,10 @@ const ERROR_CODES = [
   "JS_RUNTIME_ERROR",
   "BUDGET_EXCEEDED",
   "APPROVAL_CANCELLED",
+  // Swift 侧本来就会抛这两个，但表里没有，导致它们被翻译成 PROTOCOL_MISMATCH，
+  // 把"目标没有可输入焦点"这种可操作的真原因藏起来了。
+  "INPUT_FOCUS_UNAVAILABLE",
+  "INVALID_ARGUMENT",
 ];
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));

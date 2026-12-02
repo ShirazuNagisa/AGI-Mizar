@@ -3,7 +3,7 @@
 import Foundation
 
 public enum GeneratedCUAContract {
-    public static let protocolFingerprint = "sha256:1ab920879eac62beca26d730d8d89d07a00dbe7815b2cd5d4efa92628cbc6ab6"
+    public static let protocolFingerprint = "sha256:a45c1e7583feffed9dfd36204217e1e1efc3ec8e5856dec7010a83396c11fb7f"
     public static let bridgeCapabilities: [String] = [
         "cancel",
         "original-result",

@@ -122,7 +122,7 @@
       "wrongFingerprint": {
         "expected": {
           "actual": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-          "expected": "sha256:1ab920879eac62beca26d730d8d89d07a00dbe7815b2cd5d4efa92628cbc6ab6",
+          "expected": "sha256:a45c1e7583feffed9dfd36204217e1e1efc3ec8e5856dec7010a83396c11fb7f",
           "kind": "FingerprintMismatch"
         },
         "input": {
@@ -134,7 +134,7 @@
         }
       }
     },
-    "fingerprint": "sha256:1ab920879eac62beca26d730d8d89d07a00dbe7815b2cd5d4efa92628cbc6ab6",
+    "fingerprint": "sha256:a45c1e7583feffed9dfd36204217e1e1efc3ec8e5856dec7010a83396c11fb7f",
     "frame": {
       "data": [
         137,
@@ -158,7 +158,7 @@
       "turn_ended"
     ]
   },
-  "protocolFingerprint": "sha256:1ab920879eac62beca26d730d8d89d07a00dbe7815b2cd5d4efa92628cbc6ab6",
+  "protocolFingerprint": "sha256:a45c1e7583feffed9dfd36204217e1e1efc3ec8e5856dec7010a83396c11fb7f",
   "schema": {
     "actionTools": [
       {
@@ -440,7 +440,9 @@
       "JS_SYNTAX_ERROR",
       "JS_RUNTIME_ERROR",
       "BUDGET_EXCEEDED",
-      "APPROVAL_CANCELLED"
+      "APPROVAL_CANCELLED",
+      "INPUT_FOCUS_UNAVAILABLE",
+      "INVALID_ARGUMENT"
     ],
     "frame": {
       "bodyEncoding": "utf-8-json",
