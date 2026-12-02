@@ -396,6 +396,9 @@ function unwrap(value) {
           return config.documentation;
         };
       }
+      // 契约早期写成 `cua.getAppState()`，模型会照着写；这里接受别名，
+      // 别让一次命名不一致把整轮 CU 变成错误（真实代价：模型反复失败、没有画面、卡片不出）。
+      if (prop === "getAppState") return makeMethod("getState");
       if (BUILTIN.has(prop)) return makeMethod(prop);
       return unknownMethod(prop);
     },
