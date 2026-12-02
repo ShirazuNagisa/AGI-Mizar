@@ -175,6 +175,11 @@ public enum AppCatalog {
     public static func windows(for pid: pid_t) -> [WindowInfo] {
         let cg = CGWindowCatalog.onScreen().filter { $0.ownerPID == pid }
         if !cg.isEmpty { return cg.sorted { $0.frame.area > $1.frame.area } }
+        // 应用在别的 Space（例如宿主应用正处于全屏）时，`onScreen` 一张都看不到，
+        // 但窗口依然存在、依然可以按 windowID 截图与投递事件。先查全量 CG 列表，
+        // 再退 AX——AX 拿不到真实 window number 时后面会被协议层拒绝。
+        let offSpace = CGWindowCatalog.all().filter { $0.ownerPID == pid }
+        if !offSpace.isEmpty { return offSpace.sorted { $0.frame.area > $1.frame.area } }
         // 窗口不在当前 Space / 刚启动还没进 CG 列表时，退回 AX 的 kAXWindows。
         // 关键：id 必须是真实的 CGWindowID。AX 列表下标从 0 开始，直接拿来当
         // windowId 会让后续工具收到 0 而被协议层拒绝（"windowId must be >= 1"），
