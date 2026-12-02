@@ -241,6 +241,27 @@ let processing = false;
 let stdinClosed = false;
 const inbox = [];
 
+/**
+ * 最近一次 `getState` 的截图（`screenshot.url`）。
+ *
+ * 挂在宿主调用这一层而不是 `cua` 代理上：`cua` 是 VM 里由 bootstrap 自己建的，
+ * 不走代理的 makeMethod，挂在上面永远不会触发（这里踩过一次）。
+ */
+let lastShot = null;
+
+function noteScreenshot(envelope) {
+  try {
+    const parsed = typeof envelope === "string" ? JSON.parse(envelope) : envelope;
+    const value = parsed && parsed.ok === true ? parsed.value : null;
+    const shot = value && typeof value === "object" ? value.screenshot : null;
+    if (shot && shot.present === true && typeof shot.url === "string" && shot.url) {
+      lastShot = shot;
+    }
+  } catch (_err) {
+    // 解析失败不影响调用本身
+  }
+}
+
 const sandbox = createSandbox({
   call(method, args) {
     const run = activeRun;
@@ -249,7 +270,14 @@ const sandbox = createSandbox({
         errorEnvelope(makeError("SIDECAR_UNAVAILABLE", "no active run for this call"))
       );
     }
-    return run.channel.call(method, args);
+    const pending = run.channel.call(method, args);
+    if (method === "getState" || method === "get_app_state") {
+      return pending.then((envelope) => {
+        noteScreenshot(envelope);
+        return envelope;
+      });
+    }
+    return pending;
   },
   elicit(request) {
     const run = activeRun;
@@ -269,6 +297,7 @@ const sandbox = createSandbox({
   emitImage(dataUrl) {
     const run = activeRun;
     if (!run || run.finished) return;
+    run.images = (run.images || 0) + 1;
     write({ id: run.id, type: "emit", kind: "image", dataUrl });
   },
   emitAudio(dataUrl) {
@@ -335,6 +364,18 @@ async function handleRun(message) {
     }
   } finally {
     clearTimeout(budgetTimer);
+  }
+
+  // 代码模式默认只回文本；会话里的 CU 卡片需要一张图。
+  // 模型自己 emitImage 过就不插手，否则补上最近一次 getState 的截图。
+  if (!run.images) {
+    const shot = lastShot;
+    if (shot && typeof shot.url === "string" && shot.url.startsWith("file://")) {
+      const envelope = readFileDataUrl(shot.url);
+      if (envelope && envelope.ok === true && typeof envelope.dataUrl === "string") {
+        write({ id: run.id, type: "emit", kind: "image", dataUrl: envelope.dataUrl });
+      }
+    }
   }
 
   run.finished = true;

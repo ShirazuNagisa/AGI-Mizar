@@ -75,6 +75,19 @@ export const CUA_METHODS = Object.freeze([
   "rewriteDocumentation",
 ]);
 
+/**
+ * 最近一次 `getState` 提供的截图（`screenshot.url`）。
+ *
+ * 代码模式下模型通常只回文本，会话里的 CU 卡片就没图可画。runtime 在脚本结束时
+ * 用它兜底附一张，保证"操作了什么"始终可见——这是 Codex 的默认观感。
+ */
+let lastScreenshot = null;
+
+/** 供 runtime 在脚本收尾时附图用。 */
+export function lastStateScreenshot() {
+  return lastScreenshot;
+}
+
 /** 会修改 UI / 需要重读状态的动作类方法（getState 只读，listApps 只读）。 */
 export const ACTION_METHODS = Object.freeze([
   "click",
@@ -344,6 +357,12 @@ function unwrap(value) {
         }
       }
       const value = await invoke(name, input);
+      if (name === "getState" && value && typeof value === "object") {
+        const shot = value.screenshot;
+        if (shot && shot.present === true && typeof shot.url === "string" && shot.url) {
+          lastScreenshot = shot;
+        }
+      }
       return ACTIONS.has(name) ? withActionHint(value) : value;
     };
   }
