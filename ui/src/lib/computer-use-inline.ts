@@ -55,6 +55,40 @@ export interface TurnBlock {
   running: boolean
 }
 
+/** 内联卡的框：Codex 参考帧量出来的宽度，高度给到时间线愿意腾出的最大值。 */
+export const CU_CARD_W = 177
+export const CU_CARD_MIN_W = 64
+export const CU_CARD_MAX_H = 160
+export const CU_CARD_EMPTY_H = 114
+
+export interface CuCardSize {
+  w: number
+  h: number
+}
+
+/**
+ * 内联卡的尺寸：保持被控窗口的宽高比，整体塞进 177×160 的框。
+ *
+ * 计算器那种竖长窗口出来是窄条（90×160），Safari 那种宽窗口接近满宽（177×104）。
+ * 任何非有限值都退回空态尺寸——卡片算成 NaN/0 会在界面上直接消失。
+ */
+export function cuCardSize(
+  card: { frameWidth: number; frameHeight: number } | null,
+): CuCardSize {
+  if (card === null) return { w: CU_CARD_W, h: CU_CARD_EMPTY_H }
+  const { frameWidth, frameHeight } = card
+  if (!(frameWidth > 0) || !(frameHeight > 0)) return { w: CU_CARD_W, h: CU_CARD_EMPTY_H }
+  if (!Number.isFinite(frameWidth) || !Number.isFinite(frameHeight)) {
+    return { w: CU_CARD_W, h: CU_CARD_EMPTY_H }
+  }
+  const aspect = frameWidth / frameHeight
+  const boxAspect = CU_CARD_W / CU_CARD_MAX_H
+  const w = aspect >= boxAspect ? CU_CARD_W : CU_CARD_MAX_H * aspect
+  const h = aspect >= boxAspect ? CU_CARD_W / aspect : CU_CARD_MAX_H
+  if (!Number.isFinite(w) || !Number.isFinite(h)) return { w: CU_CARD_W, h: CU_CARD_EMPTY_H }
+  return { w: Math.max(CU_CARD_MIN_W, Math.round(w)), h: Math.max(40, Math.round(h)) }
+}
+
 /** Prefixes the DSH record uses for the managed Computer Use MCP server. */
 export const CU_TOOL_PREFIXES = [
   'mcp__agi_mizar_computer_use__',

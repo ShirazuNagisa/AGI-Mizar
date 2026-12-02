@@ -2,7 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+  CU_CARD_EMPTY_H,
+  CU_CARD_W,
   CU_TOOL_PREFIXES,
+  cuCardSize,
   INLINE_FRAME_STALE_MS,
   cardKey,
   cardStatusLabel,
@@ -357,4 +360,15 @@ test('cardStatusOf is failed for Error output or a denial and ok otherwise', () 
     ),
     'ok',
   )
+})
+
+test('内联卡保持被控窗口的形状，并拒绝非有限值', () => {
+  // 计算器 230×408：塞进 177×160 的框，出来是窄条
+  assert.deepEqual(cuCardSize({ frameWidth: 230, frameHeight: 408 }), { w: 90, h: 160 })
+  // Safari 1710×1001：接近满宽
+  assert.deepEqual(cuCardSize({ frameWidth: 1710, frameHeight: 1001 }), { w: 177, h: 104 })
+  // 空帧 / 非法帧都退回空态尺寸，绝不能是 NaN 或 0（那会让卡片整个消失）
+  assert.deepEqual(cuCardSize(null), { w: CU_CARD_W, h: CU_CARD_EMPTY_H })
+  assert.deepEqual(cuCardSize({ frameWidth: 0, frameHeight: 900 }), { w: CU_CARD_W, h: CU_CARD_EMPTY_H })
+  assert.deepEqual(cuCardSize({ frameWidth: NaN, frameHeight: 900 }), { w: CU_CARD_W, h: CU_CARD_EMPTY_H })
 })
