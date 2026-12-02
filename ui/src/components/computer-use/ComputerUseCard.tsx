@@ -10,7 +10,7 @@ import { cn } from '@/lib/utils'
 
 /** Card geometry measured from the Codex reference frames. */
 const CARD_W = 177
-const CARD_MIN_H = 96
+const CARD_MIN_W = 64
 const CARD_MAX_H = 160
 const CARD_EMPTY_H = 114
 const CARD_RADIUS = 8
@@ -22,16 +22,19 @@ const ICON_RADIUS = 10
 const BADGE = 28
 
 /**
- * The height of one card: the window's aspect at the fixed width, clamped to
- * the range the transcript leaves room for. A card without a frame falls back
- * to the empty height.
+ * 卡片的形状跟着被控窗口走，整体塞进 177×160 的框：计算器那种竖长窗口出来是窄条，
+ * Safari 那种宽窗口接近满宽。Codex 的取景就是这样——不是把画面裁成固定比例。
+ * 没有帧时退回空态尺寸。
  */
-function cardHeight(card: CuCard | null): number {
-  if (card === null) return CARD_EMPTY_H
+function cardSize(card: CuCard | null): { w: number; h: number } {
+  if (card === null) return { w: CARD_W, h: CARD_EMPTY_H }
   const { frameWidth, frameHeight } = card
-  if (!(frameWidth > 0) || !(frameHeight > 0)) return CARD_EMPTY_H
-  const scaled = Math.round((CARD_W * frameHeight) / frameWidth)
-  return Math.min(CARD_MAX_H, Math.max(CARD_MIN_H, scaled))
+  if (!(frameWidth > 0) || !(frameHeight > 0)) return { w: CARD_W, h: CARD_EMPTY_H }
+  const aspect = frameWidth / frameHeight
+  const boxAspect = CARD_W / CARD_MAX_H
+  const w = aspect >= boxAspect ? CARD_W : CARD_MAX_H * aspect
+  const h = aspect >= boxAspect ? CARD_W / aspect : CARD_MAX_H
+  return { w: Math.max(CARD_MIN_W, Math.round(w)), h: Math.max(40, Math.round(h)) }
 }
 
 /**
@@ -65,9 +68,13 @@ export function ComputerUseCard({
   const appName = card?.appName?.trim() ?? ''
   const name = appName === '' ? 'Computer Use' : appName
   const detail = cardStatusLabel(status)
+  const size = cardSize(card)
 
   return (
-    <div className={cn('flex shrink-0 flex-col gap-1', className)} style={{ width: CARD_W }}>
+    <div
+      className={cn('flex min-w-0 flex-col gap-1', className)}
+      style={{ width: size.w, maxWidth: '100%' }}
+    >
       {open ? (
         <div
           data-cu-card="frame"
@@ -77,8 +84,10 @@ export function ComputerUseCard({
             card === null ? 'bg-muted' : 'bg-card',
           )}
           style={{
-            width: CARD_W,
-            height: cardHeight(card),
+            // 宽度跟容器走、高度用 aspect-ratio 撑：窗口变窄时卡片整体缩小，
+            // 而不是顶出可视区被裁掉。
+            width: '100%',
+            aspectRatio: `${size.w} / ${size.h}`,
             borderRadius: CARD_RADIUS,
             boxShadow: '0 5px 20px rgba(0,0,0,.14)',
           }}
@@ -89,7 +98,7 @@ export function ComputerUseCard({
               alt={`${name} 的窗口截图`}
               draggable={false}
               decoding="async"
-              className="absolute inset-0 h-full w-full object-cover"
+              className="absolute inset-0 h-full w-full object-contain"
             />
           ) : null}
           <div
