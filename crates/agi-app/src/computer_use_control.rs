@@ -530,7 +530,40 @@ pub async fn computer_use_pip_snapshot(
     let status = status_for(&webview, &profile).await?;
     let view = load_view(status, crate::KERNEL.get(), clamp_audit_limit(audit_limit)).await?;
     let frames = pip_preview_frames(&view);
+    // 排查探针：会话卡片只认"活动 + 预览帧"，而这两样在代码模式下最容易悄悄为空。
+    // 只写摘要，不写帧内容，代价可以忽略。
+    write_pip_probe(&view, frames.len());
     Ok(ComputerUsePipSnapshot { view, frames })
+}
+
+/// 把一次快照的关键字段写到 `~/Library/Caches/agi-mizar/cu/pip-debug.json`。
+///
+/// 会话里的 CU 卡片要同时满足：broker 有本会话的活动、有新鲜的预览帧。
+/// 二者缺一前端就静默不画，光看界面分不出是哪一条，这个探针就是为了分清。
+fn write_pip_probe(view: &ComputerUseControlView, frame_count: usize) {
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let dir = std::path::PathBuf::from(home).join("Library/Caches/agi-mizar/cu");
+    let _ = std::fs::create_dir_all(&dir);
+    // 会话卡片要同时满足：phase 是活的、有本会话的帧。缺哪一条前端都静默不画，
+    // 光看界面分不出来，所以把判定要素落盘。
+    let owner = view
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.control_owner.as_ref())
+        .map(|key| serde_json::json!({ "clientId": key.client_id, "sessionId": key.session_id }));
+    let body = serde_json::json!({
+        "writtenAtUnixMs": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+        "phase": format!("{:?}", view.phase),
+        "hasSnapshot": view.snapshot.is_some(),
+        "frameCount": frame_count,
+        "controlOwner": owner,
+        "pendingApprovals": view.pending_approvals.len(),
+        "sessions": view.sessions.len(),
+    });
+    let _ = std::fs::write(dir.join("pip-debug.json"), body.to_string());
 }
 
 async fn run_control(
