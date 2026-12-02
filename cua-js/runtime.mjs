@@ -14,6 +14,7 @@
 //   * 超预算：Promise.race 标记本次 run 失效 + vm.Script 自带 timeout（同步部分）。
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -315,6 +316,24 @@ const sandbox = createSandbox({
   },
 });
 
+/** 附图结果留痕：`~/Library/Caches/agi-mizar/cu/attach-debug.log`，排查不用再问用户看到什么。 */
+function appendAttachDebug(runId, shot, failure) {
+  try {
+    const dir = path.join(os.homedir(), "Library/Caches/agi-mizar/cu");
+    fs.mkdirSync(dir, { recursive: true });
+    const line =
+      new Date().toISOString() +
+      " run=" + runId +
+      (shot
+        ? " attached " + (shot.width ?? "?") + "x" + (shot.height ?? "?") + " " + (shot.url || "")
+        : " failed: " + (failure || "unknown")) +
+      "\n";
+    fs.appendFileSync(path.join(dir, "attach-debug.log"), line);
+  } catch (_err) {
+    // 留痕失败不影响主流程
+  }
+}
+
 function sendResult(id, result) {
   if (result && result.ok) {
     write({ id, type: "result", ok: true, value: formatResultValue(result.value) });
@@ -374,6 +393,16 @@ async function handleRun(message) {
       const envelope = readFileDataUrl(shot.url);
       if (envelope && envelope.ok === true && typeof envelope.dataUrl === "string") {
         write({ id: run.id, type: "emit", kind: "image", dataUrl: envelope.dataUrl });
+        // 同时留两条可读痕迹：会话里一眼能看到"这轮带图"，磁盘上留一条给排查。
+        write({
+          id: run.id,
+          type: "emit",
+          kind: "text",
+          text: `[附上本轮画面 ${shot.width ?? "?"}×${shot.height ?? "?"}]`,
+        });
+        appendAttachDebug(run.id, shot);
+      } else {
+        appendAttachDebug(run.id, null, envelope && envelope.error ? envelope.error.message : "read failed");
       }
     }
   }
