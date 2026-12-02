@@ -269,53 +269,32 @@ final class ProbeActivatingStub: CUAApplicationActivating {
 }
 
 final class KeyboardForegroundGateTests: XCTestCase {
-    func testRejectsKeyboardWhenTargetIsNotFrontAndAutoActivateIsOff() {
+    /// 键盘事件按 pid 投递，目标不在前台也必须能操作——更重要的是**绝不能**激活它。
+    func testNeverActivatesTheTargetWhenItIsNotFrontmost() throws {
         let probe = StubFrontmostProbe(pid: 999)
         let activator = ProbeActivatingStub(probe: probe)
-        let service = CUAService(
-            activator: activator,
-            frontmostProbe: probe,
-            autoActivateKeyboardTarget: false
-        )
-
-        XCTAssertThrowsError(try service.ensureKeyboardTarget(pid: 42, appName: "Notes")) { error in
-            XCTAssertEqual((error as? CUAError)?.code, "WINDOW_NOT_FRONT")
-        }
-        XCTAssertTrue(activator.activatedPids.isEmpty, "关闭自动激活时不得偷偷切前台")
-    }
-
-    func testActivatesThroughTheSingleActivationChannel() throws {
-        let probe = StubFrontmostProbe(pid: 999)
-        let activator = ProbeActivatingStub(probe: probe)
-        let service = CUAService(
-            activator: activator,
-            frontmostProbe: probe,
-            autoActivateKeyboardTarget: true
-        )
+        let service = CUAService(activator: activator, frontmostProbe: probe)
 
         try service.ensureKeyboardTarget(pid: 42, appName: "Notes")
-        XCTAssertEqual(activator.activatedPids, [42])
-        XCTAssertEqual(probe.pid, 42)
+
+        XCTAssertTrue(
+            activator.activatedPids.isEmpty,
+            "投递键盘事件不得把目标应用切到前台（Codex 全程不抢前台）"
+        )
+        XCTAssertEqual(probe.pid, 999, "前台应用应保持用户原来在用的那个")
     }
 
-    func testFailsClosedWhenActivationCannotBringTargetToFront() {
-        let probe = StubFrontmostProbe(pid: 999)
+    func testFrontmostTargetIsAlsoLeftAlone() throws {
+        let probe = StubFrontmostProbe(pid: 42)
         let activator = ProbeActivatingStub(probe: probe)
-        activator.succeeds = false
-        let service = CUAService(
-            activator: activator,
-            frontmostProbe: probe,
-            autoActivateKeyboardTarget: true
-        )
+        let service = CUAService(activator: activator, frontmostProbe: probe)
 
-        XCTAssertThrowsError(try service.ensureKeyboardTarget(pid: 42, appName: "Notes")) { error in
-            XCTAssertEqual((error as? CUAError)?.code, "WINDOW_NOT_FRONT")
-        }
-        XCTAssertEqual(activator.activatedPids, [42])
+        try service.ensureKeyboardTarget(pid: 42, appName: "Notes")
+        XCTAssertTrue(activator.activatedPids.isEmpty)
     }
 
     func testInvalidPidFailsAsWindowNotFound() {
-        let service = CUAService(autoActivateKeyboardTarget: false)
+        let service = CUAService()
         XCTAssertThrowsError(try service.ensureKeyboardTarget(pid: 0, appName: "Notes")) { error in
             XCTAssertEqual((error as? CUAError)?.code, "WINDOW_NOT_FOUND")
         }

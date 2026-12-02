@@ -85,7 +85,6 @@ public final class CUAService {
     public let frontmostProbe: CUAFrontmostProbing
     /// 键盘动作前目标不在前台时，是否允许用 `activator` 把它切到前台。
     /// 关掉后键盘动作在后台目标上直接返回 `WINDOW_NOT_FRONT`。
-    public var autoActivateKeyboardTarget: Bool
     public var log: (String) -> Void
 
     /// 音频落盘目录（`~/Library/Caches/agi-mizar/cu/audio`），与截图同族。
@@ -113,7 +112,6 @@ public final class CUAService {
                 focusBinder: CUAFocusBinding = CUAAXFocusBinder(),
                 activator: CUAApplicationActivating = CUAWindowActivator(),
                 frontmostProbe: CUAFrontmostProbing = CUAAXFrontmostProbe(),
-                autoActivateKeyboardTarget: Bool = true,
                 audioDirectory: String = CUAService.defaultAudioDirectory(),
                 audioCaptureFactory: @escaping CUAAudioCaptureFactory = CUAAudioCaptures.startBestAvailable,
                 log: @escaping (String) -> Void = { _ in }) {
@@ -131,7 +129,6 @@ public final class CUAService {
         self.focusBinder = focusBinder
         self.activator = activator
         self.frontmostProbe = frontmostProbe
-        self.autoActivateKeyboardTarget = autoActivateKeyboardTarget
         self.audioDirectory = audioDirectory
         self.audioCaptureFactory = audioCaptureFactory
         self.log = log
@@ -1163,21 +1160,15 @@ public final class CUAService {
         return target
     }
 
-    /// 键盘动作的前台闸门。键盘事件按 pid 投递，但目标窗口未必是系统前台：
-    /// 先用 `frontmostProbe`（AX `AXFocusedApplication` 权威、`NSWorkspace` 兜底）确认；
-    /// 不在前台时只走唯一的激活通道 `activator`，最多等 2s 再确认，仍不成立就
-    /// 失败关闭成 `WINDOW_NOT_FRONT`（不猜、不把事件投给别的窗口）。
+    /// 键盘动作的"目标进程可投递"检查——**不抢前台**。
+    ///
+    /// 键盘事件走 `CGEventPostToPid`，直接进入目标进程的事件队列，目标应用不需要是
+    /// 系统前台应用（Codex 就是这样，全程从不激活目标）。历史上这里会
+    /// `activate(pid:)` 并把用户正在用的窗口顶掉、最多等 2 秒，那是多余且打断人的行为。
+    /// 进程内焦点由 `requireKeyWindow` / `bindInputFocus` 负责，跨应用激活只发生在
+    /// 用户显式调用 `activateWindow` 时。
     func ensureKeyboardTarget(pid: pid_t, appName: String) throws {
         guard pid > 0 else { throw CUAError.windowNotFound(appName) }
-        if frontmostProbe.frontmostPID() == pid { return }
-        guard autoActivateKeyboardTarget else { throw CUAError.windowNotFront(appName) }
-        guard activator.activate(pid: pid) else { throw CUAError.windowNotFront(appName) }
-        let deadline = Date().addingTimeInterval(2.0)
-        while Date() < deadline {
-            if frontmostProbe.frontmostPID() == pid { return }
-            usleep(50_000)
-        }
-        throw CUAError.windowNotFront(appName)
     }
 
     /// 键盘事件的前提：目标窗口是该进程的 key window（进程内焦点）。
