@@ -140,13 +140,23 @@ public final class CUAService {
     // MARK: - 基础
 
     /// 只保留最近 `keep` 张状态截图：每次 get_app_state 都会写一张，不回收会把缓存目录撑爆。
-    static func pruneShots(_ directory: String, keep: Int) {
+    ///
+    /// 必须按**修改时间**回收，不能按文件名：名字里带被控应用的 pid，
+    /// `state-35067-…` 会排在 `state-91739-…` 前面，按名字丢弃等于每写一张就删掉它自己。
+    /// `protecting` 是刚写的那张，永远不参与淘汰。
+    static func pruneShots(_ directory: String, keep: Int, protecting: String? = nil) {
         let fm = FileManager.default
         guard let names = try? fm.contentsOfDirectory(atPath: directory) else { return }
-        let shots = names.filter { $0.hasPrefix("state-") && $0.hasSuffix(".png") }.sorted()
-        guard shots.count > keep else { return }
-        for name in shots.dropLast(keep) {
-            try? fm.removeItem(atPath: (directory as NSString).appendingPathComponent(name))
+        var shots: [(path: String, modified: Date)] = []
+        for name in names where name.hasPrefix("state-") && name.hasSuffix(".png") {
+            let path = (directory as NSString).appendingPathComponent(name)
+            if let protecting, path == protecting { continue }
+            let modified = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+            shots.append((path, modified ?? .distantPast))
+        }
+        guard shots.count >= keep else { return }
+        for shot in shots.sorted(by: { $0.modified < $1.modified }).dropLast(max(0, keep - 1)) {
+            try? fm.removeItem(atPath: shot.path)
         }
     }
 
@@ -291,7 +301,7 @@ public final class CUAService {
                     do {
                         try CUACapture.write(shot.pngData, to: path)
                         screenshotPath = path
-                        CUAService.pruneShots(screenshotDirectory, keep: 20)
+                        CUAService.pruneShots(screenshotDirectory, keep: 20, protecting: path)
                     } catch {
                         notes.append("截图落盘失败：\(error)")
                     }
