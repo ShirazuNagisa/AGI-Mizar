@@ -114,6 +114,16 @@ export function ComputerUsePip({
   const stageRef = useRef(stage)
   stageRef.current = stage
 
+  // 卡片尺寸会随被控窗口的形状变化（计算器是窄条、Safari 接近满框）。
+  // 尺寸一变就要重新夹取，否则窗口缩小时卡片可能整个落到可视区之外。
+  useEffect(() => {
+    const page = measure(pageRefRef.current)
+    pageSize.current = page
+    const nextSize = { w: stage.w, h: stage.h }
+    posRef.current = clampToPage(posRef.current.x, posRef.current.y, nextSize, page)
+    paintRef.current()
+  }, [stage.w, stage.h])
+
   const paint = useCallback(() => {
     const root = rootRef.current
     if (root === null) return
@@ -256,16 +266,20 @@ export function ComputerUsePip({
     paintRef.current()
     ensureLoopRef.current()
     const observed = pageRefRef.current.current
-    const observer = new ResizeObserver(() => {
+    // 窗口变小 / 卡片变大 / 缩放变化都要重新夹取，否则卡片会停在窗口外"消失"。
+    const reclamp = () => {
       const nextPage = measure(pageRefRef.current)
       pageSize.current = nextPage
       const nextSize = { w: stageRef.current.w, h: stageRef.current.h }
       posRef.current = clampToPage(posRef.current.x, posRef.current.y, nextSize, nextPage)
       if (motion.current !== 'dragging') writePosition(sessionKey, posRef.current, browserPositionStore())
       paintRef.current()
-    })
+    }
+    const observer = new ResizeObserver(reclamp)
     if (observed !== null) observer.observe(observed)
+    window.addEventListener('resize', reclamp)
     return () => {
+      window.removeEventListener('resize', reclamp)
       observer.disconnect()
       if (frame.current !== 0) window.cancelAnimationFrame(frame.current)
       frame.current = 0
