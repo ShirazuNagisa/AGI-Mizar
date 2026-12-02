@@ -158,7 +158,15 @@ async fn a_running_session_becomes_a_card_the_relay_can_start() {
     assert_eq!(body["hostId"], store.host_id());
     assert_eq!(body["hostName"], "test-host");
     assert_eq!(body["snapshotVersion"], 2);
+    assert!(body["eventId"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("activity:")));
     assert!(body["sentAt"].as_i64().is_some_and(|sent_at| sent_at > 0));
+    assert!(body["rows"][0]["allowedDeviceIds"]
+        .as_array()
+        .is_some_and(|audience| audience
+            .iter()
+            .any(|id| id == &json!(store.devices()[0].id))));
     assert!(body["approvals"].as_array().unwrap().is_empty());
     // A stale foreground report must not suppress the start: the card is the
     // only thing that can appear when the phone was never opened for this turn.
@@ -231,6 +239,14 @@ async fn a_finished_turn_ends_the_card_and_says_which_session() {
     assert_eq!(body["endLiveActivity"], true);
     assert_eq!(body["hostId"], store.host_id());
     assert_eq!(body["hostName"], "test-host");
+    assert_eq!(body["reason"], "completed");
+    assert!(body["eventId"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("turn:")));
+    assert_eq!(
+        body["allowedDeviceIds"],
+        json!([store.devices()[0].id.clone()])
+    );
     assert_eq!(body["body"], "Refactor the parser is done");
     // An end push must reach even a device the host still believes is on
     // screen: a stale presence report must not leave the card counting.
@@ -313,7 +329,7 @@ async fn a_question_reaches_a_device_the_host_still_believes_is_on_screen() {
 
 #[tokio::test]
 async fn a_question_push_names_the_session_and_the_text_to_draw() {
-    let (server, _store, _dir) = start().await;
+    let (server, store, _dir) = start().await;
     let (base, seen) = fake_relay().await;
     server.attach_relay(RelayClient::new(base, "a-tunnel-token", 1));
 
@@ -333,10 +349,46 @@ async fn a_question_push_names_the_session_and_the_text_to_draw() {
     // this core's snapshot, so the subtitle is the host alone -- never the
     // dangling "test-host · " a naive join would leave.
     assert_eq!(body["hostName"], "test-host");
+    assert_eq!(body["hostId"], store.host_id());
     assert_eq!(body["subtitle"], "test-host");
+    assert_eq!(body["callId"], "qs-1");
+    assert!(body["eventId"]
+        .as_str()
+        .is_some_and(|id| id.starts_with(&format!("alert:{}:", store.host_id()))));
+    assert!(body["sentAt"].as_i64().is_some_and(|sent_at| sent_at > 0));
+    assert_eq!(
+        body["allowedDeviceIds"],
+        json!([store.devices()[0].id.clone()])
+    );
     // A repeated wake-up for the same interaction replaces its banner instead
     // of stacking a second one.
     assert_eq!(body["collapseId"], "qs-1");
+}
+
+#[tokio::test]
+async fn an_approval_alert_carries_its_request_and_authorized_audience() {
+    let (server, store, _dir) = start().await;
+    let (base, seen) = fake_relay().await;
+    server.attach_relay(RelayClient::new(base, "a-tunnel-token", 1));
+    let mut approval = question_batch();
+    approval.id = "approval-1".to_string();
+    approval.kind = InteractionKind::Approval;
+    approval.detail = Some("rm -rf build".to_string());
+
+    server.notify_interaction_for_tests(&approval).await;
+
+    let body = &requests_to(&seen, "/push/v1/notify")[0].body;
+    assert_eq!(body["kind"], "approval");
+    assert_eq!(body["hostId"], store.host_id());
+    assert_eq!(body["requestId"], "approval-1");
+    assert_eq!(
+        body["eventId"],
+        format!("alert:{}:approval-1", store.host_id())
+    );
+    assert_eq!(
+        body["allowedDeviceIds"],
+        json!([store.devices()[0].id.clone()])
+    );
 }
 
 #[tokio::test]
@@ -611,4 +663,49 @@ async fn the_mute_list_a_phone_registers_with_is_forwarded_to_the_relay() {
         .expect("the third registration reached the relay")
         .body;
     assert!(body.get("mutedKinds").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn android_push_capability_is_forwarded_only_for_the_supported_version() {
+    let (server, store, _dir) = start().await;
+    let (base, seen) = fake_relay().await;
+    server.attach_relay(RelayClient::new(base, "a-tunnel-token", 1));
+    let issued = store.issue("android", None).expect("a token");
+    let mut socket = phone(&server, &issued.token).await;
+
+    let supported = call(
+        &mut socket,
+        "push.register",
+        json!({
+            "token": "fcm-token",
+            "platform": "android",
+            "androidPushVersion": 1,
+        }),
+    )
+    .await;
+    assert_eq!(supported["type"], "ok", "{supported}");
+    let registrations = requests_to(&seen, "/push/v1/register");
+    let body = &registrations
+        .last()
+        .expect("the registration reached the relay")
+        .body;
+    assert_eq!(body["androidPushVersion"], 1);
+
+    let unsupported = call(
+        &mut socket,
+        "push.register",
+        json!({
+            "token": "fcm-token",
+            "platform": "android",
+            "androidPushVersion": 2,
+        }),
+    )
+    .await;
+    assert_eq!(unsupported["type"], "ok", "{unsupported}");
+    let registrations = requests_to(&seen, "/push/v1/register");
+    let body = &registrations
+        .last()
+        .expect("the second registration reached the relay")
+        .body;
+    assert!(body.get("androidPushVersion").is_none(), "{body}");
 }
