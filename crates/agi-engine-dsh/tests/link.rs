@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agi_engine::{Engine, EngineError, EngineEvent};
+use agi_engine::{Engine, EngineError, EngineEvent, GoalPlan};
 use agi_engine_dsh::DshEngine;
 use agi_protocol::domain::{RecordKind, SessionKey};
 use agi_protocol::engine::EngineId;
@@ -987,5 +987,150 @@ async fn enhance_without_a_link_says_not_connected() {
         .await
         .unwrap_err();
     assert!(matches!(error, EngineError::NotConnected { .. }), "{error}");
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn reads_the_goal_and_plan_from_one_projection_call() {
+    let mut h = start();
+    let mut events = h.engine.subscribe();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([
+        { "sessionId": "s1", "updatedAt": 1i64, "running": false }
+    ]))
+    .await;
+    // The attach-time enrichment reads projections too; answer it first so the
+    // call under test is the next one on the wire.
+    let enrich = h.next_invoke("session/projections").await;
+    let id = enrich["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": id, "ok": true,
+        "value": { "values": {} }
+    }))
+    .await;
+    while let Ok(received) = tokio::time::timeout(Duration::from_secs(2), events.recv()).await {
+        if matches!(received, Ok(EngineEvent::SessionUpdated(_))) {
+            break;
+        }
+    }
+
+    let engine = Arc::clone(&h.engine);
+    let reading = tokio::spawn(async move {
+        engine
+            .goal_plan(&SessionKey::new(EngineId::Dsh, "s1"))
+            .await
+    });
+
+    let frame = h.next_invoke("session/projections").await;
+    let id = frame["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": id, "ok": true,
+        "value": { "values": {
+            "goal": {
+                "goal": {
+                    "id": "g1", "revision": 2, "objective": "Ship it",
+                    "phase": "blocked",
+                    "blockedReason": {"code": "needs-input", "message": "Answer the question"},
+                    "maxGoalRounds": 12,
+                },
+                "roundsStarted": 3,
+                "createdAt": 1_796_000_000_000i64,
+                "updatedAt": 1_796_000_100_000i64,
+            },
+            "todos": [
+                {"content": "Read", "status": "completed"},
+                {"content": "Write", "status": "in_progress"},
+            ],
+        }}
+    }))
+    .await;
+
+    let plan = reading.await.unwrap().unwrap();
+    let goal = plan.goal.expect("the goal was not read");
+    assert_eq!(goal.id, "g1");
+    assert_eq!(goal.revision, 2);
+    assert_eq!(goal.objective, "Ship it");
+    assert_eq!(goal.phase, "blocked");
+    assert_eq!(goal.blocked_reason.as_deref(), Some("Answer the question"));
+    assert_eq!(goal.rounds_started, 3);
+    assert_eq!(goal.max_goal_rounds, 12);
+    assert_eq!(goal.created_at, 1_796_000_000_000);
+    assert_eq!(goal.updated_at, 1_796_000_100_000);
+    let plan = plan.plan.expect("the plan was not read");
+    assert_eq!(plan.steps.len(), 2);
+    assert_eq!(plan.steps[1].status, "in_progress");
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn a_session_this_engine_never_listed_is_unknown() {
+    let mut h = start();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([])).await;
+
+    let engine = Arc::clone(&h.engine);
+    let reading = tokio::spawn(async move {
+        engine
+            .goal_plan(&SessionKey::new(EngineId::Dsh, "missing"))
+            .await
+    });
+    let frame = h.next_invoke("session/projections").await;
+    let id = frame["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": id, "ok": false,
+        "code": "UNKNOWN_SESSION", "message": "no such session"
+    }))
+    .await;
+
+    match reading.await.unwrap() {
+        Err(EngineError::Upstream { code, .. }) => assert_eq!(code, "UNKNOWN_SESSION"),
+        other => panic!("an unknown session did not fail: {other:?}"),
+    }
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn a_listed_session_without_projections_degrades_to_nothing() {
+    // An older host may list a session but not answer `session/projections`.
+    // That is not a missing session: the phone keeps drawing the rest of the
+    // page and simply has no goal or plan to show.
+    let mut h = start();
+    let mut events = h.engine.subscribe();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([
+        { "sessionId": "s1", "updatedAt": 1i64, "running": false }
+    ]))
+    .await;
+    let enrich = h.next_invoke("session/projections").await;
+    let id = enrich["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": id, "ok": false,
+        "code": "NOT_IMPLEMENTED", "message": "no such endpoint"
+    }))
+    .await;
+    while let Ok(received) = tokio::time::timeout(Duration::from_secs(2), events.recv()).await {
+        if matches!(received, Ok(EngineEvent::SessionUpdated(_))) {
+            break;
+        }
+    }
+
+    let engine = Arc::clone(&h.engine);
+    let reading = tokio::spawn(async move {
+        engine
+            .goal_plan(&SessionKey::new(EngineId::Dsh, "s1"))
+            .await
+    });
+    let frame = h.next_invoke("session/projections").await;
+    let id = frame["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": id, "ok": false,
+        "code": "NOT_IMPLEMENTED", "message": "no such endpoint"
+    }))
+    .await;
+
+    assert_eq!(reading.await.unwrap().unwrap(), GoalPlan::default());
     h.handle.abort();
 }

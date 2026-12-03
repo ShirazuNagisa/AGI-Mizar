@@ -25,8 +25,10 @@ use agi_protocol::engine::{Capabilities, EngineId};
 use async_trait::async_trait;
 use serde_json::Value;
 
+pub mod goal_plan;
 pub mod usage;
 
+pub use goal_plan::{Goal, GoalPlan, Plan, PlanStep};
 pub use usage::UsageDays;
 
 /// Something that happened in an engine.
@@ -282,6 +284,17 @@ pub trait Engine: Send + Sync {
         _session: &SessionKey,
     ) -> Result<agi_protocol::usage::SessionUsage, EngineError> {
         Ok(agi_protocol::usage::SessionUsage::default())
+    }
+
+    /// The goal and todo list this session is working through.
+    ///
+    /// The default is an empty plan rather than an error, for the same reason
+    /// [`Engine::usage`] is: an adapter with no projection model still lets the
+    /// phone draw the rest of the session page, and "this engine has no goals"
+    /// is not a failure the client should show. DSH is the only product with
+    /// these projections today.
+    async fn goal_plan(&self, _session: &SessionKey) -> Result<GoalPlan, EngineError> {
+        Ok(GoalPlan::default())
     }
 
     /// Files the model said it produced.

@@ -835,7 +835,8 @@ impl MizarServer {
     /// Publish a turn-end notification, for the same reason.
     #[doc(hidden)]
     pub async fn publish_turn_end_for_tests(&self, session: &SessionKey, title: &str, end: bool) {
-        self.publish_turn_end(session, title, end).await;
+        self.publish_turn_end(session, title, end, "completed")
+            .await;
     }
 
     /// Wake the phones about one interaction, for the test that pins the
@@ -1101,7 +1102,7 @@ impl MizarServer {
                                     // used to leave the island up until the app was
                                     // opened; the session list's running flag is the
                                     // durable second source.
-                                    server.finish_card(&mut tracker, &session.key, true).await;
+                                    server.finish_card(&mut tracker, &session.key, true, "completed").await;
                                     continue;
                                 }
                                 if let Some(card) = server.current_card() {
@@ -1116,7 +1117,7 @@ impl MizarServer {
                                 // An archived or vanished session: take it off the
                                 // card, but "a turn finished" would be a claim
                                 // nobody made.
-                                server.finish_card(&mut tracker, &session, false).await;
+                                server.finish_card(&mut tracker, &session, false, "completed").await;
                             }
                             Ok(agi_protocol::api::ApiEvent::InteractionRequested { interaction: _ }) => {
                                 if let Some(card) = server.current_card() {
@@ -1143,7 +1144,12 @@ impl MizarServer {
                                 if frame.state.kind() != agi_protocol::session_state::StateKind::Terminal {
                                     continue;
                                 }
-                                server.finish_card(&mut tracker, &session, true).await;
+                                let reason = if frame.state == agi_protocol::session_state::SessionState::Completed {
+                                    "completed"
+                                } else {
+                                    "interrupted"
+                                };
+                                server.finish_card(&mut tracker, &session, true, reason).await;
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(_) => return,
@@ -1697,6 +1703,42 @@ impl MizarServer {
                         "stats": usage,
                     }),
                 )
+            }
+
+            // The phone's goal and plan cards. Both values come from the session
+            // projections, so an engine without them answers two nulls rather
+            // than an error: the cards simply stay hidden, which is what an old
+            // desktop or another agent product should look like.
+            "session.goalPlan" => {
+                let Some(key) = self.scoped_session_of(device, scope, frame) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.goalPlan needs a sessionId",
+                    );
+                };
+                let Some(engine) = self.core.engine(key.engine) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::RemoteError,
+                        format!("no engine for {}", key.engine),
+                    );
+                };
+                match engine.goal_plan(&key).await {
+                    Ok(goal_plan) => ServerFrame::ok(
+                        id,
+                        json!({
+                            "sessionId": key.to_string(),
+                            "goal": goal_plan.goal,
+                            "plan": goal_plan.plan,
+                        }),
+                    ),
+                    Err(error) => ServerFrame::error(
+                        Some(id),
+                        ErrorCode::from_engine(error.code()),
+                        error.to_string(),
+                    ),
+                }
             }
 
             // The composer's Git pill: how much is uncommitted in the directory
@@ -3385,7 +3427,8 @@ impl MizarServer {
                 )
             }
         };
-        let session = interaction.session.as_ref().map(|key| key.to_string());
+        let session_key = interaction.session.as_ref();
+        let session = session_key.map(|key| key.to_string());
         // Which computer, and which conversation on it. The phone may be paired
         // with several hosts and this banner has to answer "who is blocked?"
         // before it is opened: without the host name every approval from every
@@ -3396,6 +3439,7 @@ impl MizarServer {
         // host alone -- the banner still names a machine, which is the part
         // that was missing.
         let host_name = self.store.host_name();
+        let host_id = self.store.host_id();
         let session_title = interaction.session.as_ref().and_then(|key| {
             let snapshot = self.core.snapshot();
             snapshot
@@ -3405,14 +3449,20 @@ impl MizarServer {
                 .and_then(|session| session.title.clone())
         });
         let subtitle = notification_subtitle(&host_name, session_title.as_deref());
-        let body = json!({
+        let revision = self.activity_revision.fetch_add(1, Ordering::Relaxed);
+        let mut body = json!({
             "kind": kind,
             "title": title,
             "body": body,
             "sessionId": session,
             "threadId": session,
+            "hostId": host_id,
             "hostName": host_name,
             "subtitle": subtitle,
+            "eventId": format!("alert:{host_id}:{}", interaction.id),
+            "sentAt": activity_now(),
+            "revision": revision,
+            "allowedDeviceIds": self.android_recipient_audience(session_key),
             // The same approval may be announced more than once (a retry, a
             // replay after a relay restart). APNs replaces a notification with
             // the same collapse id instead of stacking a second banner for a
@@ -3423,6 +3473,14 @@ impl MizarServer {
             // relay reads an empty list as "every registered device".
             "exceptDeviceIds": Vec::<String>::new(),
         });
+        match interaction.kind {
+            InteractionKind::Approval => {
+                body["requestId"] = json!(interaction.id);
+            }
+            InteractionKind::Question => {
+                body["callId"] = json!(interaction.id);
+            }
+        }
         if let Err(error) = self.relay_post("/push/v1/notify", body).await {
             // A phone that cannot be woken is a worse app, not a broken host.
             tracing::debug!("mizar: no notification for {kind} — {error}");
@@ -3479,6 +3537,27 @@ impl MizarServer {
         }
     }
 
+    /// Devices that may receive an Android event for one session.
+    ///
+    /// The relay filters activity rows by device id, and the alert path uses the
+    /// same audience. Both checks have to happen here because the relay cannot
+    /// infer an engine-scoped token or a peer's session ownership.
+    fn android_recipient_audience(&self, session: Option<&SessionKey>) -> Vec<String> {
+        let Some(session) = session else {
+            return Vec::new();
+        };
+        self.store
+            .devices()
+            .into_iter()
+            .filter(|device| {
+                device.is_live()
+                    && Self::in_scope(Self::engine_scope(device), session)
+                    && self.peer_owns(device, session)
+            })
+            .map(|device| device.id)
+            .collect()
+    }
+
     /// Publish what the island should say.
     ///
     /// Always `phase: "start"`, which the relay turns into an update on a phone
@@ -3494,17 +3573,23 @@ impl MizarServer {
         // gets a card on the phone. The relay turns a start into an update when
         // the phone has already reported its own card, so including every device
         // is also what prevents a second card rather than what causes one.
+        let sent_at = activity_now();
+        let revision = self.activity_revision.fetch_add(1, Ordering::Relaxed);
         let mut body = crate::activity::activity_body(
             card,
             &[],
             &self.store.host_id(),
             &self.store.host_name(),
-            activity_now(),
+            sent_at,
         );
         // Push must obey the same token scope and peer ownership as reads.
         // A UI-selected engine is not an authorization boundary; the stored
         // token marker is. The relay filters this audience per room/device.
-        body["revision"] = json!(self.activity_revision.fetch_add(1, Ordering::Relaxed));
+        body["revision"] = json!(revision);
+        body["eventId"] = json!(format!(
+            "activity:{}:{sent_at}:{revision}",
+            self.store.host_id()
+        ));
         let devices = self.store.devices();
         for field in ["rows", "approvals"] {
             if let Some(items) = body.get_mut(field).and_then(Value::as_array_mut) {
@@ -3559,6 +3644,7 @@ impl MizarServer {
         tracker: &mut crate::activity::Tracker,
         session: &SessionKey,
         tell: bool,
+        reason: &str,
     ) {
         let title = tracker.title_of(session).unwrap_or_default();
         let Some(card) = tracker.finished(session) else {
@@ -3567,18 +3653,18 @@ impl MizarServer {
         if card.is_empty() {
             self.publish_card(&card).await;
             if tell {
-                self.publish_turn_end(session, &title, true).await;
+                self.publish_turn_end(session, &title, true, reason).await;
             }
             return;
         }
         self.publish_card(&card).await;
         if tell {
-            self.publish_turn_end(session, &title, false).await;
+            self.publish_turn_end(session, &title, false, reason).await;
         }
     }
 
     /// One turn-end notification, and the end of the card when nothing is left.
-    async fn publish_turn_end(&self, session: &SessionKey, title: &str, end: bool) {
+    async fn publish_turn_end(&self, session: &SessionKey, title: &str, end: bool, reason: &str) {
         // A foreground phone draws its own card, but the presence report can be
         // stale: iOS suspends the process between the scene change and the
         // `push.presence` call. Excluding such a phone from the **end** push is
@@ -3599,9 +3685,15 @@ impl MizarServer {
             &self.store.host_id(),
             &self.store.host_name(),
         );
+        let sent_at = activity_now();
+        let revision = self.activity_revision.fetch_add(1, Ordering::Relaxed);
+        let host_id = self.store.host_id();
         body["snapshotVersion"] = json!(2);
-        body["sentAt"] = json!(activity_now());
-        body["revision"] = json!(self.activity_revision.fetch_add(1, Ordering::Relaxed));
+        body["sentAt"] = json!(sent_at);
+        body["revision"] = json!(revision);
+        body["reason"] = json!(reason);
+        body["eventId"] = json!(format!("turn:{}:{session}:{sent_at}:{revision}", host_id));
+        body["allowedDeviceIds"] = json!(self.android_recipient_audience(Some(session)));
         if let Err(error) = self.relay_post("/push/v1/notify", body).await {
             tracing::debug!("mizar: no turn-end notification — {error}");
         }
@@ -5144,10 +5236,14 @@ fn muted_kinds_of(payload: &Value) -> Option<Vec<String>> {
 }
 
 fn push_registration_body(device_id: &str, payload: &Value, token: &str) -> Value {
+    let platform = payload
+        .get("platform")
+        .and_then(Value::as_str)
+        .unwrap_or("ios");
     let mut body = json!({
         "deviceId": device_id,
         "token": token,
-        "platform": payload.get("platform").and_then(Value::as_str).unwrap_or("ios"),
+        "platform": platform,
     });
     for field in [
         "environment",
@@ -5160,6 +5256,13 @@ fn push_registration_body(device_id: &str, payload: &Value, token: &str) -> Valu
         if let Some(value) = payload.get(field) {
             body[field] = value.clone();
         }
+    }
+    // Older relays ignore this unknown field. Older Android apps omit it and
+    // keep the legacy notification+data wire; an unknown future version is
+    // deliberately not relayed as if it meant v1.
+    if platform == "android" && payload.get("androidPushVersion").and_then(Value::as_u64) == Some(1)
+    {
+        body["androidPushVersion"] = json!(1);
     }
     // Narrowed here rather than whitelisted like the fields above: the relay
     // stores this body and replays it on every reconnect, so whatever passes
@@ -5294,6 +5397,30 @@ mod tests {
             "apns",
         );
         assert_eq!(v2["liveActivityVersion"], 2);
+
+        let android = push_registration_body(
+            "phone",
+            &json!({
+                "token": "fcm",
+                "platform": "android",
+                "androidPushVersion": 1,
+            }),
+            "fcm",
+        );
+        assert_eq!(android["androidPushVersion"], 1);
+
+        for unsupported in [json!(2), json!("1"), json!(true)] {
+            let body = push_registration_body(
+                "phone",
+                &json!({
+                    "token": "fcm",
+                    "platform": "android",
+                    "androidPushVersion": unsupported,
+                }),
+                "fcm",
+            );
+            assert!(body.get("androidPushVersion").is_none(), "{body}");
+        }
     }
 
     #[test]

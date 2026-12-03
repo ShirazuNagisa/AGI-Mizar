@@ -17,6 +17,7 @@
 
 pub mod catalog;
 pub mod engine;
+pub mod goal_plan;
 pub mod history;
 pub mod projection;
 pub mod usage;
