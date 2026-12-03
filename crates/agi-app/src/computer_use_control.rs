@@ -541,7 +541,9 @@ pub async fn computer_use_pip_snapshot(
 /// 会话里的 CU 卡片要同时满足：broker 有本会话的活动、有新鲜的预览帧。
 /// 二者缺一前端就静默不画，光看界面分不出是哪一条，这个探针就是为了分清。
 fn write_pip_probe(view: &ComputerUseControlView, frame_count: usize) {
-    let Some(home) = std::env::var_os("HOME") else { return };
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
     let dir = std::path::PathBuf::from(home).join("Library/Caches/agi-mizar/cu");
     let _ = std::fs::create_dir_all(&dir);
     // 会话卡片要同时满足：phase 是活的、有本会话的帧。缺哪一条前端都静默不画，
