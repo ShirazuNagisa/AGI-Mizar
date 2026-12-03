@@ -2,11 +2,18 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+  CU_CARD_EMPTY_H,
+  CU_CARD_W,
   CU_TOOL_PREFIXES,
+  cuCardSize,
+  INLINE_FRAME_STALE_MS,
   cardKey,
+  cardStatusLabel,
   cardStatusOf,
   computerUseToolName,
+  elapsedMs,
   formatDuration,
+  frameWithinAge,
   groupTurns,
   isComputerUseTool,
   toolSummary,
@@ -69,6 +76,27 @@ test('recognises every Computer Use prefix and rejects ordinary tools', () => {
   assert.equal(isComputerUseTool('computer_use'), false)
   assert.equal(isComputerUseTool('mcp__other_server__click'), false)
   assert.ok(CU_TOOL_PREFIXES.length > 0)
+})
+
+test('recognises the code-mode tool surface and summarises `js` by its first line', () => {
+  assert.equal(isComputerUseTool('mcp__node_repl__js'), true)
+  assert.equal(isComputerUseTool('mcp__node_repl__js_reset'), true)
+  assert.equal(isComputerUseTool('mcp__node_repl__turn_ended'), true)
+  assert.equal(isComputerUseTool('js'), true)
+  assert.equal(isComputerUseTool('js_reset'), true)
+  assert.equal(isComputerUseTool('turn_ended'), true)
+  assert.equal(isComputerUseTool('mcp__node_repl__js_add_node_module_dir'), false)
+  assert.equal(isComputerUseTool('mcp__other_server__js'), false)
+
+  assert.equal(computerUseToolName('mcp__node_repl__js'), 'js')
+  assert.equal(
+    toolSummary('mcp__node_repl__js', JSON.stringify({ code: '  const app = await cua.getAppState()\nclick(1, 2)' })),
+    '运行代码 · const app = await cua.getAppState()',
+  )
+  assert.equal(toolSummary('mcp__node_repl__js', JSON.stringify({ code: '\n\n  ' })), '运行代码')
+  assert.equal(toolSummary('mcp__node_repl__js', null), '运行代码')
+  assert.equal(toolSummary('mcp__node_repl__js_reset', '{}'), '重置代码环境')
+  assert.equal(toolSummary('mcp__node_repl__turn_ended', '{}'), '结束本轮')
 })
 
 test('strips the MCP prefix and leaves unknown names alone', () => {
@@ -190,6 +218,57 @@ test('turn_start plus turn_end yields a duration; an open turn is running', () =
   assert.equal(endOnly.running, false)
 })
 
+test('a running turn keeps counting instead of waiting for turn_end', () => {
+  const blocks = groupTurns([
+    record({ seq: 0, turn: 1, kind: 'turn_start', time: 1_000 }),
+    resultRecord('mcp__agi_mizar_computer_use__click', '{"ok":true}', { time: 2_000 }),
+  ])
+  assert.equal(blocks[0].running, true)
+  assert.equal(elapsedMs(blocks[0], 6_000), 5_000)
+
+  const done = groupTurns([
+    record({ seq: 0, turn: 1, kind: 'turn_start', time: 1_000 }),
+    record({ seq: 1, turn: 1, kind: 'turn_end', time: 4_500 }),
+  ])[0]
+  // A finished turn ignores the wall clock: its duration is final.
+  assert.equal(elapsedMs(done, 60_000), 3_500)
+  assert.equal(elapsedMs(groupTurns([record({ turn: 1, kind: 'turn_end', time: 9 })] )[0], 10), null)
+})
+
+test('a frame older than the PiP gate is not the current picture', () => {
+  const now = 1_700_000_000_000
+  assert.equal(INLINE_FRAME_STALE_MS, 1500)
+  assert.equal(frameWithinAge(now - 0, now), true)
+  assert.equal(frameWithinAge(now - 1500, now), true)
+  assert.equal(frameWithinAge(now - 1501, now), false)
+  assert.equal(frameWithinAge(now - 60_000, now), false)
+  assert.equal(frameWithinAge(Number.NaN, now), false)
+  assert.equal(frameWithinAge(now, Number.NaN), false)
+  assert.equal(frameWithinAge(now, now, -1), false)
+})
+
+test('the turn carries a badge state and a caption label', () => {
+  const ok = groupTurns([
+    record({ seq: 0, turn: 1, kind: 'turn_start', time: 1_000 }),
+    resultRecord('mcp__agi_mizar_computer_use__click', '{"ok":true}', { time: 2_000 }),
+    record({ seq: 2, turn: 1, kind: 'turn_end', time: 3_000 }),
+  ])[0]
+  assert.equal(ok.status, 'ok')
+
+  const failed = groupTurns([
+    record({ seq: 0, turn: 1, kind: 'turn_start', time: 1_000 }),
+    resultRecord('mcp__agi_mizar_computer_use__click', 'Error: denied', { time: 2_000 }),
+    record({ seq: 2, turn: 1, kind: 'turn_end', time: 3_000 }),
+  ])[0]
+  assert.equal(failed.status, 'failed')
+
+  const running = groupTurns([record({ seq: 0, turn: 4, kind: 'turn_start', time: 1_000 })])[0]
+  assert.equal(running.status, 'running')
+  assert.equal(cardStatusLabel('running'), '运行中')
+  assert.equal(cardStatusLabel('ok'), '已完成')
+  assert.equal(cardStatusLabel('failed'), '失败')
+})
+
 test('only Computer Use tool calls become tool lines', () => {
   const blocks = groupTurns([
     record({ seq: 0, turn: 1, kind: 'turn_start', time: NOW }),
@@ -281,4 +360,15 @@ test('cardStatusOf is failed for Error output or a denial and ok otherwise', () 
     ),
     'ok',
   )
+})
+
+test('内联卡保持被控窗口的形状，并拒绝非有限值', () => {
+  // 计算器 230×408：塞进 177×160 的框，出来是窄条
+  assert.deepEqual(cuCardSize({ frameWidth: 230, frameHeight: 408 }), { w: 90, h: 160 })
+  // Safari 1710×1001：接近满宽
+  assert.deepEqual(cuCardSize({ frameWidth: 1710, frameHeight: 1001 }), { w: 177, h: 104 })
+  // 空帧 / 非法帧都退回空态尺寸，绝不能是 NaN 或 0（那会让卡片整个消失）
+  assert.deepEqual(cuCardSize(null), { w: CU_CARD_W, h: CU_CARD_EMPTY_H })
+  assert.deepEqual(cuCardSize({ frameWidth: 0, frameHeight: 900 }), { w: CU_CARD_W, h: CU_CARD_EMPTY_H })
+  assert.deepEqual(cuCardSize({ frameWidth: NaN, frameHeight: 900 }), { w: CU_CARD_W, h: CU_CARD_EMPTY_H })
 })

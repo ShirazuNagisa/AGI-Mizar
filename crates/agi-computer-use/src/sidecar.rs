@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::broker::{ActionTarget, SidecarCancelToken, SidecarClient};
 use crate::error::{CuaError, CuaErrorCode};
-use crate::tools::AGENT_TOOL_NAMES;
+use crate::tools::ACTION_TOOL_NAMES;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const SIDECAR_SERVER_NAME: &str = "cua-kernel";
@@ -875,8 +875,15 @@ impl Session {
                         return Ok(result);
                     }
                 }
-                Ok(StdoutEvent::TooLong | StdoutEvent::PartialLine) => {
-                    return Err(AttemptError::protocol());
+                Ok(StdoutEvent::TooLong) => {
+                    return Err(AttemptError::protocol_detail(
+                        "Computer Use sidecar response exceeded the 4 MiB stdout line limit",
+                    ));
+                }
+                Ok(StdoutEvent::PartialLine) => {
+                    return Err(AttemptError::protocol_detail(
+                        "Computer Use sidecar response ended without a newline",
+                    ));
                 }
                 Ok(StdoutEvent::Eof | StdoutEvent::Io) | Err(RecvTimeoutError::Disconnected) => {
                     return Err(AttemptError::unavailable());
@@ -996,8 +1003,15 @@ impl Session {
                         return Ok(result);
                     }
                 }
-                Ok(StdoutEvent::TooLong | StdoutEvent::PartialLine) => {
-                    return Err(AttemptError::protocol());
+                Ok(StdoutEvent::TooLong) => {
+                    return Err(AttemptError::protocol_detail(
+                        "Computer Use sidecar response exceeded the 4 MiB stdout line limit",
+                    ));
+                }
+                Ok(StdoutEvent::PartialLine) => {
+                    return Err(AttemptError::protocol_detail(
+                        "Computer Use sidecar response ended without a newline",
+                    ));
                 }
                 Ok(StdoutEvent::Eof | StdoutEvent::Io) | Err(RecvTimeoutError::Disconnected) => {
                     return Err(AttemptError::unavailable());
@@ -1094,11 +1108,14 @@ impl AttemptError {
     }
 
     fn protocol() -> Self {
+        Self::protocol_detail("Computer Use sidecar protocol mismatch")
+    }
+
+    /// 同样归到 PROTOCOL_MISMATCH，但把**具体**原因写进消息：把"响应超长/半行/形状不对"
+    /// 全都折叠成一句话时，排查要花掉几个小时。
+    fn protocol_detail(detail: &str) -> Self {
         Self {
-            error: CuaError::new(
-                CuaErrorCode::ProtocolMismatch,
-                "Computer Use sidecar protocol mismatch",
-            ),
+            error: CuaError::new(CuaErrorCode::ProtocolMismatch, detail),
             clear_session: true,
         }
     }
@@ -1388,20 +1405,48 @@ fn read_bounded_line(reader: &mut impl BufRead, max: usize) -> io::Result<Bounde
     }
 }
 
+/// 只取开头一小段并转义，避免把整行（可能几 MB）塞进错误消息。
+fn preview_line(line: &[u8]) -> String {
+    const MAX: usize = 240;
+    let head = &line[..line.len().min(MAX)];
+    let mut text = String::from_utf8_lossy(head).replace('\n', "\\n");
+    if line.len() > MAX {
+        text.push_str(&format!("…(+{} bytes)", line.len() - MAX));
+    }
+    text
+}
+
 fn response_for_id(line: &[u8], expected_id: u64) -> Result<Option<Value>, AttemptError> {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let value: Value = serde_json::from_slice(line).map_err(|_| AttemptError::protocol())?;
-    let object = value.as_object().ok_or_else(AttemptError::protocol)?;
+    let value: Value = serde_json::from_slice(line).map_err(|_| {
+        // 把这一行的开头带出来：只说"协议不匹配"等于把真因藏起来。
+        AttemptError::protocol_detail(&format!(
+            "Computer Use sidecar emitted a non-JSON line: {}",
+            preview_line(line)
+        ))
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        AttemptError::protocol_detail(&format!(
+            "Computer Use sidecar sent a non-object response: {}",
+            preview_line(line)
+        ))
+    })?;
 
     if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Err(AttemptError::protocol());
+        return Err(AttemptError::protocol_detail(&format!(
+            "Computer Use sidecar response is not JSON-RPC 2.0: {}",
+            preview_line(line)
+        )));
     }
 
     if !object.contains_key("id") {
         if object.get("method").and_then(Value::as_str).is_some() {
             return Ok(None);
         }
-        return Err(AttemptError::protocol());
+        return Err(AttemptError::protocol_detail(&format!(
+            "Computer Use sidecar response has neither id nor method: {}",
+            preview_line(line)
+        )));
     }
 
     if object.get("id").and_then(Value::as_u64) != Some(expected_id) {
@@ -1411,11 +1456,12 @@ fn response_for_id(line: &[u8], expected_id: u64) -> Result<Option<Value>, Attem
         return Err(AttemptError::rejected(error));
     }
 
-    object
-        .get("result")
-        .cloned()
-        .map(Some)
-        .ok_or_else(AttemptError::protocol)
+    object.get("result").cloned().map(Some).ok_or_else(|| {
+        AttemptError::protocol_detail(&format!(
+            "Computer Use sidecar response has neither result nor error: {}",
+            preview_line(line)
+        ))
+    })
 }
 
 fn validate_initialize_result(result: &Value) -> Result<bool, AttemptError> {
@@ -1492,7 +1538,7 @@ fn validate_tools_list_result(result: &Value) -> Result<(), AttemptError> {
         }
     }
 
-    for required in AGENT_TOOL_NAMES
+    for required in ACTION_TOOL_NAMES
         .iter()
         .copied()
         .chain(std::iter::once("cua_stop"))

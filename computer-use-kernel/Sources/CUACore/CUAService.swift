@@ -79,13 +79,27 @@ public final class CUAService {
     public let input: CUAInput
     /// 键盘输入前的进程内焦点绑定（AX 层，不抢系统前台）。
     public let focusBinder: CUAFocusBinding
-    /// 唯一能把应用切到前台的通道，只被显式的 `activate_window` 使用。
+    /// 唯一能把应用切到前台的通道：显式 `activate_window` 与键盘动作的前台闸门共用。
     public let activator: CUAApplicationActivating
+    /// 系统前台判定（AX `AXFocusedApplication` 权威，`NSWorkspace` 兜底）。
+    public let frontmostProbe: CUAFrontmostProbing
+    /// 键盘动作前目标不在前台时，是否允许用 `activator` 把它切到前台。
+    /// 关掉后键盘动作在后台目标上直接返回 `WINDOW_NOT_FRONT`。
     public var log: (String) -> Void
+
+    /// 音频落盘目录（`~/Library/Caches/agi-mizar/cu/audio`），与截图同族。
+    public let audioDirectory: String
+    /// 音频采集通道工厂：默认系统声音优先、麦克风回退；测试注入假实现。
+    public let audioCaptureFactory: CUAAudioCaptureFactory
 
     private var sessions: [String: AppSession] = [:]
     private let lock = NSLock()
     private let previewSession = CUAPreviewSession()
+    private let audioLock = NSLock()
+    private let audioQueue = DispatchQueue(label: "me.shirazu.agimizar.cua.audio-timer")
+    private var audioSession: AudioRecordingSession?
+    /// 自动停止（到达 maxDuration）后保留一次结果：之后补发的 stop 仍返回已录内容。
+    private var lastAutoStoppedAudio: CUAAudioResult?
 
     public init(policy: CUAPolicy = .default,
                 approval: CUAApprovalProvider = AllowAllApproval(),
@@ -97,6 +111,9 @@ public final class CUAService {
                 input: CUAInput = .shared,
                 focusBinder: CUAFocusBinding = CUAAXFocusBinder(),
                 activator: CUAApplicationActivating = CUAWindowActivator(),
+                frontmostProbe: CUAFrontmostProbing = CUAAXFrontmostProbe(),
+                audioDirectory: String = CUAService.defaultAudioDirectory(),
+                audioCaptureFactory: @escaping CUAAudioCaptureFactory = CUAAudioCaptures.startBestAvailable,
                 log: @escaping (String) -> Void = { _ in }) {
         var effectivePolicy = policy
         if brokerMode {
@@ -111,6 +128,9 @@ public final class CUAService {
         self.input = input
         self.focusBinder = focusBinder
         self.activator = activator
+        self.frontmostProbe = frontmostProbe
+        self.audioDirectory = audioDirectory
+        self.audioCaptureFactory = audioCaptureFactory
         self.log = log
         if installCancelSignal {
             self.cancellation.installSignalHandler()
@@ -118,6 +138,27 @@ public final class CUAService {
     }
 
     // MARK: - 基础
+
+    /// 只保留最近 `keep` 张状态截图：每次 get_app_state 都会写一张，不回收会把缓存目录撑爆。
+    ///
+    /// 必须按**修改时间**回收，不能按文件名：名字里带被控应用的 pid，
+    /// `state-35067-…` 会排在 `state-91739-…` 前面，按名字丢弃等于每写一张就删掉它自己。
+    /// `protecting` 是刚写的那张，永远不参与淘汰。
+    static func pruneShots(_ directory: String, keep: Int, protecting: String? = nil) {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: directory) else { return }
+        var shots: [(path: String, modified: Date)] = []
+        for name in names where name.hasPrefix("state-") && name.hasSuffix(".png") {
+            let path = (directory as NSString).appendingPathComponent(name)
+            if let protecting, path == protecting { continue }
+            let modified = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+            shots.append((path, modified ?? .distantPast))
+        }
+        guard shots.count >= keep else { return }
+        for shot in shots.sorted(by: { $0.modified < $1.modified }).dropLast(max(0, keep - 1)) {
+            try? fm.removeItem(atPath: shot.path)
+        }
+    }
 
     public func permissions() -> CUAPermissions { CUAPermissions.current() }
 
@@ -252,10 +293,18 @@ public final class CUAService {
                 )
                 try checkpoint("get_app_state")
                 screenshot = shot
-                if saveScreenshotsToDisk && !brokerMode {
-                    let path = (screenshotDirectory as NSString).appendingPathComponent("state-\(pid)-\(Int(Date().timeIntervalSince1970)).png")
-                    try? CUACapture.write(shot.pngData, to: path)
-                    screenshotPath = path
+                // broker 模式也要落盘：契约里 screenshot.url 是给模型和宿主引用文件用的，
+                // 只把 base64 塞进上下文既贵又没法回溯；落盘后用固定名额回收。
+                if saveScreenshotsToDisk || brokerMode {
+                    let path = (screenshotDirectory as NSString)
+                        .appendingPathComponent("state-\(pid)-\(Int(Date().timeIntervalSince1970)).png")
+                    do {
+                        try CUACapture.write(shot.pngData, to: path)
+                        screenshotPath = path
+                        CUAService.pruneShots(screenshotDirectory, keep: 20, protecting: path)
+                    } catch {
+                        notes.append("截图落盘失败：\(error)")
+                    }
                 }
             } catch let error as CUAError {
                 // broker 模式坐标输入依赖截图证据：截图失败必须整体失败关闭，
@@ -424,7 +473,9 @@ public final class CUAService {
             currentWindowFrame: target?.window.frame,
             currentWindowScale: target.map { CUAScreen.scale(for: $0.window.frame) }
         )
-        let point = CUAPoint(x: x / scale, y: y / scale)
+        let point = CUAGeometry.toScreenPoint(
+            window: windowGeometry(for: session, scale: scale), x: x, y: y
+        )
         try postClick(
             pid: info.pid ?? 0,
             point: point,
@@ -455,13 +506,14 @@ public final class CUAService {
             currentWindowFrame: target?.window.frame,
             currentWindowScale: target.map { CUAScreen.scale(for: $0.window.frame) }
         )
-        let from = CUAPoint(x: fromX / scale, y: fromY / scale)
-        let to = CUAPoint(x: toX / scale, y: toY / scale)
+        let geometry = windowGeometry(for: session, scale: scale)
+        let from = CUAGeometry.toScreenPoint(window: geometry, x: fromX, y: fromY)
+        let to = CUAGeometry.toScreenPoint(window: geometry, x: toX, y: toY)
         let flags = try key.map { try CUAKeyParser.parse($0).flags } ?? []
         try postDrag(pid: info.pid ?? 0, from: from, to: to, flags: flags)
         try checkpoint("drag")
-        log("drag app=\(info.name) from=\(Int(from.x)),\(Int(from.y)) to=\(Int(to.x)),\(Int(to.y))")
-        return "已在 \(info.name) 从 (\(Int(fromX)),\(Int(fromY))) 拖到 (\(Int(toX)),\(Int(toY)))（截图像素）"
+        log("drag app=\(info.name) from=\(Int(fromX)),\(Int(fromY)) origin=\(Int(geometry.origin.x)),\(Int(geometry.origin.y)) to=\(Int(to.x)),\(Int(to.y))")
+        return "已在 \(info.name) 从 (\(Int(fromX)),\(Int(fromY))) 拖到 (\(Int(toX)),\(Int(toY)))（截图像素，窗口原点 \(Int(geometry.origin.x)),\(Int(geometry.origin.y))）"
     }
 
     public func scroll(app query: String, elementIndex: String, direction: String, pages: Double = 1,
@@ -555,6 +607,9 @@ public final class CUAService {
         let chord = try CUAKeyParser.parse(key)
         try verifyBrokerTargetIfNeeded(session)
         let pid = info.pid ?? 0
+        // 键盘事件虽然按 pid 投递，但仍要求目标应用是系统前台：窗口不在前台时
+        // 先走唯一的激活通道，2s 内确认不到就失败关闭（WINDOW_NOT_FRONT）。
+        try ensureKeyboardTarget(pid: pid, appName: info.name)
         // 纯虚拟键（Return / Tab / super+c）不能要求文本 marker；字面量键（中文等
         // 走 unicode 直塞）与 type_text 走同一条自校验路径。
         if let literal = chord.literal, !literal.isEmpty {
@@ -590,6 +645,7 @@ public final class CUAService {
         )
         try verifyBrokerTargetIfNeeded(session)
         let pid = info.pid ?? 0
+        try ensureKeyboardTarget(pid: pid, appName: info.name)
         guard !text.isEmpty else {
             log("type_text app=\(info.name) chars=0")
             return "已向 \(info.name) 输入 0 个字符"
@@ -730,6 +786,7 @@ public final class CUAService {
         try CUASecureField.requireMutable(element: target, operation: "paste")
         try verifyBrokerTargetIfNeeded(session)
         let pid = info.pid ?? 0
+        try ensureKeyboardTarget(pid: pid, appName: info.name)
         // HTML 粘贴进 AXValue 的不是原文（标签会被渲染），只有纯文本/markdown 能
         // 用原文做 marker 自校验；富文本仍做焦点绑定，但不做文本回读判定。
         let marker: String? = format == .html ? nil : text
@@ -774,6 +831,118 @@ public final class CUAService {
             windowNumber: number,
             frameHint: frame,
             checkpoint: { try self.checkpoint("screenshot") }
+        )
+    }
+
+    // MARK: - 音频录制
+
+    /// `~/Library/Caches/agi-mizar/cu/audio`。`cua-mcp` 以 App 身份运行时
+    /// 由 `FileManager` 解析当前用户的 Caches 目录，测试可覆写。
+    public static func defaultAudioDirectory() -> String {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return base
+            .appendingPathComponent("agi-mizar", isDirectory: true)
+            .appendingPathComponent("cu", isDirectory: true)
+            .appendingPathComponent("audio", isDirectory: true)
+            .path
+    }
+
+    public static let defaultAudioMaxDurationMs = 60_000
+    public static let maximumAudioDurationMs = 300_000
+
+    private struct AudioRecordingSession {
+        let capture: CUAAudioCapture
+        let fileURL: URL
+        let maxDurationMs: Int
+        let timer: DispatchSourceTimer
+    }
+
+    /// 开始录制。重复 start、非法时长都抛 `INVALID_ARGUMENT`。
+    @discardableResult
+    public func startAudioRecording(maxDurationMs: Int? = nil) throws -> (maxDurationMs: Int, source: CUAAudioSource) {
+        let duration = maxDurationMs ?? Self.defaultAudioMaxDurationMs
+        guard duration > 0, duration <= Self.maximumAudioDurationMs else {
+            throw CUAError.invalidArgument(
+                "maxDurationMs 必须在 1...\(Self.maximumAudioDurationMs) 之间（收到 \(duration)）"
+            )
+        }
+
+        audioLock.lock()
+        defer { audioLock.unlock() }
+        guard audioSession == nil else {
+            throw CUAError.invalidArgument("音频录制已在进行中，先调用 stop_audio_recording")
+        }
+        // 新的 start 作废上一轮自动停止留下的一次性结果。
+        lastAutoStoppedAudio = nil
+
+        let directory = URL(fileURLWithPath: audioDirectory, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            throw CUAError.internalError("无法创建音频目录：\(error.localizedDescription)")
+        }
+        let fileURL = directory.appendingPathComponent("\(UUID().uuidString).wav")
+        let capture = try audioCaptureFactory(fileURL)
+        try capture.start(fileURL: fileURL)
+
+        let timer = DispatchSource.makeTimerSource(queue: audioQueue)
+        timer.schedule(deadline: .now() + .milliseconds(duration))
+        timer.setEventHandler { [weak self] in
+            self?.finishAudioRecording(automatically: true)
+        }
+        timer.resume()
+        audioSession = AudioRecordingSession(
+            capture: capture,
+            fileURL: fileURL,
+            maxDurationMs: duration,
+            timer: timer
+        )
+        log("audio recording started source=\(capture.source.rawValue) maxDurationMs=\(duration)")
+        return (duration, capture.source)
+    }
+
+    /// 停止录制并返回落盘结果。若已因 maxDuration 自动停止，仍返回那次结果；
+    /// 从未开始或已显式 stop 过则抛 `INVALID_ARGUMENT`。
+    public func stopAudioRecording() throws -> CUAAudioResult {
+        audioLock.lock()
+        defer { audioLock.unlock() }
+        if let session = audioSession {
+            let result = finishAudioLocked(session)
+            lastAutoStoppedAudio = nil
+            log("audio recording stopped source=\(result.source.rawValue) durationMs=\(result.durationMs)")
+            return result
+        }
+        if let result = lastAutoStoppedAudio {
+            lastAutoStoppedAudio = nil
+            log("audio recording auto-stopped result returned durationMs=\(result.durationMs)")
+            return result
+        }
+        throw CUAError.invalidArgument("当前没有进行中的音频录制")
+    }
+
+    private func finishAudioRecording(automatically: Bool) {
+        audioLock.lock()
+        defer { audioLock.unlock() }
+        guard let session = audioSession else { return }
+        let result = finishAudioLocked(session)
+        if automatically {
+            lastAutoStoppedAudio = result
+            log("audio recording auto-stopped source=\(result.source.rawValue) durationMs=\(result.durationMs)")
+        }
+    }
+
+    /// 调用方必须持有 `audioLock`。
+    private func finishAudioLocked(_ session: AudioRecordingSession) -> CUAAudioResult {
+        session.timer.cancel()
+        audioSession = nil
+        let summary = session.capture.stop()
+        return CUAAudioResult(
+            fileURL: session.fileURL,
+            durationMs: summary.durationMs,
+            sampleRate: summary.sampleRate,
+            channels: summary.channels,
+            source: session.capture.source
         )
     }
 
@@ -895,6 +1064,15 @@ public final class CUAService {
         }
     }
 
+    /// 会话快照对应的窗口坐标系（截图原点 + scale）。坐标换算只允许用这一个入口，
+    /// 调用点不得自己除 scale（否则窗口不在 (0,0) 时整体偏移一个窗口原点）。
+    func windowGeometry(for session: AppSession, scale: Double) -> CUAWindowGeometry {
+        CUAWindowGeometry(
+            windowFrame: session.snapshot.windowFrame ?? CUARect(x: 0, y: 0, width: 0, height: 0),
+            scale: scale
+        )
+    }
+
     func requireCoordinateScreenshotEvidence(
         _ session: AppSession,
         operation: String,
@@ -974,7 +1152,7 @@ public final class CUAService {
         return pid
     }
 
-    // MARK: - 输入投递（只投给目标进程，不激活应用）
+    // MARK: - 输入投递（只投给目标进程；键盘动作另经前台闸门）
 
     /// 键盘输入目标：显式元素 → 当前 focused 元素 → 快照里 focused 的元素 →
     /// 窗口内面积最大的可编辑元素。解析失败、元素 secure 或不可聚焦都失败关闭。
@@ -990,6 +1168,17 @@ public final class CUAService {
         )
         let snapshotMatch = session.snapshot.nodes.first(where: { $0.element == target })
         return target
+    }
+
+    /// 键盘动作的"目标进程可投递"检查——**不抢前台**。
+    ///
+    /// 键盘事件走 `CGEventPostToPid`，直接进入目标进程的事件队列，目标应用不需要是
+    /// 系统前台应用（Codex 就是这样，全程从不激活目标）。历史上这里会
+    /// `activate(pid:)` 并把用户正在用的窗口顶掉、最多等 2 秒，那是多余且打断人的行为。
+    /// 进程内焦点由 `requireKeyWindow` / `bindInputFocus` 负责，跨应用激活只发生在
+    /// 用户显式调用 `activateWindow` 时。
+    func ensureKeyboardTarget(pid: pid_t, appName: String) throws {
+        guard pid > 0 else { throw CUAError.windowNotFound(appName) }
     }
 
     /// 键盘事件的前提：目标窗口是该进程的 key window（进程内焦点）。

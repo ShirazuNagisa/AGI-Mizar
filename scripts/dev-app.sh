@@ -69,6 +69,22 @@ if [[ -d crates/agi-app/resources/bin ]]; then
   cp -R crates/agi-app/resources/bin/. "$RESOURCES/bin/"
 fi
 
+# Computer Use sidecars and the Node code-mode runtime. package.sh stages the
+# binaries; a dev bundle has to carry them too, otherwise Resources/cua-mcp is
+# missing and the bridge cannot start the kernel.
+for sidecar in cua-mcp agi-cua-bridge; do
+  if [[ -f "crates/agi-app/resources/$sidecar" ]]; then
+    cp "crates/agi-app/resources/$sidecar" "$RESOURCES/$sidecar"
+    chmod +x "$RESOURCES/$sidecar"
+  fi
+done
+
+# The Node code-mode runtime lives in the tracked `cua-js/` directory; the
+# bundle gets a copy so `Resources/cua-js/runtime.mjs` resolves at runtime.
+if [[ -d cua-js ]]; then
+  cp -R cua-js "$RESOURCES/cua-js"
+fi
+
 # The Computer Use adapter DSH loads from inside the bundle (staged by
 # package.sh, or by hand for a dev build).
 if [[ -d crates/agi-app/resources/dsh-mizar ]]; then

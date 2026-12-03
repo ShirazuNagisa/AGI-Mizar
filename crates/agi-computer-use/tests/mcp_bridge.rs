@@ -13,9 +13,19 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use uuid::Uuid;
 
 fn spawn(args: &[&str]) -> (Child, ChildStdin, BufReader<ChildStdout>) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agi-cua-bridge"));
-    child.args(args);
-    let mut child = child
+    spawn_with_env(args, &[])
+}
+
+fn spawn_with_env(
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> (Child, ChildStdin, BufReader<ChildStdout>) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agi-cua-bridge"));
+    command.args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -24,6 +34,81 @@ fn spawn(args: &[&str]) -> (Child, ChildStdin, BufReader<ChildStdout>) {
     let stdin = child.stdin.take().expect("stdin");
     let stdout = BufReader::new(child.stdout.take().expect("stdout"));
     (child, stdin, stdout)
+}
+
+/// Minimal stand-in for WP2's `cua-js/runtime.mjs`. It speaks only contract §5
+/// so the bridge's child-process, forwarding, and budget paths are exercised
+/// without depending on the real sandbox.
+const STUB_RUNTIME: &str = r#"
+import { createInterface } from "node:readline";
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+let awaiting = null;
+createInterface({ input: process.stdin }).on("line", (line) => {
+  if (!line.trim()) return;
+  const message = JSON.parse(line);
+  if (message.type === "callResult") {
+    send({ id: awaiting, type: "emit", kind: "text", text: JSON.stringify(message) });
+    send({ id: awaiting, type: "result", ok: true, value: null });
+    awaiting = null;
+    return;
+  }
+  if (message.op === "reset" || message.op === "turnEnded") {
+    send({ id: message.id, type: "result", ok: true });
+    return;
+  }
+  if (message.op !== "run") return;
+  if (message.code.includes("HANG")) return;
+  if (message.code.includes("CALL")) {
+    awaiting = message.id;
+    send({ id: message.id, type: "call", method: "list_apps", args: {} });
+    return;
+  }
+  if (message.code.includes("SYNTAX")) {
+    send({ id: message.id, type: "result", ok: false, error: { code: "JS_SYNTAX_ERROR", message: "unexpected token" } });
+    return;
+  }
+  send({ id: message.id, type: "meta", value: { title: "stub", requestMeta: message.meta } });
+  send({ id: message.id, type: "emit", kind: "text", text: "hello from node" });
+  send({ id: message.id, type: "emit", kind: "image", dataUrl: "data:image/png;base64,aGVsbG8=" });
+  send({ id: message.id, type: "elicit", request: { message: "ok?" } });
+  send({ id: message.id, type: "result", ok: true, value: { done: true } });
+});
+"#;
+
+fn write_stub_runtime() -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "agi-cua-js-stub-{}-{}.mjs",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    std::fs::write(&path, STUB_RUNTIME).expect("write stub runtime");
+    path
+}
+
+fn node_on_path() -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| directory.join("node").is_file())
+    })
+}
+
+async fn call_tool(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    id: i64,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    send(
+        stdin,
+        stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }),
+    )
+    .await
 }
 
 async fn send(stdin: &mut ChildStdin, stdout: &mut BufReader<ChildStdout>, value: Value) -> Value {
@@ -160,7 +245,7 @@ async fn auto_session_is_a_unique_uuid_and_stays_fixed_for_the_process() {
 }
 
 #[tokio::test]
-async fn dry_run_mcp_lists_exactly_the_eleven_agent_tools() {
+async fn dry_run_mcp_lists_exactly_the_three_code_mode_tools() {
     let (mut child, mut stdin, mut stdout) = spawn(&["--dry-run"]);
     let init = send(
         &mut stdin,
@@ -182,11 +267,23 @@ async fn dry_run_mcp_lists_exactly_the_eleven_agent_tools() {
     )
     .await;
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 3);
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(names, vec!["js", "js_reset", "turn_ended"]);
+    for tool in tools {
+        assert!(tool["inputSchema"]["properties"].is_object());
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    }
     assert!(tools.iter().all(|tool| !tool["name"]
         .as_str()
         .unwrap_or_default()
         .starts_with("cua_")));
+    assert!(tools
+        .iter()
+        .all(|tool| tool["name"].as_str() != Some("list_apps")));
 
     drop(stdin);
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
@@ -436,4 +533,203 @@ async fn tools_call_forwards_the_dsh_proof_from_meta_without_touching_connection
     drop(stdin);
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
     let _ = std::fs::remove_file(socket);
+}
+
+#[tokio::test]
+async fn js_runs_in_the_node_child_and_renders_emitted_content_in_order() {
+    if !node_on_path() {
+        eprintln!("skipping: no node on PATH");
+        return;
+    }
+    let entry = write_stub_runtime();
+    let entry = entry.to_string_lossy().into_owned();
+    let (mut child, mut stdin, mut stdout) =
+        spawn_with_env(&["--dry-run"], &[("AGI_MIZAR_CUA_JS_ENTRY", &entry)]);
+    let init = send(
+        &mut stdin,
+        &mut stdout,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2024-11-05" } }),
+    )
+    .await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "agi-cua-bridge");
+
+    let response = call_tool(&mut stdin, &mut stdout, 2, "js", json!({ "code": "EMIT" })).await;
+    assert_eq!(response["result"]["isError"], false);
+    let content = response["result"]["content"].as_array().expect("content");
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[0]["text"], "hello from node");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["data"], "aGVsbG8=");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    // The last item is the JSON result value, appended after every emit.
+    assert_eq!(content[2]["type"], "text");
+    assert!(content[2]["text"].as_str().unwrap().contains("\"done\""));
+    assert_eq!(response["result"]["_meta"]["title"], "stub");
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("bridge exits")
+        .unwrap();
+    assert!(status.success(), "bridge exited cleanly");
+    let _ = std::fs::remove_file(entry);
+}
+
+#[tokio::test]
+async fn js_syntax_errors_come_back_as_js_syntax_error_with_a_numeric_code() {
+    if !node_on_path() {
+        eprintln!("skipping: no node on PATH");
+        return;
+    }
+    let entry = write_stub_runtime();
+    let entry = entry.to_string_lossy().into_owned();
+    let (mut child, mut stdin, mut stdout) =
+        spawn_with_env(&["--dry-run"], &[("AGI_MIZAR_CUA_JS_ENTRY", &entry)]);
+    let response = call_tool(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "js",
+        json!({ "code": "SYNTAX" }),
+    )
+    .await;
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(
+        response["result"]["structuredContent"]["code"],
+        "JS_SYNTAX_ERROR"
+    );
+    assert_eq!(
+        response["result"]["structuredContent"]["numericCode"],
+        -10003
+    );
+    assert!(response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("JS_SYNTAX_ERROR"));
+
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    let _ = std::fs::remove_file(entry);
+}
+
+#[tokio::test]
+async fn js_budget_terminates_the_child_and_reports_budget_exceeded() {
+    if !node_on_path() {
+        eprintln!("skipping: no node on PATH");
+        return;
+    }
+    let entry = write_stub_runtime();
+    let entry = entry.to_string_lossy().into_owned();
+    let (mut child, mut stdin, mut stdout) = spawn_with_env(
+        &["--dry-run"],
+        &[
+            ("AGI_MIZAR_CUA_JS_ENTRY", &entry),
+            ("AGI_MIZAR_CUA_JS_BUDGET_MS", "300"),
+        ],
+    );
+    let response = call_tool(&mut stdin, &mut stdout, 4, "js", json!({ "code": "HANG" })).await;
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(
+        response["result"]["structuredContent"]["code"],
+        "BUDGET_EXCEEDED"
+    );
+    // Contract §7 maps the 120 s budget failure onto Codex's TIMEOUT number.
+    assert_eq!(
+        response["result"]["structuredContent"]["numericCode"],
+        -10005
+    );
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("bridge exits")
+        .unwrap();
+    assert!(status.success());
+    let _ = std::fs::remove_file(entry);
+}
+
+#[tokio::test]
+async fn js_reset_and_turn_ended_answer_without_a_broker() {
+    if !node_on_path() {
+        eprintln!("skipping: no node on PATH");
+        return;
+    }
+    let entry = write_stub_runtime();
+    let entry = entry.to_string_lossy().into_owned();
+    let (mut child, mut stdin, mut stdout) =
+        spawn_with_env(&["--dry-run"], &[("AGI_MIZAR_CUA_JS_ENTRY", &entry)]);
+
+    let reset = call_tool(&mut stdin, &mut stdout, 5, "js_reset", json!({})).await;
+    assert_eq!(reset["result"]["isError"], false);
+    assert_eq!(reset["result"]["content"][0]["text"], "运行时已重置");
+
+    let turn = call_tool(
+        &mut stdin,
+        &mut stdout,
+        6,
+        "turn_ended",
+        json!({ "hookEventName": "turn_ended" }),
+    )
+    .await;
+    assert_eq!(turn["result"]["isError"], false);
+    assert_eq!(turn["result"]["content"], json!([]));
+
+    let missing = call_tool(&mut stdin, &mut stdout, 7, "turn_ended", json!({})).await;
+    assert_eq!(missing["result"]["isError"], true);
+    assert_eq!(
+        missing["result"]["structuredContent"]["code"],
+        "PROTOCOL_MISMATCH"
+    );
+
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    let _ = std::fs::remove_file(entry);
+}
+
+#[tokio::test]
+async fn nested_cua_calls_are_forwarded_and_fail_closed_without_a_broker() {
+    if !node_on_path() {
+        eprintln!("skipping: no node on PATH");
+        return;
+    }
+    let entry = write_stub_runtime();
+    let entry = entry.to_string_lossy().into_owned();
+    let (mut child, mut stdin, mut stdout) =
+        spawn_with_env(&["--dry-run"], &[("AGI_MIZAR_CUA_JS_ENTRY", &entry)]);
+    // The dry-run bridge has no broker: the nested `list_apps` must come back as
+    // a structured SIDECAR_UNAVAILABLE callResult, not a silent success.
+    let response = call_tool(&mut stdin, &mut stdout, 8, "js", json!({ "code": "CALL" })).await;
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("callResult"), "child saw the reply: {text}");
+    assert!(
+        text.contains("SIDECAR_UNAVAILABLE"),
+        "reply was an error: {text}"
+    );
+    assert!(text.contains("numericCode"));
+
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    let _ = std::fs::remove_file(entry);
+}
+
+#[tokio::test]
+async fn missing_node_reports_a_clear_sidecar_unavailable() {
+    let (mut child, mut stdin, mut stdout) = spawn_with_env(
+        &["--dry-run"],
+        &[("AGI_MIZAR_NODE_BIN", "/nonexistent/definitely-not-node")],
+    );
+    let response = call_tool(&mut stdin, &mut stdout, 9, "js", json!({ "code": "1" })).await;
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(
+        response["result"]["structuredContent"]["code"],
+        "SIDECAR_UNAVAILABLE"
+    );
+    let message = response["result"]["structuredContent"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(message.contains("AGI_MIZAR_NODE_BIN"), "message: {message}");
+
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
 }

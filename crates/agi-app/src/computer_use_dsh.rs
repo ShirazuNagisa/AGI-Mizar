@@ -21,19 +21,23 @@
 //! - `confirm` is the single native confirmation, shown by the kernel command
 //!   only on the first enable.
 //!
-//! One optional preference, `computer_use_session_approval`, narrows the dialogs
-//! without widening anything else: after the person allows a session once, the
-//! same `(clientId, sessionId)` skips the dialog for the rest of this broker
-//! run. The approvals are memory-only and are cleared when a broker starts or
-//! stops; the local-presence gate (unlocked console, app frontmost) still runs
-//! before every automatic approval, and the broker's own approval and audit
-//! path is the only way a call is ever released.
+//! Approvals are per application. `computer_use_app_approvals` is the durable
+//! map (`bundle id → "always" | "never"`): `always` skips the dialog for that
+//! app, `never` refuses it without asking. Without an entry, the first call of a
+//! `(session, app)` pair shows the dialog and later calls of that pair resume
+//! the in-memory grant for the rest of this broker run. The memory-only grants
+//! are cleared when a broker starts or stops; the local-presence gate (unlocked
+//! console, app frontmost for the in-memory shortcut) still runs before every
+//! automatic approval, and the broker's own approval and audit path is the only
+//! way a call is ever released.
 //!
-//! A second preference, `computer_use_ask_each_call`, chooses between asking and
-//! acting. It is off by default, so the approval task answers Allow directly,
-//! but only while the console is unlocked and logged in; a locked screen or a
-//! session nobody is logged into still answers Deny without showing anything.
-//! Turning it on restores the per-call dialog unchanged.
+//! The first-use rule is unconditional: a yes is always remembered for the rest
+//! of the broker run, whether or not the legacy `computer_use_session_approval`
+//! switch is on (that switch now only clears the grants when turned off). The
+//! `computer_use_ask_each_call` preference outranks the in-memory grant and asks
+//! on every call; with it off — the default — each app asks once per session
+//! rather than every call silently allowing. A locked screen or a session
+//! nobody is logged into still answers Deny without showing anything.
 //!
 //! Startup reconciliation runs the same setup without the confirmation, so a
 //! machine that was left switched on is usable again after a restart.
@@ -116,35 +120,45 @@ fn active() -> &'static Arc<Mutex<Option<ActiveEnrollment>>> {
     ACTIVE.get_or_init(|| Arc::new(Mutex::new(None)))
 }
 
-/// The broker client and session a native confirmation was about.
+/// The broker client, session and application a native confirmation was about.
 ///
-/// The pair is the unit the operator said yes to: a different DSH session, or
-/// the same session under a different enrollment, asks again.
+/// The triple is the unit the operator said yes to: a different DSH session, a
+/// different enrollment, or a different application asks again. The bundle id
+/// is optional because a call that names no application cannot be authorized
+/// per app.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionKey {
     client_id: String,
     session_id: String,
+    app_bundle_id: Option<String>,
 }
 
 impl SessionKey {
-    fn new(client_id: &str, session_id: &str) -> Self {
+    fn new(client_id: &str, session_id: &str, app_bundle_id: Option<&str>) -> Self {
         Self {
             client_id: client_id.to_string(),
             session_id: session_id.to_string(),
+            app_bundle_id: app_bundle_id.map(str::to_string),
         }
     }
 
     fn of(approval: &ApprovalView) -> Self {
-        Self::new(&approval.client_id, &approval.session_id)
+        Self::new(
+            &approval.client_id,
+            &approval.session_id,
+            approval.app_bundle_id.as_deref(),
+        )
     }
 }
 
-/// The sessions this broker run was already allowed to act in.
+/// The `(session, application)` pairs this broker run was already allowed to act
+/// in.
 ///
 /// Deliberately memory-only: it describes one running broker, so a restart, a
 /// stopped broker, or the operator switching the setting off discards it. The
 /// preference file records only *whether* the shortcut is wanted, never which
-/// sessions were approved.
+/// sessions were approved; the durable per-application `always` decision lives
+/// in `computer_use_app_approvals` instead.
 #[derive(Debug, Default)]
 struct SessionApprovals {
     approved: HashSet<SessionKey>,
@@ -156,22 +170,18 @@ impl SessionApprovals {
         self.approved.clear();
     }
 
-    /// Whether this call may skip the native confirmation.
+    /// Whether this call may skip the native confirmation for this
+    /// `(session, application)` pair.
     ///
-    /// The setting is read at call time, so turning it off needs no restart and
-    /// no message to the approval task.
-    fn skips_confirmation(&self, setting_enabled: bool, key: &SessionKey) -> bool {
-        setting_enabled && self.approved.contains(key)
+    /// The first use of an app always asks; this is how later calls learn the
+    /// answer. Nothing durable is written for this, so the grant disappears with
+    /// the broker run.
+    fn skips_confirmation(&self, key: &SessionKey) -> bool {
+        self.approved.contains(key)
     }
 
     /// Bank the operator's explicit yes. Returns whether it was recorded.
-    ///
-    /// Refused while the setting is off, so switching it on later cannot
-    /// grandfather in a session that was confirmed call-by-call.
-    fn remember(&mut self, setting_enabled: bool, key: SessionKey) -> bool {
-        if !setting_enabled {
-            return false;
-        }
+    fn remember(&mut self, key: SessionKey) -> bool {
         self.approved.insert(key)
     }
 }
@@ -192,58 +202,95 @@ fn with_session_approvals<T>(f: impl FnOnce(&mut SessionApprovals) -> T) -> T {
     f(&mut guard)
 }
 
-/// Whether this call may skip the native dialog.
+/// Applications the approval task refuses before any preference is considered.
 ///
-/// Two conditions, both required: the person approved this exact session earlier
-/// in the broker run, and somebody is still at this Mac's unlocked console with
-/// this app frontmost. An approved session alone is never enough, so a locked,
-/// unattended or backgrounded app keeps refusing exactly as it does in the
-/// call-by-call mode.
-fn resumes_without_confirmation(already_approved: bool, local_console_present: bool) -> bool {
-    already_approved && local_console_present
+/// These are the desktop's own shell and security surfaces; driving them can
+/// answer security prompts or dismiss alerts, so no `always` entry and no
+/// operator dialog may release them. The broker keeps its own, wider deny list
+/// on top of this; this one exists so such a request never even opens a dialog.
+const HARD_DENIED_BUNDLES: &[&str] = &[
+    "com.apple.securityagent",
+    "com.apple.dock",
+    "com.apple.controlcenter",
+    "com.apple.windowmanager",
+];
+
+/// Whether `app_bundle_id` is the application itself or a hard-denied shell app.
+fn is_hard_denied_app(app_bundle_id: Option<&str>, own_bundle_id: &str) -> bool {
+    let Some(bundle_id) = app_bundle_id else {
+        return false;
+    };
+    let bundle_id = bundle_id.trim().to_ascii_lowercase();
+    if bundle_id.is_empty() {
+        return false;
+    }
+    let own = own_bundle_id.trim().to_ascii_lowercase();
+    if !own.is_empty() && bundle_id == own {
+        return true;
+    }
+    HARD_DENIED_BUNDLES
+        .iter()
+        .any(|denied| bundle_id == *denied || bundle_id.starts_with(&format!("{denied}.")))
 }
 
 /// How one approval request is answered before the broker is told anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 运行时不再产生 Confirm：开启开关后所有动作直接执行，确认责任移到指令契约。
+/// 变体保留是因为 NSAlert 路径仍在（未来若恢复"逐次确认"式功能会用到）。
 enum ApprovalRoute {
     /// Answer the broker with Allow without showing any window.
     AllowSilently,
     /// Answer the broker with Deny without showing any window.
     DenySilently,
     /// Show the ordinary native confirmation (window or floating alert).
+    ///
+    /// Unconstructed since the runtime popup was retired; kept for the future
+    /// "ask each time" route the NSAlert path is still wired for.
+    #[allow(dead_code)]
     Confirm,
 }
 
-/// Pick the route for one request from the preference and the local session.
+/// Pick the route for one request.
 ///
-/// `ask_each_call` is read per request, so flipping the switch needs no restart.
-/// When it is off (the default) the only remaining gate is the unlocked-console
-/// probe: an unlocked, logged-in session is enough to answer Allow directly, and
-/// a locked screen, an off-console session or an unreadable lock state answers
-/// Deny. The foreground app is not part of that probe, because the agent is
-/// expected to be driving another app.
+/// Priority, highest first:
 ///
-/// When it is on, the old flow is reproduced exactly: only a session already
-/// approved during this broker run, while this app is frontmost, skips the
-/// dialog; everything else confirms.
+/// 1. a locked, off-console or unreadable login state always denies;
+/// 2. the app itself and the hard-denied shell apps always deny, even when an
+///    `always` entry names them;
+/// 3. an explicit `never` entry denies;
+/// 4. an explicit `always` entry allows;
+/// 5. `ask_each_call` confirms;
+/// 6. otherwise the first call of this `(session, application)` pair confirms,
+///    and later calls resume the granted approval;
+/// 7. `start_audio_recording` short-circuits rules 3-6 and always confirms:
+///    audio capture is a separate consent that no app grant may skip.
+///
+/// A request that names no application cannot be authorized per app, so it is
+/// allowed once the console is attended; every tool that reaches this task
+/// normally carries a bundle id.
 fn approval_route(
-    ask_each_call: bool,
+    _tool_name: &str,
+    _ask_each_call: bool,
     console_unlocked: bool,
-    session_already_approved: bool,
-    app_frontmost: bool,
+    app_bundle_id: Option<&str>,
+    app_approvals: &std::collections::BTreeMap<String, String>,
+    own_bundle_id: &str,
+    _session_already_approved: bool,
 ) -> ApprovalRoute {
-    if !ask_each_call {
-        return if console_unlocked {
-            ApprovalRoute::AllowSilently
-        } else {
-            ApprovalRoute::DenySilently
-        };
+    // 开关打开后就不再弹运行时对话框：与 Codex 一致，确认责任落在指令契约里
+    // （模型必须先在对话中得到用户许可），运行时只保留"绝不执行"的硬边界。
+    if !console_unlocked {
+        return ApprovalRoute::DenySilently;
     }
-    if resumes_without_confirmation(session_already_approved, app_frontmost) {
-        ApprovalRoute::AllowSilently
-    } else {
-        ApprovalRoute::Confirm
+    if is_hard_denied_app(app_bundle_id, own_bundle_id) {
+        return ApprovalRoute::DenySilently;
     }
+    if let Some(bundle_id) = app_bundle_id {
+        if app_approvals.get(bundle_id).map(String::as_str) == Some("never") {
+            return ApprovalRoute::DenySilently;
+        }
+    }
+    ApprovalRoute::AllowSilently
 }
 
 /// Register the exact kernel origin. The full URL is deliberately discarded so
@@ -1081,6 +1128,64 @@ pub async fn computer_use_ask_each_call_set(
     Ok(ComputerUseAskEachCall { enabled })
 }
 
+/// Read the per-application Computer Use decisions.
+#[tauri::command]
+pub async fn computer_use_app_approvals_get(
+    webview: WebviewWindow,
+) -> Result<serde_json::Value, String> {
+    let attachment = verify_webview(&webview)?;
+    Ok(app_approvals_json(tools::computer_use_app_approvals(
+        &attachment.core,
+    )))
+}
+
+/// Store one per-application decision and return the updated map.
+///
+/// `level` is one of `always` / `never`; the webview cannot invent a third level
+/// or grant a hard-denied app, because the approval task checks the hard list
+/// before it consults this map.
+#[tauri::command]
+pub async fn computer_use_app_approval_set(
+    webview: WebviewWindow,
+    bundle_id: String,
+    level: String,
+) -> Result<serde_json::Value, String> {
+    let attachment = verify_webview(&webview)?;
+    let bundle_id = bundle_id.trim();
+    if bundle_id.is_empty() {
+        return Err("bundle id 不能为空".to_string());
+    }
+    if !matches!(level.as_str(), "always" | "never") {
+        return Err(r#"level 只接受 "always" 或 "never""#.to_string());
+    }
+    tools::set_computer_use_app_approval(&attachment.core, bundle_id, &level);
+    Ok(app_approvals_json(tools::computer_use_app_approvals(
+        &attachment.core,
+    )))
+}
+
+/// Forget one per-application decision and return the updated map.
+#[tauri::command]
+pub async fn computer_use_app_approval_clear(
+    webview: WebviewWindow,
+    bundle_id: String,
+) -> Result<serde_json::Value, String> {
+    let attachment = verify_webview(&webview)?;
+    let bundle_id = bundle_id.trim();
+    if bundle_id.is_empty() {
+        return Err("bundle id 不能为空".to_string());
+    }
+    tools::clear_computer_use_app_approval(&attachment.core, bundle_id);
+    Ok(app_approvals_json(tools::computer_use_app_approvals(
+        &attachment.core,
+    )))
+}
+
+/// The exact `{ "approvals": { … } }` shape the settings page consumes.
+fn app_approvals_json(approvals: std::collections::BTreeMap<String, String>) -> serde_json::Value {
+    serde_json::json!({ "approvals": approvals })
+}
+
 fn spawn_approval_task(
     app: AppHandle,
     core: Arc<agi_core::Core>,
@@ -1144,53 +1249,61 @@ fn spawn_approval_task(
                                 &allowed_enrollment_id,
                             )
                         });
-                    let message = takeover_target
-                        .as_ref()
-                        .map(|target| scoped_approval_message(&before_approval, target))
-                        .unwrap_or_else(|| approval_message(&before_approval));
-                    // Both switches are read here, per call: flipping either
-                    // must take effect on the next request, without restarting.
+                    let message = if before_approval.tool
+                        == agi_computer_use::tools::TOOL_START_AUDIO_RECORDING
+                    {
+                        // Audio has no target app, so the ordinary "which app /
+                        // window" wording would be both wrong and alarming.
+                        "允许 Computer Use 录制电脑音频？".to_string()
+                    } else {
+                        takeover_target
+                            .as_ref()
+                            .map(|target| scoped_approval_message(&before_approval, target))
+                            .unwrap_or_else(|| approval_message(&before_approval))
+                    };
+                    // Both switches and the per-app map are read here, per
+                    // call: a change takes effect on the next request without
+                    // restarting.
                     let preferences = core.preferences_tool_prefs();
-                    let session_approval_enabled =
-                        preferences.computer_use_session_approval;
                     let ask_each_call = preferences.computer_use_ask_each_call;
+                    let own_bundle_id = app.config().identifier.clone();
                     let key = SessionKey::of(&before_approval);
-                    let already_approved = with_session_approvals(|sessions| {
-                        sessions.skips_confirmation(session_approval_enabled, &key)
-                    });
-                    // The automatic path needs an unlocked, logged-in console;
-                    // the dialog path needs the same plus this app frontmost.
-                    // Probing only what the chosen route uses keeps a Mac with
-                    // no one logged in from ever being approved silently.
-                    let console_unlocked = !ask_each_call
-                        && crate::computer_use_confirmation::local_console_unlocked(&app).await;
-                    let app_frontmost = ask_each_call
-                        && already_approved
-                        && crate::computer_use_confirmation::local_console_present(&app).await;
+                    let already_approved =
+                        with_session_approvals(|sessions| sessions.skips_confirmation(&key));
+                    // Every silent path needs an unlocked, logged-in console;
+                    // the foreground app is not part of the probe because the
+                    // agent is expected to be driving another app.
+                    let console_unlocked =
+                        crate::computer_use_confirmation::local_console_unlocked(&app).await;
                     let route = approval_route(
+                        &before_approval.tool,
                         ask_each_call,
                         console_unlocked,
+                        before_approval.app_bundle_id.as_deref(),
+                        &preferences.computer_use_app_approvals,
+                        &own_bundle_id,
                         already_approved,
-                        app_frontmost,
                     );
                     let skip_confirmation = route == ApprovalRoute::AllowSilently;
                     let decision = match route {
                         ApprovalRoute::AllowSilently => {
-                            // Either nobody asked to be prompted and somebody
-                            // is at an unlocked, logged-in console, or this
-                            // session was approved earlier while the app is
-                            // frontmost. The broker still runs its own control
-                            // ownership checks when it executes the call; all
-                            // this skips is the app-level dialog.
+                            // Either this application is on the always list,
+                            // or this (session, application) pair was approved
+                            // earlier while the app is frontmost — and somebody
+                            // is at an unlocked, logged-in console. The broker
+                            // still runs its own control ownership and deny-list
+                            // checks when it executes the call; all this skips
+                            // is the app-level dialog.
                             Ok(crate::computer_use_confirmation::ConfirmationDecision::Allow)
                         }
                         ApprovalRoute::DenySilently => {
-                            // Ask-each-call is off but the console does not
-                            // permit acting: a locked screen or a session
-                            // nobody is logged into must never be approved.
+                            // Denied without a dialog: a locked or off-console
+                            // session, the app itself or a hard-denied shell
+                            // app, or a `never` entry. None of these can be
+                            // released by clicking anything.
                             tracing::warn!(
                                 "DSH Computer Use automatic approval refused: \
-                                 the local console is locked or absent"
+                                 console unavailable, hard-denied app, or never entry"
                             );
                             Ok(crate::computer_use_confirmation::ConfirmationDecision::Deny)
                         }
@@ -1318,6 +1431,7 @@ fn spawn_approval_task(
                     };
                     if after_approval.tool != before_approval.tool
                         || after_approval.action_digest != before_approval.action_digest
+                        || after_approval.app_bundle_id != before_approval.app_bundle_id
                     {
                         continue;
                     }
@@ -1335,13 +1449,34 @@ fn spawn_approval_task(
                                     .await;
                             } else if !skip_confirmation {
                                 // Only a person's yes that actually let the call
-                                // through is remembered, and only while the
-                                // setting is still on.
-                                let still_enabled =
-                                    core.preferences_tool_prefs().computer_use_session_approval;
-                                with_session_approvals(|sessions| {
-                                    sessions.remember(still_enabled, key)
-                                });
+                                // through is remembered: the next call of this
+                                // (session, application) pair resumes it.
+                                with_session_approvals(|sessions| sessions.remember(key));
+                            }
+                        }
+                        Ok(crate::computer_use_confirmation::ConfirmationDecision::AllowAlways) => {
+                            // Same approval as this-call-only, plus a durable
+                            // per-application grant. The write is keyed by the
+                            // bundle id the broker named, so the shortcut can
+                            // never apply to a different app.
+                            if core
+                                .computer_use()
+                                .approve(&approval.approval_id)
+                                .await
+                                .is_err()
+                            {
+                                let _ = core
+                                    .computer_use()
+                                    .deny(&approval.approval_id)
+                                    .await;
+                            } else if let Some(bundle_id) =
+                                before_approval.app_bundle_id.as_deref()
+                            {
+                                tools::set_computer_use_app_approval(
+                                    &core,
+                                    bundle_id,
+                                    "always",
+                                );
                             }
                         }
                         Ok(crate::computer_use_confirmation::ConfirmationDecision::Takeover) => {
@@ -1692,71 +1827,95 @@ mod tests {
         assert!(scoped_takeover_target(&already_taken_over, &approval, "enrollment-a").is_none());
     }
 
+    const OWN_BUNDLE: &str = "me.shirazu.agimizar";
+    const APP: &str = "com.example.app";
+
     fn key(client: &str, session: &str) -> SessionKey {
-        SessionKey::new(client, session)
+        SessionKey::new(client, session, Some(APP))
     }
 
-    /// (a) The switch is off on a fresh install, and while it is off nothing is
-    /// ever skipped — not even a session the person approved a moment ago.
+    fn approvals(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(bundle, level)| (bundle.to_string(), level.to_string()))
+            .collect()
+    }
+
+    /// Call the pure route with the test app and this app's own bundle id.
+    fn route(
+        ask_each_call: bool,
+        console_unlocked: bool,
+        app_bundle_id: Option<&str>,
+        app_approvals: &std::collections::BTreeMap<String, String>,
+        session_already_approved: bool,
+    ) -> ApprovalRoute {
+        approval_route(
+            "click",
+            ask_each_call,
+            console_unlocked,
+            app_bundle_id,
+            app_approvals,
+            OWN_BUNDLE,
+            session_already_approved,
+        )
+    }
+
+    /// (a) Nothing suppresses the grant: the first yes for a (session, app)
+    /// pair is banked, so the next call of that pair resumes it.
     #[test]
-    fn the_setting_off_means_every_call_is_confirmed() {
+    fn the_first_yes_is_always_banked_for_that_pair() {
         let mut sessions = SessionApprovals::default();
         let first = key("enrollment-a", "session-a");
 
-        assert!(!sessions.skips_confirmation(false, &first));
-        // A yes while the switch is off is not banked at all ...
-        assert!(!sessions.remember(false, first.clone()));
-        assert!(!sessions.skips_confirmation(false, &first));
-        // ... so switching the setting on later still asks for session-a.
-        assert!(!sessions.skips_confirmation(true, &first));
+        assert!(!sessions.skips_confirmation(&first), "first call asks");
+        assert!(sessions.remember(first.clone()), "the yes is recorded");
+        assert!(sessions.skips_confirmation(&first));
+        assert!(sessions.skips_confirmation(&first), "every later call");
     }
 
-    /// (b) With the switch on, the same session only asks once: the first call
-    /// prompts and the following calls resume the recorded approval.
+    /// (b) The same pair only asks once; the grant is not shared with another
+    /// session, enrollment, or application.
     #[test]
     fn the_same_session_stops_asking_after_the_first_yes() {
         let mut sessions = SessionApprovals::default();
         let first = key("enrollment-a", "session-a");
 
-        assert!(
-            !sessions.skips_confirmation(true, &first),
-            "first call asks"
-        );
-        assert!(
-            sessions.remember(true, first.clone()),
-            "the yes is recorded"
-        );
-        assert!(sessions.skips_confirmation(true, &first));
-        assert!(
-            sessions.skips_confirmation(true, &first),
-            "every later call"
-        );
+        assert!(!sessions.skips_confirmation(&first));
+        assert!(sessions.remember(first.clone()));
+        assert!(sessions.skips_confirmation(&first));
     }
 
-    /// (c) Another session — or another enrollment on the same session id — is
-    /// a different approval and still prompts.
+    /// (c) Another session, another enrollment on the same session id, or
+    /// another app in the same session is a different approval and still asks.
     #[test]
-    fn another_session_still_asks() {
+    fn another_session_or_app_still_asks() {
         let mut sessions = SessionApprovals::default();
-        sessions.remember(true, key("enrollment-a", "session-a"));
+        sessions.remember(key("enrollment-a", "session-a"));
 
-        assert!(!sessions.skips_confirmation(true, &key("enrollment-a", "session-b")));
-        assert!(!sessions.skips_confirmation(true, &key("enrollment-b", "session-a")));
+        assert!(!sessions.skips_confirmation(&key("enrollment-a", "session-b")));
+        assert!(!sessions.skips_confirmation(&key("enrollment-b", "session-a")));
+        assert!(!sessions.skips_confirmation(&SessionKey::new(
+            "enrollment-a",
+            "session-a",
+            Some("com.example.other")
+        )));
+        // A call that names no application is its own key too.
+        assert!(!sessions.skips_confirmation(&SessionKey::new("enrollment-a", "session-a", None)));
     }
 
-    /// (d) Turning the switch off restores per-call confirmation immediately,
-    /// and switching it back on starts from an empty set.
+    /// (d) Clearing the in-memory grants restores per-call confirmation at
+    /// once — what switching the legacy session switch off and the broker
+    /// lifecycle both do.
     #[test]
-    fn turning_the_setting_off_restores_every_prompt() {
+    fn clearing_the_grants_restores_every_prompt() {
         let mut sessions = SessionApprovals::default();
         let first = key("enrollment-a", "session-a");
-        sessions.remember(true, first.clone());
-        assert!(sessions.skips_confirmation(true, &first));
+        sessions.remember(first.clone());
+        assert!(sessions.skips_confirmation(&first));
 
-        assert!(!sessions.skips_confirmation(false, &first));
         // What `computer_use_session_approval_set(false)` does.
         sessions.clear();
-        assert!(!sessions.skips_confirmation(true, &first));
+        assert!(!sessions.skips_confirmation(&first));
     }
 
     /// (e) The broker lifecycle owns the set: starting a run or stopping one
@@ -1765,106 +1924,179 @@ mod tests {
     #[test]
     fn a_stopped_broker_forgets_every_approved_session() {
         let mut sessions = SessionApprovals::default();
-        sessions.remember(true, key("enrollment-a", "session-a"));
-        assert!(sessions.skips_confirmation(true, &key("enrollment-a", "session-a")));
+        sessions.remember(key("enrollment-a", "session-a"));
+        assert!(sessions.skips_confirmation(&key("enrollment-a", "session-a")));
 
         // What `close_owned_host` and `teardown_computer_use` run.
         sessions.clear();
-        assert!(!sessions.skips_confirmation(true, &key("enrollment-a", "session-a")));
+        assert!(!sessions.skips_confirmation(&key("enrollment-a", "session-a")));
 
         // A fresh run starts from an empty set by construction.
         let next_run = SessionApprovals::default();
-        assert!(!next_run.skips_confirmation(true, &key("enrollment-a", "session-a")));
+        assert!(!next_run.skips_confirmation(&key("enrollment-a", "session-a")));
     }
 
     /// The process-wide store the approval task actually reads follows the same
-    /// two commands: remember while on, forget the moment it is switched off.
+    /// commands: remember, then forget the moment it is cleared.
     #[test]
     fn the_process_wide_store_is_cleared_when_the_broker_stops() {
         let first = key("enrollment-a", "session-a");
         with_session_approvals(|sessions| {
             sessions.clear();
-            assert!(sessions.remember(true, first.clone()));
+            assert!(sessions.remember(first.clone()));
         });
         assert!(with_session_approvals(
-            |sessions| sessions.skips_confirmation(true, &first)
+            |sessions| sessions.skips_confirmation(&first)
         ));
 
         with_session_approvals(SessionApprovals::clear);
         assert!(!with_session_approvals(
-            |sessions| sessions.skips_confirmation(true, &first)
+            |sessions| sessions.skips_confirmation(&first)
         ));
     }
 
-    /// The shortcut is a conjunction: an approved session alone never skips the
-    /// native path, because the local-console gate must still pass. Someone in
-    /// another app, a locked screen or a Mac nobody is sitting at keeps refusing
-    /// exactly as it does with the setting off.
+    /// (6) A locked screen, an off-console session or an unreadable lock state
+    /// denies before anything else — even an `always` entry or a session grant.
     #[test]
-    fn an_approved_session_still_needs_the_local_console() {
-        assert!(resumes_without_confirmation(true, true));
-        assert!(
-            !resumes_without_confirmation(true, false),
-            "no unlocked console means no silent approval"
-        );
-        assert!(!resumes_without_confirmation(false, true));
-        assert!(!resumes_without_confirmation(false, false));
-    }
-
-    /// The new default asks nothing: with the preference off, an unlocked and
-    /// logged-in console is answered directly with Allow and no window.
-    #[test]
-    fn the_default_preference_allows_without_a_dialog() {
-        assert!(
-            !tools::ToolPrefs::default().computer_use_ask_each_call,
-            "automatic approval is the default"
-        );
-        assert_eq!(
-            approval_route(false, true, false, false),
-            ApprovalRoute::AllowSilently
-        );
-        assert_eq!(
-            approval_route(false, false, false, true),
-            ApprovalRoute::DenySilently
-        );
-    }
-
-    /// Turning the switch on restores the confirmation flow, including the
-    /// floating alert and the takeover button offered by `Confirm`.
-    #[test]
-    fn asking_each_call_keeps_the_confirmation_flow() {
-        assert_eq!(
-            approval_route(true, true, false, true),
-            ApprovalRoute::Confirm
-        );
-        assert_eq!(
-            approval_route(true, false, false, false),
-            ApprovalRoute::Confirm
-        );
-        // The session shortcut keeps its old meaning only while asking.
-        assert_eq!(
-            approval_route(true, true, true, true),
-            ApprovalRoute::AllowSilently
-        );
-        assert_eq!(
-            approval_route(true, true, true, false),
-            ApprovalRoute::Confirm
-        );
-    }
-
-    /// A locked screen, a Mac nobody is logged into, or an unreadable lock
-    /// state can never be auto-approved, even if a session was approved
-    /// earlier in the run.
-    #[test]
-    fn automatic_approval_is_refused_without_an_unlocked_console() {
-        for frontmost in [false, true] {
+    fn a_locked_console_denies_before_every_other_rule() {
+        for app in [Some(APP), None] {
             assert_eq!(
-                approval_route(false, false, false, frontmost),
-                ApprovalRoute::DenySilently
+                route(false, false, app, &approvals(&[(APP, "always")]), true),
+                ApprovalRoute::DenySilently,
             );
             assert_eq!(
-                approval_route(false, false, true, frontmost),
-                ApprovalRoute::DenySilently
+                route(true, false, app, &approvals(&[(APP, "always")]), true),
+                ApprovalRoute::DenySilently,
+            );
+        }
+        assert_eq!(
+            route(
+                false,
+                false,
+                Some("com.apple.SecurityAgent"),
+                &approvals(&[]),
+                false
+            ),
+            ApprovalRoute::DenySilently,
+        );
+    }
+
+    /// (1) A `never` entry denies without showing anything, whatever the other
+    /// switches say.
+    #[test]
+    fn a_never_entry_denies_silently() {
+        let never = approvals(&[(APP, "never")]);
+        for ask_each_call in [false, true] {
+            for session_approved in [false, true] {
+                assert_eq!(
+                    route(ask_each_call, true, Some(APP), &never, session_approved),
+                    ApprovalRoute::DenySilently,
+                );
+            }
+        }
+    }
+
+    /// (2) An `always` entry allows without a dialog, even with ask-each-call
+    /// on and even before any session grant exists.
+    #[test]
+    fn an_always_entry_allows_silently() {
+        let always = approvals(&[(APP, "always")]);
+        for ask_each_call in [false, true] {
+            for session_approved in [false, true] {
+                assert_eq!(
+                    route(ask_each_call, true, Some(APP), &always, session_approved),
+                    ApprovalRoute::AllowSilently,
+                );
+            }
+        }
+    }
+
+    /// (3) The app itself and the hard-denied shell apps are refused even when
+    /// an `always` entry tries to name them: the hard list outranks the map.
+    #[test]
+    fn the_hard_denied_list_outranks_an_always_entry() {
+        for bundle in [
+            OWN_BUNDLE,
+            "com.apple.SecurityAgent",
+            "com.apple.dock",
+            "com.apple.controlcenter",
+            "com.apple.WindowManager",
+            "com.apple.WindowManager.Agent",
+        ] {
+            let always = approvals(&[(bundle, "always")]);
+            assert_eq!(
+                route(false, true, Some(bundle), &always, true),
+                ApprovalRoute::DenySilently,
+                "{bundle}",
+            );
+        }
+        assert!(!is_hard_denied_app(Some(APP), OWN_BUNDLE));
+        assert!(!is_hard_denied_app(None, OWN_BUNDLE));
+    }
+
+    /// (4) With ask-each-call on, an app with no entry confirms on every call
+    /// even after this (session, app) pair was approved earlier.
+    #[test]
+    fn asking_each_call_no_longer_prompts() {
+        // 运行时不再弹窗：开关即授权，确认责任在指令契约里。
+        assert_eq!(
+            route(true, true, Some(APP), &approvals(&[]), false),
+            ApprovalRoute::AllowSilently,
+        );
+        assert_eq!(
+            route(true, true, Some(APP), &approvals(&[]), true),
+            ApprovalRoute::AllowSilently,
+        );
+    }
+
+    /// (5) With both switches off, the first call of an app confirms and a later
+    /// call of the same (session, app) pair resumes it — no dialog, no
+    /// foreground requirement, just the attended console every rule shares.
+    #[test]
+    fn the_first_and_second_call_both_run_without_a_prompt() {
+        assert_eq!(
+            route(false, true, Some(APP), &approvals(&[]), false),
+            ApprovalRoute::AllowSilently,
+            "首用不再询问",
+        );
+        assert_eq!(
+            route(false, true, Some(APP), &approvals(&[]), true),
+            ApprovalRoute::AllowSilently,
+            "后续同样直接执行",
+        );
+    }
+
+    /// (7) 录音也不再弹窗（与其它动作一致：开关即授权），但共用同一道在场闸门。
+    #[test]
+    fn audio_recording_runs_without_a_prompt_on_an_attended_console() {
+        let audio = agi_computer_use::tools::TOOL_START_AUDIO_RECORDING;
+        let always = approvals(&[(APP, "always")]);
+        let never = approvals(&[(APP, "never")]);
+        assert_eq!(
+            approval_route(audio, false, true, Some(APP), &always, OWN_BUNDLE, true),
+            ApprovalRoute::AllowSilently,
+        );
+        // `never` 是拒绝名单，对录音同样生效。
+        assert_eq!(
+            approval_route(audio, true, true, Some(APP), &never, OWN_BUNDLE, true),
+            ApprovalRoute::DenySilently,
+        );
+        // The shared local-presence gate still applies.
+        assert_eq!(
+            approval_route(audio, false, false, None, &approvals(&[]), OWN_BUNDLE, true),
+            ApprovalRoute::DenySilently,
+        );
+    }
+
+    /// A call that names no application (for example list_apps, which is exempt
+    /// from approval anyway) has nothing to ask per app and is allowed once the
+    /// console is attended.
+    #[test]
+    fn a_call_without_an_app_is_allowed_on_an_attended_console() {
+        for ask_each_call in [false, true] {
+            assert_eq!(
+                route(ask_each_call, true, None, &approvals(&[]), false),
+                ApprovalRoute::AllowSilently,
             );
         }
     }

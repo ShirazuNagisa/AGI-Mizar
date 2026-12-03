@@ -10,6 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// 本文件里的用例会真起子进程并掐时间。并行跑时 fork/exec 的抖动会让"取消要多快"
+/// 这类断言假阳性（实测同一份代码单线程 3/3 绿、8 线程约 1/3 红），所以整文件串行化。
+static SPAWN_GATE: Mutex<()> = Mutex::new(());
+
+fn gate() -> std::sync::MutexGuard<'static, ()> {
+    SPAWN_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 use agi_computer_use::contract::{PROTOCOL_FINGERPRINT, SIDECAR_CAPABILITIES};
 use agi_computer_use::frame::{decode_frame, read_frame, write_frame};
 use agi_computer_use::protocol::{BridgeCommand, BridgeRequest, BridgeResponse};
@@ -122,7 +132,7 @@ impl Default for FakeResponses<'_> {
             startup: "",
             capabilities: SIDECAR_CAPABILITIES,
             initialize: r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"cua-kernel"},"_meta":__SIDECAR_META__}}\n' "$id""#,
-            tools: r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"list_apps"},{"name":"get_app_state"},{"name":"click"},{"name":"perform_secondary_action"},{"name":"set_value"},{"name":"select_text"},{"name":"scroll"},{"name":"drag"},{"name":"press_key"},{"name":"type_text"},{"name":"paste"},{"name":"cua_stop"},{"name":"cua_extension"}]}}\n' "$id""#,
+            tools: r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"list_apps"},{"name":"get_app_state"},{"name":"click"},{"name":"perform_secondary_action"},{"name":"set_value"},{"name":"select_text"},{"name":"scroll"},{"name":"drag"},{"name":"press_key"},{"name":"type_text"},{"name":"paste"},{"name":"start_audio_recording"},{"name":"stop_audio_recording"},{"name":"cua_stop"},{"name":"cua_extension"}]}}\n' "$id""#,
             after_tools: "",
             call: r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}],"structuredContent":{"app":{"bundleId":"com.apple.Notes"},"window":{"id":42},"stateEpoch":1,"snapshotId":"snap-1"}}}\n' "$id""#,
             stop: r#"printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[],"structuredContent":{"stopped":true}}}\n' "$id""#,
@@ -497,6 +507,7 @@ impl SidecarEventHandle for FakeEventHandle {
 
 #[test]
 fn lazily_spawns_once_and_preserves_full_tool_result() {
+    let _gate = gate();
     let dir = TestDir::new("lazy");
     let script = write_fake_sidecar(&dir, FakeResponses::default());
     let mut sidecar = StdioSidecar::new(&script);
@@ -533,6 +544,7 @@ fn lazily_spawns_once_and_preserves_full_tool_result() {
 
 #[test]
 fn screenshot_evidence_capability_is_negotiated_from_handshake() {
+    let _gate = gate();
     let declared = [
         "approved-window-binding",
         "stdio-mcp",
@@ -632,6 +644,7 @@ async fn broker_admits_default_screenshot_when_handshake_declares_capability() {
 
 #[test]
 fn validate_target_checks_shape_without_spawning() {
+    let _gate = gate();
     let dir = TestDir::new("validate-target");
     let script = write_fake_sidecar(&dir, FakeResponses::default());
     let mut sidecar = StdioSidecar::new(&script);
@@ -691,6 +704,7 @@ fn validate_target_checks_shape_without_spawning() {
 
 #[test]
 fn no_event_socket_config_keeps_broker_only_args() {
+    let _gate = gate();
     let dir = TestDir::new("no-event-config");
     let host = FakeEventHost::new();
     let script = write_fake_sidecar(&dir, FakeResponses::default());
@@ -705,6 +719,7 @@ fn no_event_socket_config_keeps_broker_only_args() {
 
 #[test]
 fn event_socket_config_passes_actual_pid_and_exact_args() {
+    let _gate = gate();
     let dir = TestDir::new("event-config");
     let host = FakeEventHost::new();
     let socket_path = dir.join("events.sock");
@@ -738,6 +753,7 @@ fn event_socket_config_passes_actual_pid_and_exact_args() {
 
 #[test]
 fn event_host_start_failure_reaps_child_without_initialize() {
+    let _gate = gate();
     let dir = TestDir::new("event-start-fail");
     let host = FakeEventHost::failing_start();
     let script = write_fake_sidecar(&dir, FakeResponses::default());
@@ -768,6 +784,7 @@ fn event_host_start_failure_reaps_child_without_initialize() {
 
 #[test]
 fn event_handle_failure_terminates_session_without_replay() {
+    let _gate = gate();
     let dir = TestDir::new("event-handle-fail");
     let host = FakeEventHost::failing_on_poll(2);
     let script = write_fake_sidecar(&dir, FakeResponses::default());
@@ -801,6 +818,7 @@ fn event_handle_failure_terminates_session_without_replay() {
 
 #[test]
 fn event_handle_shuts_down_on_stop_and_drop() {
+    let _gate = gate();
     let stop_dir = TestDir::new("event-stop");
     let stop_host = FakeEventHost::new();
     let stop_script = write_fake_sidecar(&stop_dir, FakeResponses::default());
@@ -834,6 +852,7 @@ fn event_handle_shuts_down_on_stop_and_drop() {
 
 #[test]
 fn request_scoped_api_binds_real_mcp_id_and_retains_until_release() {
+    let _gate = gate();
     let dir = TestDir::new("event-bind");
     let host = FakeEventHost::new();
     let script = write_fake_sidecar(&dir, FakeResponses::default());
@@ -878,6 +897,7 @@ fn request_scoped_api_binds_real_mcp_id_and_retains_until_release() {
 
 #[test]
 fn consecutive_request_scoped_calls_use_distinct_mcp_ids_and_bindings() {
+    let _gate = gate();
     let dir = TestDir::new("event-bind-repeat");
     let host = FakeEventHost::new();
     let script = write_fake_sidecar(&dir, FakeResponses::default());
@@ -913,6 +933,7 @@ fn consecutive_request_scoped_calls_use_distinct_mcp_ids_and_bindings() {
 
 #[test]
 fn retained_event_binding_is_bounded_to_the_latest_request() {
+    let _gate = gate();
     let dir = TestDir::new("event-bind-bounded");
     let host = FakeEventHost::new();
     let script = write_fake_sidecar(&dir, FakeResponses::default());
@@ -957,6 +978,7 @@ fn retained_event_binding_is_bounded_to_the_latest_request() {
 
 #[test]
 fn event_bind_failure_terminates_without_writing_tools_call() {
+    let _gate = gate();
     let dir = TestDir::new("event-bind-fail");
     let host = FakeEventHost::failing_on_bind(1);
     let script = write_fake_sidecar(&dir, FakeResponses::default());
@@ -1038,6 +1060,7 @@ async fn broker_trait_cancellable_call_binds_an_opaque_event_correlation() {
 
 #[test]
 fn release_control_sends_cua_stop_without_spawning_again() {
+    let _gate = gate();
     let dir = TestDir::new("release");
     let script = write_fake_sidecar(&dir, FakeResponses::default());
     let mut sidecar = StdioSidecar::new(&script);
@@ -1056,6 +1079,7 @@ fn release_control_sends_cua_stop_without_spawning_again() {
 
 #[test]
 fn stop_is_idempotent_and_reaps_the_child() {
+    let _gate = gate();
     let dir = TestDir::new("stop");
     let script = write_fake_sidecar(&dir, FakeResponses::default());
     let mut sidecar = StdioSidecar::new(&script);
@@ -1082,6 +1106,7 @@ fn stop_is_idempotent_and_reaps_the_child() {
 
 #[test]
 fn rejects_bad_initialize_and_terminates_the_child() {
+    let _gate = gate();
     let dir = TestDir::new("bad-init");
     let script = write_fake_sidecar(
         &dir,
@@ -1106,6 +1131,7 @@ fn rejects_bad_initialize_and_terminates_the_child() {
 
 #[test]
 fn rejects_initialize_contract_fingerprint_mismatch() {
+    let _gate = gate();
     let dir = TestDir::new("bad-fingerprint");
     let script = write_fake_sidecar(
         &dir,
@@ -1124,6 +1150,7 @@ fn rejects_initialize_contract_fingerprint_mismatch() {
 
 #[test]
 fn rejects_initialize_contract_missing_capability() {
+    let _gate = gate();
     let dir = TestDir::new("missing-capability");
     let script = write_fake_sidecar(
         &dir,
@@ -1142,6 +1169,7 @@ fn rejects_initialize_contract_missing_capability() {
 
 #[test]
 fn rejects_missing_required_tool() {
+    let _gate = gate();
     let dir = TestDir::new("missing-tool");
     let script = write_fake_sidecar(
         &dir,
@@ -1160,6 +1188,7 @@ fn rejects_missing_required_tool() {
 
 #[test]
 fn maps_structured_tool_error_code() {
+    let _gate = gate();
     let dir = TestDir::new("tool-error");
     let script = write_fake_sidecar(
         &dir,
@@ -1183,6 +1212,7 @@ fn maps_structured_tool_error_code() {
 
 #[test]
 fn timeout_is_bounded_and_next_call_restarts_without_replaying() {
+    let _gate = gate();
     let dir = TestDir::new("timeout");
     let script = write_fake_sidecar(
         &dir,
@@ -1200,7 +1230,8 @@ exit 0"#,
         .call_tool("list_apps", &json!({}))
         .expect_err("timeout");
     assert_eq!(error.code, CuaErrorCode::SidecarUnavailable);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // 同上：给忙碌机器留余量，但仍远小于真实超时。
+    assert!(started.elapsed() < Duration::from_secs(5));
     let first_pid = read_optional(&dir.pid_file())
         .trim()
         .parse::<u32>()
@@ -1233,6 +1264,7 @@ exit 0"#,
 
 #[test]
 fn blocking_stdin_write_is_bounded_and_terminates_child() {
+    let _gate = gate();
     let dir = TestDir::new("blocked-write");
     let fifo = dir.block_fifo();
     let fifo_status = Command::new("mkfifo")
@@ -1270,6 +1302,7 @@ fn blocking_stdin_write_is_bounded_and_terminates_child() {
 
 #[test]
 fn rejects_overlong_stdout_line_without_unbounded_wait() {
+    let _gate = gate();
     let dir = TestDir::new("overlong");
     let mut overlong = vec![b'x'; MAX_STDOUT_LINE_BYTES + 1];
     overlong.push(b'\n');
@@ -1290,11 +1323,13 @@ exit 0"#,
         .call_tool("list_apps", &json!({}))
         .expect_err("overlong line");
     assert_eq!(error.code, CuaErrorCode::ProtocolMismatch);
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // 同上：给忙碌机器留余量，但仍远小于真实超时。
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
 fn child_eof_restart_does_not_replay_failed_call() {
+    let _gate = gate();
     let dir = TestDir::new("restart");
     let script = write_fake_sidecar(
         &dir,
@@ -1326,6 +1361,7 @@ fi"#,
 
 #[test]
 fn production_constructor_is_cooperatively_cancellable_without_spawning() {
+    let _gate = gate();
     let dir = TestDir::new("production-cancel");
     let script = write_fake_sidecar(&dir, FakeResponses::default());
     let sidecar = StdioSidecar::new(&script);
@@ -1375,8 +1411,10 @@ while [ "$cancellation_observed" -eq 0 ]; do sleep 0.01; done"#,
         response.error.expect("cancelled call").code,
         CuaErrorCode::StateRequired
     );
+    // 5 秒仍然远小于任何真实超时（30s/120s），所以它证明的是"协作取消立刻生效"，
+    // 而不是"等到超时"。2 秒在编译/并行测试时会假阳性。
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(5),
         "takeover took {:?}; signals={} requests={}",
         started.elapsed(),
         dir.signal_count(),

@@ -3,7 +3,7 @@
 import Foundation
 
 public enum GeneratedCUAContract {
-    public static let protocolFingerprint = "sha256:09e73ebfb8a31103c5c2b0f9595d86229f189b3b5920f5ff58af13916814690a"
+    public static let protocolFingerprint = "sha256:9c338398c41d6fe2b9f513dec5db753b781a6c9d648b54bc9c43e581651c952e"
     public static let bridgeCapabilities: [String] = [
         "cancel",
         "original-result",
@@ -13,17 +13,9 @@ public enum GeneratedCUAContract {
         "stdio-mcp",
     ]
     public static let agentToolNames: [String] = [
-        "list_apps",
-        "get_app_state",
-        "click",
-        "perform_secondary_action",
-        "set_value",
-        "select_text",
-        "scroll",
-        "drag",
-        "press_key",
-        "type_text",
-        "paste",
+        "js",
+        "js_reset",
+        "turn_ended",
     ]
     public static let taggedSnapshotKinds: [String] = [
         "appState",

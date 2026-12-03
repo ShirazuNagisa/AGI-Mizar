@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  PIP_CARD_W,
+  PIP_BADGE_MS,
   PIP_RADIUS,
-  pipCardHeight,
   type PipWindow,
 } from '../../../lib/computer-use-pip'
 import { PipPointer } from './PipPointer'
@@ -16,26 +15,30 @@ const warnedFrames = new Set<string>()
  */
 export function PipCard({
   card,
+  width,
+  height,
   isFront,
   cardRef,
 }: {
   card: PipWindow
+  width: number
+  height: number
   isFront: boolean
   cardRef: (node: HTMLElement | null) => void
 }) {
-  const height = pipCardHeight(card.frame)
   // `object-contain` letterboxes a card whose aspect was clamped (96..132).
   // The pointer is normalized to the *image*, so map it into the drawn box,
   // not into the card.
   const content = (() => {
     const frame = card.frame
     if (frame === null || !(frame.width > 0) || !(frame.height > 0)) {
-      return { x: 0, y: 0, w: PIP_CARD_W, h: height }
+      return { x: 0, y: 0, w: width, h: height }
     }
-    const scale = Math.min(PIP_CARD_W / frame.width, height / frame.height)
+    // 卡片已经是窗口的形状，这里再 contain 一次只是兜底（多窗口共存时形状取最前那张）。
+    const scale = Math.min(width / frame.width, height / frame.height)
     const w = frame.width * scale
     const h = frame.height * scale
-    return { x: (PIP_CARD_W - w) / 2, y: (height - h) / 2, w, h }
+    return { x: (width - w) / 2, y: (height - h) / 2, w, h }
   })()
   const imgRef = useRef<HTMLImageElement>(null)
   const [broken, setBroken] = useState(false)
@@ -63,7 +66,7 @@ export function PipCard({
       return
     }
     setBadge(true)
-    const timer = window.setTimeout(() => setBadge(false), 1200)
+    const timer = window.setTimeout(() => setBadge(false), PIP_BADGE_MS)
     return () => window.clearTimeout(timer)
   }, [card.action, card.actionAtMs, card.key])
 
@@ -78,7 +81,7 @@ export function PipCard({
           : 'absolute z-0 overflow-hidden border border-border/60 bg-card'
       }
       style={{
-        width: PIP_CARD_W,
+        width,
         height,
         borderRadius: PIP_RADIUS,
         left: 0,
@@ -94,7 +97,7 @@ export function PipCard({
         <img
           ref={imgRef}
           data-pip-frame={card.key}
-          alt=""
+          alt={label}
           draggable={false}
           decoding="async"
           className="h-full w-full object-contain"
@@ -107,6 +110,11 @@ export function PipCard({
             setBroken(true)
           }}
         />
+      )}
+      {card.appName === null ? null : (
+        <span className="pointer-events-none absolute left-1.5 top-1.5 z-[2] max-w-[calc(100%-12px)] truncate rounded bg-card/85 px-1.5 py-0.5 text-[10px] leading-tight text-muted-foreground">
+          {card.appName}
+        </span>
       )}
       <PipPointer
         pointer={card.pointer}

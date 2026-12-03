@@ -175,12 +175,23 @@ public enum AppCatalog {
     public static func windows(for pid: pid_t) -> [WindowInfo] {
         let cg = CGWindowCatalog.onScreen().filter { $0.ownerPID == pid }
         if !cg.isEmpty { return cg.sorted { $0.frame.area > $1.frame.area } }
+        // 应用在别的 Space（例如宿主应用正处于全屏）时，`onScreen` 一张都看不到，
+        // 但窗口依然存在。先查全量 CG 列表——注意它也会列出**没有对应 AX 窗口**的
+        // 幽灵窗口（隐藏/辅助窗口），拿这种窗口号去做 AX 操作会失败关闭，所以必须
+        // 与 AX 的窗口号求交集，只接受两边都认的。
+        let axWindows = AXElement.application(pid: pid).elements(kAXWindowsAttribute)
+        let axNumbers = Set(
+            axWindows.compactMap { CUAAXWindowIdentity.windowNumber(of: $0) }.filter { $0 > 0 }
+        )
+        let offSpace = CGWindowCatalog.all().filter { window in
+            window.ownerPID == pid && (axNumbers.isEmpty || axNumbers.contains(window.id))
+        }
+        if !offSpace.isEmpty { return offSpace.sorted { $0.frame.area > $1.frame.area } }
         // 窗口不在当前 Space / 刚启动还没进 CG 列表时，退回 AX 的 kAXWindows。
         // 关键：id 必须是真实的 CGWindowID。AX 列表下标从 0 开始，直接拿来当
         // windowId 会让后续工具收到 0 而被协议层拒绝（"windowId must be >= 1"），
         // 或者把用户绑定到不存在的窗口。优先用 AXWindowNumber / _AXUIElementGetWindow。
-        let ax = AXElement.application(pid: pid)
-        let identified = ax.elements(kAXWindowsAttribute).compactMap { el -> WindowInfo? in
+        let identified = axWindows.compactMap { el -> WindowInfo? in
             guard let number = CUAAXWindowIdentity.windowNumber(of: el), number > 0 else { return nil }
             let frame = el.frame() ?? CUARect(x: 0, y: 0, width: 0, height: 0)
             return WindowInfo(id: number, ownerPID: pid, ownerName: "", title: el.title,
@@ -188,7 +199,7 @@ public enum AppCatalog {
         }
         if !identified.isEmpty { return identified }
         // 连窗口号都拿不到：保留可用的候选，但 id 从 1 开始（0 永远不是合法窗口号）。
-        return ax.elements(kAXWindowsAttribute).enumerated().map { idx, el in
+        return axWindows.enumerated().map { idx, el in
             let frame = el.frame() ?? CUARect(x: 0, y: 0, width: 0, height: 0)
             return WindowInfo(id: idx + 1, ownerPID: pid, ownerName: "", title: el.title,
                               frame: frame, layer: 0, isOnScreen: false)

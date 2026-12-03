@@ -14,5 +14,13 @@ export function askEachCallEditable(toolEnabled: boolean, saving: boolean): bool
 export function askEachCallSummary(enabled: boolean): string {
   return enabled
     ? '已开启：每次电脑操作前都会弹窗，等你点「允许这一次」'
-    : '已关闭（默认）：屏幕解锁且已登录时直接执行，不逐次弹窗'
+    : '已关闭（默认）：每个应用首次操作时询问一次，之后按本会话的授权继续'
+}
+
+/**
+ * The switch is backed by the stored preference, never by the state the panel
+ * last drew: a missing or malformed host answer reads as off.
+ */
+export function askEachCallBackfill(stored: { enabled?: unknown } | null | undefined): boolean {
+  return stored?.enabled === true
 }

@@ -3,12 +3,18 @@ import type { Kernel, TurnRecord } from '@/api'
 import { Notice } from '@/components/mizar/notice'
 import { failureMessage } from '@/lib/utils'
 import {
-  cardStatusOf,
+  frameWithinAge,
   groupTurns,
   type CuCard,
   type TurnBlock,
 } from '@/lib/computer-use-inline'
-import { pipActivityForSession, pipSnapshot, type PipSnapshot } from '@/lib/computer-use-pip'
+import {
+  pipActivityForSession,
+  pipAppNameFor,
+  pipSnapshot,
+  pipStillFor,
+  type PipSnapshot,
+} from '@/lib/computer-use-pip'
 import { computerUseDshStatus } from '@/lib/computer-use-desktop'
 import { SessionTranscript } from './SessionTranscript'
 
@@ -139,8 +145,7 @@ export function SessionMessages({ kernel, session }: { kernel: Kernel; session: 
     return grouped.map((block) => {
       const card = cards.get(block.turn)
       if (card === undefined) return block
-      const status = block.running ? 'running' : cardStatusOf(rows ?? [], block.turn)
-      return { ...block, card: { ...card, status } }
+      return { ...block, card: { ...card, status: block.status } }
     })
   }, [rows, cards])
 
@@ -172,13 +177,17 @@ function cardFromSnapshot(snapshot: PipSnapshot, session: string): CuCard | null
     if (frame.windowId !== windowId) continue
     if (frame.capturedAtUnixMs >= newest.capturedAtUnixMs) newest = frame
   }
+  // The PiP drops a frame older than FRAME_STALE_MS; the transcript must not
+  // paint a picture the broker has already stopped vouching for.
+  if (!frameWithinAge(newest.capturedAtUnixMs, Date.now())) return null
+  const still = pipStillFor(snapshot, activity.identity.sessionId, windowId)
   const status: CuCard['status'] =
     activity.phase === 'completed' ? 'ok' : activity.phase === 'failed' ? 'failed' : 'running'
   return {
     turn: activity.identity.turn,
     windowId,
-    appBundleId: activity.appBundleId ?? null,
-    appName: null,
+    appBundleId: activity.appBundleId ?? still?.appBundleId ?? null,
+    appName: pipAppNameFor(snapshot, activity.identity.sessionId, windowId),
     src: `data:image/jpeg;base64,${newest.jpegBase64}`,
     frameWidth: newest.width,
     frameHeight: newest.height,

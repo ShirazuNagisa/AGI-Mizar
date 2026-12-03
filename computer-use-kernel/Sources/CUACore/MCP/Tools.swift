@@ -131,8 +131,11 @@ public enum ToolRegistry {
             ]),
             "stateEpoch": .number(Double(state.stateEpoch)),
             "snapshotId": .string(state.snapshotId),
+            // 契约 §3.2：截图除了 present 还要给出 file:// 地址，模型与宿主都能直接拿到落盘文件，
+            // 不必把整张 base64 塞进上下文。
             "screenshot": .object([
                 "present": .bool(state.screenshotPNG != nil),
+                "url": state.screenshotPath.map { .string(URL(fileURLWithPath: $0).absoluteString) } ?? .null,
                 "width": state.screenshotWidth.map { .number(Double($0)) } ?? .null,
                 "height": state.screenshotHeight.map { .number(Double($0)) } ?? .null,
                 "scale": screenshotScale,
@@ -141,6 +144,10 @@ public enum ToolRegistry {
                 "count": .number(Double(state.elementCount)),
                 "changed": .number(Double(state.changedCount)),
             ]),
+            // 契约 §3.2：AX 文本与模式必须出现在结构化状态里。broker 转发工具结果时
+            // 只保证 structuredContent 存活，content 里的同一段文本会丢，模型因此看不到界面树。
+            "axText": .string(state.text),
+            "axMode": .string((state.text.contains("diff from the previous accessibility tree") || state.text.hasPrefix("There has been no change")) ? "diff" : "full"),
         ]
     }
 
@@ -501,6 +508,45 @@ public enum ToolRegistry {
 
     private static func extraTools() -> [ToolDefinition] {
         [
+            ToolDefinition(
+                name: "start_audio_recording",
+                description: "Start recording the computer's audio (system audio when available, otherwise the default microphone) to a WAV file. Stops automatically at maxDurationMs.",
+                inputSchema: schema([
+                    "max_duration_ms": prop("integer", "Maximum recording duration in milliseconds. Defaults to 60000; at most 300000"),
+                ], required: [])
+            ) { kernel, args in
+                let maxDurationMs = try int(args, "max_duration_ms", default: CUAService.defaultAudioMaxDurationMs)
+                    ?? CUAService.defaultAudioMaxDurationMs
+                let started = try kernel.startAudioRecording(maxDurationMs: maxDurationMs)
+                return ToolResult(
+                    text: "音频录制已开始（最多 \(started.maxDurationMs)ms，来源 \(started.source.rawValue)）",
+                    structured: [
+                        "started": .bool(true),
+                        "maxDurationMs": .number(Double(started.maxDurationMs)),
+                        "source": .string(started.source.rawValue),
+                    ]
+                )
+            },
+
+            ToolDefinition(
+                name: "stop_audio_recording",
+                description: "Stop the audio recording and return the WAV file that was written, including its duration, sample rate and channel count.",
+                inputSchema: schema([:], required: [])
+            ) { kernel, _ in
+                let result = try kernel.stopAudioRecording()
+                return ToolResult(
+                    text: "音频已保存：\(result.fileURLString)（\(result.durationMs)ms，\(result.sampleRate)Hz，\(result.channels) 声道）",
+                    structured: [
+                        "present": .bool(result.present),
+                        "fileUrl": .string(result.fileURLString),
+                        "durationMs": .number(Double(result.durationMs)),
+                        "sampleRate": .number(Double(result.sampleRate)),
+                        "channels": .number(Double(result.channels)),
+                        "source": .string(result.source.rawValue),
+                    ]
+                )
+            },
+
             ToolDefinition(
                 name: "cua_get_screenshot",
                 description: "Capture a window screenshot or the whole screen, independent of get_app_state.",

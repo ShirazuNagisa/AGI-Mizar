@@ -240,3 +240,63 @@ final class BackgroundInputTests: XCTestCase {
         }
     }
 }
+
+// MARK: - 键盘前台闸门
+
+/// 前台判定的测试替身：只由测试驱动，不碰真实窗口服务器。
+final class StubFrontmostProbe: CUAFrontmostProbing {
+    var pid: pid_t?
+
+    init(pid: pid_t?) { self.pid = pid }
+
+    func frontmostPID() -> pid_t? { pid }
+}
+
+/// 激活替身：记录调用，并可模拟「激活后目标真的到了前台/没到前台」。
+final class ProbeActivatingStub: CUAApplicationActivating {
+    let probe: StubFrontmostProbe
+    var succeeds = true
+    private(set) var activatedPids: [pid_t] = []
+
+    init(probe: StubFrontmostProbe) { self.probe = probe }
+
+    @discardableResult
+    func activate(pid: pid_t) -> Bool {
+        activatedPids.append(pid)
+        if succeeds { probe.pid = pid }
+        return succeeds
+    }
+}
+
+final class KeyboardForegroundGateTests: XCTestCase {
+    /// 键盘事件按 pid 投递，目标不在前台也必须能操作——更重要的是**绝不能**激活它。
+    func testNeverActivatesTheTargetWhenItIsNotFrontmost() throws {
+        let probe = StubFrontmostProbe(pid: 999)
+        let activator = ProbeActivatingStub(probe: probe)
+        let service = CUAService(activator: activator, frontmostProbe: probe)
+
+        try service.ensureKeyboardTarget(pid: 42, appName: "Notes")
+
+        XCTAssertTrue(
+            activator.activatedPids.isEmpty,
+            "投递键盘事件不得把目标应用切到前台（Codex 全程不抢前台）"
+        )
+        XCTAssertEqual(probe.pid, 999, "前台应用应保持用户原来在用的那个")
+    }
+
+    func testFrontmostTargetIsAlsoLeftAlone() throws {
+        let probe = StubFrontmostProbe(pid: 42)
+        let activator = ProbeActivatingStub(probe: probe)
+        let service = CUAService(activator: activator, frontmostProbe: probe)
+
+        try service.ensureKeyboardTarget(pid: 42, appName: "Notes")
+        XCTAssertTrue(activator.activatedPids.isEmpty)
+    }
+
+    func testInvalidPidFailsAsWindowNotFound() {
+        let service = CUAService()
+        XCTAssertThrowsError(try service.ensureKeyboardTarget(pid: 0, appName: "Notes")) { error in
+            XCTAssertEqual((error as? CUAError)?.code, "WINDOW_NOT_FOUND")
+        }
+    }
+}

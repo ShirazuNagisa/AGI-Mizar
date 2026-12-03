@@ -34,7 +34,12 @@ use crate::tools::{
     is_agent_tool, tool_requires_approval,
 };
 
-const DEFAULT_APPROVAL_TTL: Duration = Duration::from_secs(60);
+// A native dialog stays open until the user answers it. 90 s was long enough to
+// read the text but short enough that a slow decision arrived after the record
+// had expired, so the host's approve call bounced and the user saw "denied"
+// right after clicking Allow. Five minutes covers reading the dialog and
+// switching windows; the record still expires, it just waits like a human does.
+const DEFAULT_APPROVAL_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1378,7 +1383,7 @@ impl BrokerActor {
         // evidence just validated for this exact screenshot, read before the
         // call consumes that evidence below.
         let pointer = coordinate_pointer(tool, agent_arguments, self.snapshot_evidence.get(&owner));
-        if tool != crate::tools::TOOL_LIST_APPS {
+        if !is_target_free_tool(tool) {
             if let Err(error) = self.sidecar.validate_target(&target) {
                 return BridgeResponse::err(request_id, error);
             }
@@ -1398,7 +1403,7 @@ impl BrokerActor {
         }
 
         let epoch_before_call = self.runtime.state_epoch();
-        if tool != crate::tools::TOOL_LIST_APPS && tool != crate::tools::TOOL_GET_APP_STATE {
+        if !is_target_free_tool(tool) && tool != crate::tools::TOOL_GET_APP_STATE {
             self.runtime.acquire_input_lease(owner.clone());
             self.sync_lifecycle();
         }
@@ -1964,7 +1969,7 @@ impl BrokerActor {
                 }));
                 let _ = pending.responder.send(BridgeResponse::err(
                     pending.request_id,
-                    CuaError::approval_denied("approval expired"),
+                    CuaError::approval_denied("approval expired: 请重试"),
                 ));
             }
             self.runtime.remove_approval(&approval_id);
@@ -2450,13 +2455,22 @@ fn run_actor(mut actor: BrokerActor, mut rx: mpsc::Receiver<RuntimeMessage>) {
     }
 }
 
+/// Tools that do not address a window: they carry no app/window target and must
+/// not consume the session snapshot. Audio capture is machine-wide, like the app
+/// inventory.
+fn is_target_free_tool(tool: &str) -> bool {
+    tool == crate::tools::TOOL_LIST_APPS
+        || tool == crate::tools::TOOL_START_AUDIO_RECORDING
+        || tool == crate::tools::TOOL_STOP_AUDIO_RECORDING
+}
+
 fn approval_target(
     tool: &str,
     arguments: &Value,
     current_state_epoch: u64,
     current_snapshot_id: Option<&str>,
 ) -> Result<ActionTarget, CuaError> {
-    if tool == crate::tools::TOOL_LIST_APPS {
+    if is_target_free_tool(tool) {
         return Ok(ActionTarget {
             app_bundle_id: String::new(),
             window_id: String::new(),

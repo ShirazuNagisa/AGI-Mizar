@@ -68,6 +68,36 @@ final class GeometryTests: XCTestCase {
         XCTAssertTrue(rect.contains(CUAPoint(x: 5, y: 5)))
         XCTAssertFalse(rect.contains(CUAPoint(x: 11, y: 5)))
     }
+
+    /// 回归：窗口不在 (0,0) 时，截图像素要先补窗口原点再除 scale。
+    func testScreenPointAddsNonZeroWindowOrigin() {
+        let window = CUAWindowGeometry(windowFrame: CUARect(x: 240, y: 120, width: 800, height: 600), scale: 2)
+        let point = CUAGeometry.toScreenPoint(window: window, x: 200, y: 100)
+        XCTAssertEqual(point.x, 340)
+        XCTAssertEqual(point.y, 170)
+    }
+
+    func testScreenPointAtZeroOriginKeepsOldBehaviour() {
+        let window = CUAWindowGeometry(windowFrame: CUARect(x: 0, y: 0, width: 800, height: 600), scale: 2)
+        let point = CUAGeometry.toScreenPoint(window: window, x: 200, y: 100)
+        XCTAssertEqual(point.x, 100)
+        XCTAssertEqual(point.y, 50)
+    }
+
+    func testScreenshotPointRoundTripWithOffset() {
+        let window = CUAWindowGeometry(windowFrame: CUARect(x: 64, y: 32, width: 400, height: 300), scale: 2)
+        let screen = CUAGeometry.toScreenPoint(window: window, x: 100, y: 60)
+        let back = CUAGeometry.toScreenshotPoint(window: window, point: screen)
+        XCTAssertEqual(back.x, 100, accuracy: 0.0001)
+        XCTAssertEqual(back.y, 60, accuracy: 0.0001)
+    }
+
+    func testDegenerateScaleFallsBackToOne() {
+        let window = CUAWindowGeometry(windowFrame: CUARect(x: 10, y: 10, width: 10, height: 10), scale: 0)
+        let point = CUAGeometry.toScreenPoint(window: window, x: 5, y: 5)
+        XCTAssertEqual(point.x, 15)
+        XCTAssertEqual(point.y, 15)
+    }
 }
 
 final class TextMatchTests: XCTestCase {
@@ -124,9 +154,18 @@ final class MarkdownTests: XCTestCase {
 final class SnapshotDiffTests: XCTestCase {
     private let dummy = AXElement(AXUIElementCreateSystemWide())
 
-    private func node(_ index: Int, title: String, depth: Int = 0, parent: Int? = nil) -> AXNodeSnapshot {
-        AXNodeSnapshot(index: index, role: "AXButton", title: title, frame: CUARect(x: 0, y: 0, width: 10, height: 10),
+    private func node(_ index: Int, title: String, depth: Int = 0, parent: Int? = nil,
+                      identifier: String? = nil, value: String? = nil,
+                      frame: CUARect? = nil) -> AXNodeSnapshot {
+        AXNodeSnapshot(index: index, role: "AXButton", identifier: identifier, title: title, value: value,
+                       frame: frame ?? CUARect(x: 0, y: 0, width: 10, height: 10),
                        actions: ["AXPress"], enabled: true, childCount: 0, depth: depth, parentIndex: parent, element: dummy)
+    }
+
+    /// 故意不带 AXIdentifier：真实列表行大多没有，diff 只能靠标题/文本对齐。
+    private func row(_ index: Int, title: String, y: Double) -> AXNodeSnapshot {
+        node(index, title: title, depth: 1, parent: 0,
+             frame: CUARect(x: 0, y: y, width: 200, height: 24))
     }
 
     private func snapshot(_ nodes: [AXNodeSnapshot]) -> AXSnapshot {
@@ -134,27 +173,89 @@ final class SnapshotDiffTests: XCTestCase {
                    windowFrame: CUARect(x: 0, y: 0, width: 100, height: 100), windowNumber: 1, scale: 2, nodes: nodes)
     }
 
+    private func diffLines(_ text: String) -> [String] {
+        text.split(separator: "\n").map(String.init).filter { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            return trimmed.hasPrefix("+ ") || trimmed.hasPrefix("- ") || trimmed.hasPrefix("~ ")
+        }
+    }
+
     func testNoChange() {
         let a = snapshot([node(0, title: "A")])
         let b = snapshot([node(0, title: "A")])
         let diff = b.diff(against: a)
         XCTAssertEqual(diff.changed, 0)
-        XCTAssertTrue(diff.text.contains("无变化"))
+        // 无变化时只回这一句（应用名 = 当前快照的 appName）。
+        XCTAssertEqual(diff.text, "There has been no change in the accessibility tree for Test.")
+        XCTAssertEqual(diff.text, AXSnapshot.noChangeMessage(appName: "Test"))
     }
 
-    func testChangedNode() {
+    /// 标题变了 = 旧节点消失 + 新节点出现（身份 key 含 title，不再是「同一索引改了指纹」）。
+    func testRenamedNodeBecomesRemoveAndAdd() {
         let a = snapshot([node(0, title: "A")])
         let b = snapshot([node(0, title: "B")])
         let diff = b.diff(against: a)
-        XCTAssertEqual(diff.changed, 1)
-        XCTAssertTrue(diff.text.contains("\"B\""))
+        XCTAssertEqual(diff.changed, 2)
+        XCTAssertTrue(diff.text.contains("- [0] AXButton \"A\""), diff.text)
+        XCTAssertTrue(diff.text.contains("+ [0] AXButton \"B\""), diff.text)
     }
 
-    func testChildOfChangedParentIsEmitted() {
-        let a = snapshot([node(0, title: "A"), node(1, title: "child", depth: 1, parent: 0)])
-        let b = snapshot([node(0, title: "A2"), node(1, title: "child", depth: 1, parent: 0)])
+    /// 同一节点（身份 key 相同）状态变了：`~`。
+    func testChangedNodeStateIsTilde() {
+        let a = snapshot([node(0, title: "A", identifier: "switch-1", value: "0")])
+        let b = snapshot([node(0, title: "A", identifier: "switch-1", value: "1")])
         let diff = b.diff(against: a)
-        XCTAssertEqual(diff.changed, 2)
+        XCTAssertEqual(diff.changed, 1)
+        let lines = diffLines(diff.text)
+        XCTAssertEqual(lines.count, 1)
+        XCTAssertTrue(lines[0].hasPrefix("~ [0] AXButton"), lines[0])
+        XCTAssertTrue(lines[0].contains("value=\"1\""), lines[0])
+    }
+
+    /// 缺陷回归：在列表中间插入一行，后续索引整体后移，但只应报一行 `+`。
+    func testInsertedRowOnlyReportsPlus() {
+        let before = snapshot([
+            node(0, title: "list", identifier: "list"),
+            row(1, title: "r1", y: 0), row(2, title: "r2", y: 24), row(3, title: "r3", y: 48),
+        ])
+        let after = snapshot([
+            node(0, title: "list", identifier: "list"),
+            row(1, title: "r1", y: 0), row(2, title: "rNew", y: 24),
+            row(3, title: "r2", y: 48), row(4, title: "r3", y: 72),
+        ])
+        let diff = after.diff(against: before)
+        XCTAssertEqual(diff.changed, 1)
+        let lines = diffLines(diff.text)
+        XCTAssertEqual(lines.count, 1, diff.text)
+        XCTAssertTrue(lines[0].trimmingCharacters(in: .whitespaces).hasPrefix("+ [2] AXButton \"rNew\""), lines[0])
+        XCTAssertFalse(diff.text.contains("- ["))
+        XCTAssertFalse(diff.text.contains("\"r2\""))
+        XCTAssertFalse(diff.text.contains("\"r3\""))
+    }
+
+    /// 删除一行同样只报一行 `-`，后面的节点索引前移不算变化。
+    func testRemovedRowOnlyReportsMinus() {
+        let before = snapshot([
+            node(0, title: "list", identifier: "list"),
+            row(1, title: "r1", y: 0), row(2, title: "r2", y: 24), row(3, title: "r3", y: 48),
+        ])
+        let after = snapshot([
+            node(0, title: "list", identifier: "list"),
+            row(1, title: "r1", y: 0), row(2, title: "r3", y: 24),
+        ])
+        let diff = after.diff(against: before)
+        XCTAssertEqual(diff.changed, 1)
+        let lines = diffLines(diff.text)
+        XCTAssertEqual(lines.count, 1, diff.text)
+        XCTAssertTrue(lines[0].trimmingCharacters(in: .whitespaces).hasPrefix("- [2] AXButton \"r2\""), lines[0])
+        XCTAssertFalse(diff.text.contains("+ ["))
+    }
+
+    /// 没有 AXIdentifier、也没有标题时，用归一化到 4pt 的 frame 兜底对齐（容忍亚像素抖动）。
+    func testFrameIdentityToleratesSubPixelJitter() {
+        let a = snapshot([node(0, title: "", frame: CUARect(x: 10, y: 10, width: 100, height: 20))])
+        let b = snapshot([node(0, title: "", frame: CUARect(x: 11.5, y: 10.5, width: 100, height: 20))])
+        XCTAssertEqual(b.diff(against: a).changed, 0)
     }
 
     func testFullTextHasIndent() {
@@ -398,6 +499,19 @@ final class ScreenshotEvidenceTests: XCTestCase {
             currentWindowScale: 2
         )
         XCTAssertEqual(scale, 2, accuracy: 0.0001)
+    }
+
+    /// 坐标换算的唯一入口：几何必须来自会话快照的窗口原点，而不是 (0,0)。
+    func testWindowGeometryUsesSnapshotWindowOrigin() {
+        let service = CUAService(brokerMode: true)
+        let frame = CUARect(x: 240, y: 120, width: 100, height: 50)
+        let session = session(screenshotAvailable: true, frame: frame)
+        let geometry = service.windowGeometry(for: session, scale: 2)
+        XCTAssertEqual(geometry.origin.x, 240)
+        XCTAssertEqual(geometry.origin.y, 120)
+        let point = CUAGeometry.toScreenPoint(window: geometry, x: 200, y: 100)
+        XCTAssertEqual(point.x, 340)
+        XCTAssertEqual(point.y, 170)
     }
 
     func testCoordinateRejectsWindowAndScaleMismatch() {
