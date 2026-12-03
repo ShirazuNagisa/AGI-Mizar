@@ -16,8 +16,20 @@ jobs:
     # runner would need a webkit toolchain installed to compile one. The kernel
     # itself is portable; the shell is what makes the runner expensive.
     runs-on: macos-latest
+    env:
+      STATE_FRAMES_FIXTURE: ${{ github.workspace }}/.ci-shared/iOS/protocol/fixtures/state-frames.json
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check out the shared state-frame fixture
+        uses: actions/checkout@v4
+        with:
+          repository: ShirazuNagisa/DSH-Mizar-iOS
+          ref: 25ff7da564e19d981e5e7af77f75c96b559da9dc
+          path: .ci-shared/iOS
+          sparse-checkout: protocol/fixtures/state-frames.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -42,8 +54,20 @@ jobs:
     # drift between platforms that is being fixed separately, and this job
     # exists to cover Windows behaviour, not to reformat the workspace.
     runs-on: windows-latest
+    env:
+      STATE_FRAMES_FIXTURE: ${{ github.workspace }}/.ci-shared/iOS/protocol/fixtures/state-frames.json
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check out the shared state-frame fixture
+        uses: actions/checkout@v4
+        with:
+          repository: ShirazuNagisa/DSH-Mizar-iOS
+          ref: 25ff7da564e19d981e5e7af77f75c96b559da9dc
+          path: .ci-shared/iOS
+          sparse-checkout: protocol/fixtures/state-frames.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
