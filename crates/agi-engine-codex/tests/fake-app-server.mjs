@@ -14,6 +14,27 @@ import { createInterface } from 'node:readline'
 
 const record = process.argv[2]
 
+const remember = (entry) => {
+  if (record !== undefined) appendFileSync(record, `${JSON.stringify(entry)}\n`)
+}
+
+process.stdin.on('error', (error) => {
+  remember({ fakeAppServer: { event: 'stdinError', error: String(error) } })
+})
+process.stdout.on('error', (error) => {
+  remember({ fakeAppServer: { event: 'stdoutError', error: String(error) } })
+})
+remember({
+  fakeAppServer: {
+    event: 'started',
+    argv: process.argv,
+    cwd: process.cwd(),
+    execPath: process.execPath,
+    node: process.version,
+    platform: process.platform,
+  },
+})
+
 const thread = {
   id: 'th_1',
   name: 'Fix the parser',
@@ -39,12 +60,8 @@ const turn = {
   ],
 }
 
-const send = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`)
+const send = (frame, callback) => process.stdout.write(`${JSON.stringify(frame)}\n`, callback)
 const note = (method, params) => send({ method, params })
-const remember = (entry) => {
-  if (record !== undefined) appendFileSync(record, `${JSON.stringify(entry)}\n`)
-}
-
 createInterface({ input: process.stdin }).on('line', (line) => {
   let message
   try {
@@ -67,9 +84,18 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 
   switch (message.method) {
     case 'initialize':
+      remember({ fakeAppServer: { event: 'initializeReceived', message } })
+      remember({ fakeAppServer: { event: 'initializeResponse' } })
       send({
         id: message.id,
         result: { userAgent: 'codex_cli_rs/0.5.0 (macos)', platformOs: 'macos' },
+      }, (error) => {
+        remember({
+          fakeAppServer: {
+            event: 'initializeResponseWritten',
+            error: error ? String(error) : null,
+          },
+        })
       })
       return
     case 'thread/list':

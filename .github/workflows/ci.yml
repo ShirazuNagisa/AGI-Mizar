@@ -89,6 +89,110 @@ jobs:
       - name: Test
         run: cargo test --all
 
+  codex-link-windows-diagnostic:
+    name: codex link diagnostic (windows)
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Record Node runtime
+        shell: pwsh
+        run: |
+          $diagnostics = Join-Path $env:RUNNER_TEMP 'codex-link-diagnostics'
+          New-Item -ItemType Directory -Force -Path $diagnostics | Out-Null
+          $nodeLog = Join-Path $diagnostics 'node-runtime.txt'
+          $node = Get-Command node -ErrorAction Stop
+          node --version 2>&1 | Tee-Object -FilePath $nodeLog
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $node | Format-List * | Out-String | Tee-Object -FilePath $nodeLog -Append
+
+      - name: Run Codex link diagnostics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:RUST_BACKTRACE = '1'
+          $diagnostics = Join-Path $env:RUNNER_TEMP 'codex-link-diagnostics'
+          New-Item -ItemType Directory -Force -Path $diagnostics | Out-Null
+          $summary = Join-Path $diagnostics 'summary.txt'
+
+          $cargoOutput = @(& cargo test -p agi-engine-codex --test link --no-run --message-format=json)
+          $cargoStatus = $LASTEXITCODE
+          if ($cargoStatus -ne 0) {
+            $cargoOutput | Write-Output
+            exit $cargoStatus
+          }
+
+          $artifacts = foreach ($line in $cargoOutput) {
+            try {
+              $line | ConvertFrom-Json
+            } catch {
+              $line | Write-Output
+              throw
+            }
+          }
+          $artifact = $artifacts |
+            Where-Object {
+              $_.reason -eq 'compiler-artifact' -and
+              $_.target.name -eq 'link' -and
+              $_.target.kind -contains 'test' -and
+              $_.executable
+            } |
+            Select-Object -Last 1
+          if ($null -eq $artifact) {
+            throw 'cargo did not report an executable for the Codex link test'
+          }
+
+          $testExecutable = $artifact.executable
+          if (-not (Test-Path $testExecutable)) {
+            throw "the Codex link test executable does not exist: $testExecutable"
+          }
+          "test executable: $testExecutable" | Tee-Object -FilePath $summary
+
+          $results = @()
+          foreach ($mode in @('default', 'serial')) {
+            for ($run = 1; $run -le 3; $run++) {
+              $arguments = @('--nocapture')
+              if ($mode -eq 'serial') {
+                $arguments += '--test-threads=1'
+              }
+
+              $log = Join-Path $diagnostics "$mode-$run.log"
+              $started = Get-Date
+              & $testExecutable @arguments 2>&1 | Tee-Object -FilePath $log
+              $exitCode = $LASTEXITCODE
+              $seconds = [math]::Round(((Get-Date) - $started).TotalSeconds, 2)
+              $outcome = if ($exitCode -eq 0) { 'PASS' } else { 'FAIL' }
+              $result = "$mode run $run`: $outcome (exit $exitCode, ${seconds}s, $log)"
+              $results += [pscustomobject]@{
+                Mode = $mode
+                Run = $run
+                ExitCode = $exitCode
+                Outcome = $outcome
+                Seconds = $seconds
+                Log = $log
+              }
+              $result | Tee-Object -FilePath $summary -Append
+            }
+          }
+
+          $failed = @($results | Where-Object { $_.ExitCode -ne 0 })
+          if ($failed.Count -gt 0) {
+            Write-Host "::error::$($failed.Count) of 6 Codex link diagnostic runs failed"
+            exit 1
+          }
+
+      - name: Upload Codex link diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-link-windows-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codex-link-diagnostics
+          if-no-files-found: warn
+
   ui:
     name: window
     runs-on: ubuntu-latest

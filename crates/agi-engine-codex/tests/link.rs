@@ -11,6 +11,7 @@
 //! one too.
 
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,23 @@ use serde_json::json;
 struct Harness {
     engine: Arc<CodexEngine>,
     record: PathBuf,
+    script: PathBuf,
     _dir: tempfile::TempDir,
+}
+
+fn node_output(args: &[&str]) -> String {
+    match Command::new("node").args(args).output() {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if output.status.success() {
+                stdout
+            } else {
+                format!("{stdout} (stderr: {stderr}; status: {})", output.status)
+            }
+        }
+        Err(error) => format!("could not run node: {error}"),
+    }
 }
 
 fn start() -> Harness {
@@ -48,20 +65,38 @@ fn start() -> Harness {
     Harness {
         engine,
         record,
+        script,
         _dir: dir,
     }
 }
 
 /// Poll until the engine reports connected, or fail.
-async fn wait_connected(engine: &Arc<CodexEngine>) {
+async fn wait_connected(h: &Harness) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if engine.status().0 {
+        if h.engine.status().0 {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("the app-server never became ready: {:?}", engine.status());
+    let record = std::fs::read_to_string(&h.record)
+        .unwrap_or_else(|error| format!("<could not read {}: {error}>", h.record.display()));
+    let node_version = node_output(&["--version"]);
+    let node_executable = node_output(&["-p", "process.execPath"]);
+    panic!(
+        "the app-server never became ready: {:?}\n\
+         node version: {}\n\
+         node executable: {}\n\
+         script: {}\n\
+         record: {}\n\
+         record contents:\n{}",
+        h.engine.status(),
+        node_version,
+        node_executable,
+        h.script.display(),
+        h.record.display(),
+        record
+    );
 }
 
 /// Wait for the stand-in to record something containing `needle`.
@@ -89,7 +124,7 @@ fn key() -> SessionKey {
 #[tokio::test]
 async fn completes_the_handshake_and_lists_threads() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     let sessions = h.engine.sessions().await.unwrap();
     assert_eq!(sessions.len(), 2);
@@ -111,7 +146,7 @@ async fn completes_the_handshake_and_lists_threads() {
 #[tokio::test]
 async fn reads_a_transcript_from_turns() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     let records = h.engine.records(&key(), 50, None).await.unwrap();
     let kinds: Vec<RecordKind> = records.iter().map(|record| record.kind).collect();
@@ -139,7 +174,7 @@ async fn reads_a_transcript_from_turns() {
 #[tokio::test]
 async fn answers_the_approval_codex_is_waiting_on() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     let mut events = h.engine.subscribe();
     h.engine.prompt(&key(), "run the build").await.unwrap();
@@ -186,7 +221,7 @@ async fn answers_the_approval_codex_is_waiting_on() {
 #[tokio::test]
 async fn refuses_an_approval_it_does_not_know() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     let error = h
         .engine
@@ -205,7 +240,7 @@ async fn refuses_an_approval_it_does_not_know() {
 #[tokio::test]
 async fn switches_model_and_permission_through_settings() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     h.engine.set_model(&key(), "gpt-5-mini").await.unwrap();
     h.engine.set_permission(&key(), "workspace").await.unwrap();
@@ -218,7 +253,7 @@ async fn switches_model_and_permission_through_settings() {
 #[tokio::test]
 async fn reads_the_catalog_the_app_server_volunteers() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     let models = h.engine.models().await.unwrap();
     assert_eq!(models[0].id, "deepseek-flash");
@@ -232,7 +267,7 @@ async fn reads_the_catalog_the_app_server_volunteers() {
 #[tokio::test]
 async fn starts_renames_archives_and_locates_a_thread() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     let created = h.engine.create(Some("/tmp/new")).await.unwrap();
     assert_eq!(created.raw(), "th_new");
@@ -255,7 +290,7 @@ async fn starts_renames_archives_and_locates_a_thread() {
 #[tokio::test]
 async fn describes_the_latest_turn_from_its_records() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     let entries = h.engine.activity(&key(), 20).await.unwrap();
     assert!(!entries.is_empty());
@@ -268,7 +303,7 @@ async fn describes_the_latest_turn_from_its_records() {
 #[tokio::test]
 async fn reports_the_turns_and_steps_of_a_thread() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     let stats = h.engine.stats(&key()).await.unwrap();
     assert_eq!(stats.turns, 1);
@@ -278,7 +313,7 @@ async fn reports_the_turns_and_steps_of_a_thread() {
 #[tokio::test]
 async fn carries_a_question_and_its_answer_back() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     let mut events = h.engine.subscribe();
     h.engine.prompt(&key(), "pick a build").await.unwrap();
@@ -322,7 +357,7 @@ async fn carries_a_question_and_its_answer_back() {
 #[tokio::test]
 async fn reports_the_files_a_turn_changed() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     h.engine.prompt(&key(), "edit the file").await.unwrap();
     // The patch update is a notification, not a reply; give it a moment to land.
@@ -343,7 +378,7 @@ async fn reports_the_files_a_turn_changed() {
 #[tokio::test]
 async fn groups_threads_by_the_directory_they_work_in() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     let workspaces = h.engine.workspaces().await.unwrap();
     let work = workspaces
@@ -361,7 +396,7 @@ async fn groups_threads_by_the_directory_they_work_in() {
 #[tokio::test]
 async fn archiving_a_thread_that_never_ran_is_still_done() {
     let h = start();
-    wait_connected(&h.engine).await;
+    wait_connected(&h).await;
 
     let empty = SessionKey::new(EngineId::Codex, "th_empty");
     h.engine.archive(&empty, false).await.unwrap();
