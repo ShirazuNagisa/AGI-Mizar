@@ -7,6 +7,7 @@
 
 use agi_protocol::state_frame::StateFrame;
 use agi_protocol::SessionState;
+use std::path::{Path, PathBuf};
 
 #[derive(serde::Deserialize)]
 struct Fixture {
@@ -26,11 +27,14 @@ struct Case {
 }
 
 fn fixture() -> Fixture {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../iOS/protocol/fixtures/state-frames.json"
-    );
-    let raw = std::fs::read_to_string(path).expect("fixture is missing");
+    let path = std::env::var_os("STATE_FRAMES_FIXTURE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../iOS/protocol/fixtures/state-frames.json")
+        });
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("fixture is missing at {}: {e}", path.display()));
     serde_json::from_str(&raw).expect("fixture does not parse")
 }
 
