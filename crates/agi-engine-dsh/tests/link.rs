@@ -11,9 +11,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use agi_engine::{Engine, EngineError, EngineEvent, GoalPlan};
+use agi_engine::{
+    Engine, EngineError, EngineEvent, FrozenPromptSettings, GoalPlan, PromptMode,
+    PromptTurnObservation,
+};
 use agi_engine_dsh::DshEngine;
-use agi_protocol::domain::{RecordKind, SessionKey};
+use agi_protocol::domain::{AttachmentKind, PromptAttachment, RecordKind, SessionKey};
 use agi_protocol::engine::EngineId;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -153,6 +156,276 @@ async fn completes_the_handshake_and_reports_connected() {
     assert!(h.engine.connected());
 
     h.answer_session_list(json!([])).await;
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn stable_operation_id_reaches_the_session_prompt_request_unchanged() {
+    let mut h = start();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([])).await;
+
+    let engine = Arc::clone(&h.engine);
+    let session = SessionKey::new(EngineId::Dsh, "session-1");
+    let attachments = vec![
+        PromptAttachment {
+            kind: AttachmentKind::Image,
+            name: "screen.png".to_string(),
+            media_type: "image/png".to_string(),
+            bytes: vec![1, 2],
+            path: None,
+        },
+        PromptAttachment {
+            kind: AttachmentKind::File,
+            name: "notes.txt".to_string(),
+            media_type: "text/plain".to_string(),
+            bytes: Vec::new(),
+            path: Some("/tmp/notes.txt".to_string()),
+        },
+    ];
+    let call = tokio::spawn(async move {
+        engine
+            .prompt_with_operation_id(
+                &session,
+                "keep this text",
+                &attachments,
+                PromptMode::Steer,
+                "operation-42",
+            )
+            .await
+    });
+
+    let frame = h.next_invoke("session/prompt").await;
+    let request = &frame["args"]["request"];
+    assert_eq!(request["requestId"], "operation-42");
+    assert_eq!(request["sessionId"], "session-1");
+    assert_eq!(request["mode"], "steer");
+    assert_eq!(request["content"][0]["text"], "keep this text");
+    assert_eq!(request["content"][1]["data"], "AQI=");
+    assert_eq!(request["content"][1]["mediaType"], "image/png");
+    assert_eq!(request["content"][1]["name"], "screen.png");
+    assert_eq!(
+        request["content"][2]["text"],
+        "[File: notes.txt]\n/tmp/notes.txt"
+    );
+
+    let rpc_id = frame["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": rpc_id, "ok": true, "value": null
+    }))
+    .await;
+    let accepted = call.await.unwrap().unwrap();
+    assert_eq!(accepted.request_id, "operation-42");
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn ordinary_prompt_keeps_its_generated_id_and_queue_mode() {
+    let mut h = start();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([])).await;
+
+    let engine = Arc::clone(&h.engine);
+    let session = SessionKey::new(EngineId::Dsh, "session-1");
+    let call =
+        tokio::spawn(async move { engine.prompt_with(&session, "ordinary prompt", &[]).await });
+
+    let frame = h.next_invoke("session/prompt").await;
+    let request = &frame["args"]["request"];
+    assert!(request["requestId"]
+        .as_str()
+        .is_some_and(|request_id| request_id.starts_with("agi-")));
+    assert_eq!(request["mode"], "queue");
+    assert_eq!(request["content"][0]["text"], "ordinary prompt");
+
+    let rpc_id = frame["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": rpc_id, "ok": true, "value": null
+    }))
+    .await;
+    call.await.unwrap().unwrap();
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn stable_create_sends_and_accepts_the_caller_owned_session_id() {
+    let mut h = start();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([])).await;
+
+    let engine = Arc::clone(&h.engine);
+    let creating =
+        tokio::spawn(async move { engine.create_with_session_id(None, "planned-session").await });
+
+    let frame = h.next_invoke("session/create").await;
+    assert_eq!(
+        frame["args"]["request"],
+        json!({ "sessionId": "planned-session" })
+    );
+    let rpc_id = frame["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": rpc_id, "ok": true,
+        "value": { "sessionId": "planned-session" }
+    }))
+    .await;
+    h.answer_next_list(json!([{
+        "sessionId": "planned-session",
+        "updatedAt": 1
+    }]))
+    .await;
+
+    let created = creating.await.unwrap().unwrap();
+    assert_eq!(created, SessionKey::new(EngineId::Dsh, "planned-session"));
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn stable_create_rejects_a_minted_replacement_identity() {
+    let mut h = start();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([])).await;
+
+    let engine = Arc::clone(&h.engine);
+    let creating =
+        tokio::spawn(async move { engine.create_with_session_id(None, "planned-session").await });
+
+    let frame = h.next_invoke("session/create").await;
+    let rpc_id = frame["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": rpc_id, "ok": true,
+        "value": { "sessionId": "replacement-session" }
+    }))
+    .await;
+
+    let error = creating.await.unwrap().unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("instead of the caller-supplied session id"));
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn stable_create_rejects_an_empty_identity_before_connecting() {
+    let engine = DshEngine::new("tok");
+    let error = engine.create_with_session_id(None, "  ").await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("caller-supplied session id cannot be empty"));
+}
+
+#[tokio::test]
+async fn generic_prompt_contract_cannot_claim_a_frozen_dsh_turn() {
+    let engine = DshEngine::new("tok");
+    let session = SessionKey::new(EngineId::Dsh, "session-1");
+    let settings = FrozenPromptSettings {
+        provider: "provider-1".to_string(),
+        model: "model-1".to_string(),
+        reasoning_effort: Some("high".to_string()),
+        permission: "workspace-write".to_string(),
+        approval_policy: json!(null),
+    };
+    let error = engine
+        .prompt_with_frozen_settings(
+            &session,
+            "exact turn",
+            &[],
+            PromptMode::Queue,
+            "operation-1",
+            &settings,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), "UNSUPPORTED");
+    assert!(error.to_string().contains("FROZEN_PROMPT_SETTINGS"));
+}
+
+#[tokio::test]
+async fn prompt_turn_observation_correlates_rpc_id_with_journal_turn() {
+    let mut h = start();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([])).await;
+
+    let engine = Arc::clone(&h.engine);
+    let session = SessionKey::new(EngineId::Dsh, "session-1");
+    let reading = tokio::spawn(async move {
+        engine
+            .prompt_turn_observation(&session, "operation-42")
+            .await
+    });
+
+    let follow = h.next_invoke("session/follow").await;
+    let follow_id = follow["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "stream.item", "id": follow_id,
+        "value": { "type": "baseline", "cursor": 42 }
+    }))
+    .await;
+    h.send(json!({
+        "v": 1, "type": "stream.end", "id": follow_id, "reason": "done"
+    }))
+    .await;
+
+    let page = h.next_invoke("session/page").await;
+    let page_id = page["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": page_id, "ok": true,
+        "value": { "hasMore": false, "records": [
+            { "type": "event", "event": {
+                "type": "permission/preset", "seq": 0, "time": 1,
+                "data": { "preset": "workspace-write" }
+            }},
+            { "type": "event", "event": {
+                "type": "turn/start", "seq": 7, "time": 2,
+                "data": { "turn": 1 }
+            }},
+            { "type": "event", "event": {
+                "type": "user/message", "seq": 11, "time": 3,
+                "data": {
+                    "id": "message-1",
+                    "source": { "kind": "user", "rpcId": "operation-42" },
+                    "content": [{ "type": "text", "text": "hello" }]
+                }
+            }},
+            { "type": "event", "event": {
+                "type": "request/header", "seq": 16, "time": 4,
+                "data": {
+                    "reason": "initial",
+                    "header": { "config": {
+                        "provider": "provider-1",
+                        "model": "model-1",
+                        "reasoningEffort": "high"
+                    }}
+                }
+            }},
+            { "type": "event", "event": {
+                "type": "turn/end", "seq": 20, "time": 5,
+                "data": { "turn": 1, "reason": { "kind": "completed" } }
+            }}
+        ] }
+    }))
+    .await;
+
+    let PromptTurnObservation::Observed { receipt } = reading.await.unwrap().unwrap() else {
+        panic!("the journal receipt was not observed");
+    };
+    assert_eq!(receipt.request_id, "operation-42");
+    assert_eq!(receipt.message_id, "message-1");
+    assert_eq!(receipt.turn, Some(1));
+    assert_eq!(receipt.config.provider.as_deref(), Some("provider-1"));
+    assert_eq!(receipt.config.model.as_deref(), Some("model-1"));
+    assert_eq!(receipt.config.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(
+        receipt.config.permission.as_deref(),
+        Some("workspace-write")
+    );
+    assert!(receipt.turn_ended);
+    assert_eq!(receipt.end_reason.as_deref(), Some("completed"));
     h.handle.abort();
 }
 

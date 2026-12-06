@@ -24,7 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use agi_engine::{Answer, Engine, EngineError, EngineEvent, GoalPlan};
+use agi_engine::{
+    Answer, Engine, EngineError, EngineEvent, GoalPlan, PromptAcceptance, PromptMode,
+    PromptTurnConfig, PromptTurnObservation, PromptTurnReceipt,
+};
 use agi_protocol::domain::{
     ActivityEntry, ActivityKind, Balance, ContextPressure, DeliveredFile, Interaction,
     InteractionKind, ModelInfo, PermissionPreset, Question, Record, RecordKind, Session,
@@ -43,6 +46,10 @@ use crate::projection::{self, Projected};
 
 /// How long a unary call may take before it is failed.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Journal window used to correlate a stable prompt request with its turn.
+const PROMPT_RECEIPT_PAGE: usize = 500;
+const PROMPT_RECEIPT_PAGES_MAX: usize = 4;
 
 /// How long a stream may take to produce its opening frame.
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -283,6 +290,87 @@ impl DshEngine {
     /// Whether a plugin is attached.
     pub fn connected(&self) -> bool {
         self.inner().out.is_some()
+    }
+
+    async fn create_from_request(
+        &self,
+        request: Value,
+        expected_session_id: Option<&str>,
+    ) -> Result<SessionKey, EngineError> {
+        let value = self.call("session/create", request).await?;
+        let actual = value
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| EngineError::upstream("session/create returned no id"))?;
+        if let Some(expected) = expected_session_id {
+            if actual != expected {
+                return Err(EngineError::upstream(format!(
+                    "session/create returned {actual:?} instead of the caller-supplied session id {expected:?}"
+                )));
+            }
+        }
+        let session = SessionKey::new(EngineId::Dsh, actual);
+        self.refresh_sessions().await?;
+        Ok(session)
+    }
+
+    async fn send_prompt(
+        &self,
+        session: &SessionKey,
+        text: &str,
+        attachments: &[agi_protocol::domain::PromptAttachment],
+        mode: PromptMode,
+        request_id: &str,
+    ) -> Result<(), EngineError> {
+        if session.engine != EngineId::Dsh {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        let mut content = Vec::new();
+        if !text.trim().is_empty() {
+            content.push(json!({ "type": "text", "text": text }));
+        }
+        for attachment in attachments {
+            match attachment.kind {
+                agi_protocol::domain::AttachmentKind::Image => {
+                    // A photograph travels inline: DSH turns the bytes into a
+                    // durable reference of its own, and the phone never needs a
+                    // receipt for one.
+                    content.push(json!({
+                        "type": "image",
+                        "data": agi_protocol::b64::encode(&attachment.bytes),
+                        "mediaType": attachment.media_type,
+                        "name": attachment.name,
+                    }));
+                }
+                agi_protocol::domain::AttachmentKind::File => {
+                    // The fallback the plugin used when the host has no
+                    // `fileUploads`: a path the agent's own tools can open.
+                    let path = attachment.path.clone().unwrap_or_default();
+                    content.push(json!({
+                        "type": "text",
+                        "text": format!("[File: {}]\n{}", attachment.name, path),
+                    }));
+                }
+            }
+        }
+        if content.is_empty() {
+            return Err(EngineError::upstream(
+                "a prompt needs text or an attachment",
+            ));
+        }
+        self.call(
+            "session/prompt",
+            json!({
+                "request": {
+                    "requestId": request_id,
+                    "sessionId": session.raw(),
+                    "mode": mode.as_str(),
+                    "content": content,
+                }
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     /// The plugin's version, once one has said hello.
@@ -1463,6 +1551,125 @@ fn merge_enriched(incoming: &Session, existing: Option<&Session>) -> Session {
     merged
 }
 
+fn event_seq(record: &Value) -> Option<i64> {
+    record
+        .get("event")
+        .unwrap_or(record)
+        .get("seq")
+        .and_then(Value::as_i64)
+}
+
+/// Correlate an RPC idempotency key with the message and turn DSH recorded.
+///
+/// DSH writes `source.rpcId` on a user message. The message itself does not
+/// carry a turn number, so the turn comes from the nearest preceding
+/// `turn/start`. `request/header.config` is the exact configuration for the
+/// next dispatched request, and `permission/preset` is captured at turn start.
+fn prompt_turn_receipt_from(records: &[Value], request_id: &str) -> Option<PromptTurnReceipt> {
+    let mut active_turn = None;
+    let mut latest_permission = None;
+    let mut turn_permission = None;
+    let mut active_config: Option<PromptTurnConfig> = None;
+    let mut receipt: Option<PromptTurnReceipt> = None;
+    let mut receipt_header_seen = false;
+
+    for record in records {
+        let event = record.get("event").unwrap_or(record);
+        let Some(kind) = event.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let data = event.get("data").unwrap_or(&Value::Null);
+
+        match kind {
+            "permission/preset" => {
+                latest_permission = data
+                    .get("preset")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            "turn/start" => {
+                active_turn = data
+                    .get("turn")
+                    .and_then(Value::as_u64)
+                    .and_then(|turn| u32::try_from(turn).ok());
+                turn_permission = latest_permission.clone();
+                if let Some(config) = active_config.as_mut() {
+                    config.permission = turn_permission.clone();
+                }
+            }
+            "request/header" => {
+                let config = data.get("header").and_then(|header| header.get("config"));
+                active_config = Some(PromptTurnConfig {
+                    provider: config
+                        .and_then(|config| config.get("provider"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    model: config
+                        .and_then(|config| config.get("model"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    reasoning_effort: config
+                        .and_then(|config| config.get("reasoningEffort"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    permission: turn_permission.clone(),
+                });
+                if let Some(receipt) = receipt.as_mut() {
+                    if receipt.turn == active_turn && !receipt_header_seen {
+                        receipt.config = active_config.clone().unwrap_or_default();
+                        receipt_header_seen = true;
+                    }
+                }
+            }
+            "user/message" => {
+                let source = data.get("source").unwrap_or(&Value::Null);
+                if source.get("kind").and_then(Value::as_str) == Some("user")
+                    && source.get("rpcId").and_then(Value::as_str) == Some(request_id)
+                {
+                    let Some(message_id) = data.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let mut config = active_config.clone().unwrap_or_default();
+                    config.permission = turn_permission.clone();
+                    receipt = Some(PromptTurnReceipt {
+                        request_id: request_id.to_owned(),
+                        message_id: message_id.to_owned(),
+                        turn: active_turn,
+                        turn_id: None,
+                        config,
+                        turn_ended: false,
+                        end_reason: None,
+                    });
+                    receipt_header_seen = false;
+                }
+            }
+            "turn/end" => {
+                let ended_turn = data
+                    .get("turn")
+                    .and_then(Value::as_u64)
+                    .and_then(|turn| u32::try_from(turn).ok());
+                if let Some(receipt) = receipt.as_mut() {
+                    if receipt.turn == ended_turn {
+                        receipt.turn_ended = true;
+                        receipt.end_reason = data
+                            .get("reason")
+                            .and_then(|reason| {
+                                reason
+                                    .get("kind")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| reason.as_str())
+                            })
+                            .map(str::to_string);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    receipt
+}
+
 fn parse_session(value: &Value) -> Option<Session> {
     let id = value
         .get("sessionId")
@@ -1696,56 +1903,70 @@ impl Engine for DshEngine {
         text: &str,
         attachments: &[agi_protocol::domain::PromptAttachment],
     ) -> Result<(), EngineError> {
+        let request_id = format!("agi-{}", uuid::Uuid::new_v4());
+        self.send_prompt(session, text, attachments, PromptMode::Queue, &request_id)
+            .await
+    }
+
+    async fn prompt_with_operation_id(
+        &self,
+        session: &SessionKey,
+        text: &str,
+        attachments: &[agi_protocol::domain::PromptAttachment],
+        mode: PromptMode,
+        operation_id: &str,
+    ) -> Result<PromptAcceptance, EngineError> {
+        if operation_id.trim().is_empty() {
+            return Err(EngineError::upstream(
+                "a stable operation id cannot be empty",
+            ));
+        }
+        self.send_prompt(session, text, attachments, mode, operation_id)
+            .await?;
+        Ok(PromptAcceptance {
+            request_id: operation_id.to_owned(),
+        })
+    }
+
+    async fn prompt_turn_observation(
+        &self,
+        session: &SessionKey,
+        request_id: &str,
+    ) -> Result<PromptTurnObservation, EngineError> {
         if session.engine != EngineId::Dsh {
             return Err(EngineError::UnknownSession(session.clone()));
         }
-        let mut content = Vec::new();
-        if !text.trim().is_empty() {
-            content.push(json!({ "type": "text", "text": text }));
+        if request_id.trim().is_empty() {
+            return Err(EngineError::upstream("a prompt request id cannot be empty"));
         }
-        for attachment in attachments {
-            match attachment.kind {
-                agi_protocol::domain::AttachmentKind::Image => {
-                    // A photograph travels inline: DSH turns the bytes into a
-                    // durable reference of its own, and the phone never needs a
-                    // receipt for one.
-                    content.push(json!({
-                        "type": "image",
-                        "data": agi_protocol::b64::encode(&attachment.bytes),
-                        "mediaType": attachment.media_type,
-                        "name": attachment.name,
-                    }));
-                }
-                agi_protocol::domain::AttachmentKind::File => {
-                    // The fallback the plugin used when the host has no
-                    // `fileUploads`: a path the agent's own tools can open.
-                    let path = attachment.path.clone().unwrap_or_default();
-                    content.push(json!({
-                        "type": "text",
-                        "text": format!("[File: {}]\n{}", attachment.name, path),
-                    }));
+
+        let mut records = Vec::new();
+        let mut before = None;
+        for _ in 0..PROMPT_RECEIPT_PAGES_MAX {
+            let mut page = self.raw_page(session, PROMPT_RECEIPT_PAGE, before).await?;
+            let Some(first_seq) = page.iter().filter_map(event_seq).min() else {
+                break;
+            };
+            page.append(&mut records);
+            records = page;
+            if let Some(receipt) = prompt_turn_receipt_from(&records, request_id) {
+                if receipt.turn.is_some() {
+                    return Ok(PromptTurnObservation::Observed { receipt });
                 }
             }
+            if before == Some(first_seq) {
+                break;
+            }
+            before = Some(first_seq);
         }
-        if content.is_empty() {
-            return Err(EngineError::upstream(
-                "a prompt needs text or an attachment",
-            ));
+
+        if let Some(receipt) = prompt_turn_receipt_from(&records, request_id) {
+            Ok(PromptTurnObservation::Observed { receipt })
+        } else {
+            Ok(PromptTurnObservation::Unknown {
+                request_id: request_id.to_owned(),
+            })
         }
-        let request_id = format!("agi-{}", uuid::Uuid::new_v4());
-        self.call(
-            "session/prompt",
-            json!({
-                "request": {
-                    "requestId": request_id,
-                    "sessionId": session.raw(),
-                    "mode": "queue",
-                    "content": content,
-                }
-            }),
-        )
-        .await?;
-        Ok(())
     }
 
     async fn cancel(&self, session: &SessionKey) -> Result<(), EngineError> {
@@ -2330,21 +2551,30 @@ impl Engine for DshEngine {
         // carries `workspaceId`; a bare `cwd` creates the Session outside every
         // Workspace and the desktop sidebar files it under 未分组. The registry
         // is the authority, and the phone's picker sends `record.path` verbatim.
-        let request = match cwd {
-            Some(cwd) => {
-                let all = self.workspaces().await.unwrap_or_default();
-                create_request(Some(cwd), &all)
-            }
-            None => create_request(None, &[]),
+        let all = match cwd {
+            Some(_) => self.workspaces().await.unwrap_or_default(),
+            None => Vec::new(),
         };
-        let value = self.call("session/create", request).await?;
-        let id = value
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| EngineError::upstream("session/create returned no id"))?;
-        let session = SessionKey::new(EngineId::Dsh, id);
-        self.refresh_sessions().await?;
-        Ok(session)
+        let request = create_request(cwd, &all);
+        self.create_from_request(request, None).await
+    }
+
+    async fn create_with_session_id(
+        &self,
+        cwd: Option<&str>,
+        session_id: &str,
+    ) -> Result<SessionKey, EngineError> {
+        if session_id.trim().is_empty() {
+            return Err(EngineError::upstream(
+                "a caller-supplied session id cannot be empty",
+            ));
+        }
+        let all = match cwd {
+            Some(_) => self.workspaces().await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let request = create_request_with_session_id(cwd, &all, session_id);
+        self.create_from_request(request, Some(session_id)).await
     }
 
     async fn rename(&self, session: &SessionKey, title: &str) -> Result<(), EngineError> {
@@ -2495,13 +2725,32 @@ impl Engine for DshEngine {
 /// verbatim, so anything more aggressive than this is a guess.
 /// The `session/create` request, with the workspace identity when one matches.
 fn create_request(cwd: Option<&str>, workspaces: &[Workspace]) -> serde_json::Value {
-    match cwd {
-        Some(cwd) => match workspace_id(cwd, workspaces) {
-            Some(id) => json!({ "request": { "workspaceId": id } }),
-            None => json!({ "request": { "cwd": cwd } }),
-        },
-        None => json!({ "request": {} }),
+    create_request_with_session_id(cwd, workspaces, "")
+}
+
+/// The `session/create` request with a caller-owned session identity when one
+/// was supplied. A blank identity preserves the engine-minted compatibility
+/// path; callers that require identity checks reject blank values first.
+fn create_request_with_session_id(
+    cwd: Option<&str>,
+    workspaces: &[Workspace],
+    session_id: &str,
+) -> serde_json::Value {
+    let mut request = serde_json::Map::new();
+    if !session_id.is_empty() {
+        request.insert("sessionId".to_string(), json!(session_id));
     }
+    if let Some(cwd) = cwd {
+        match workspace_id(cwd, workspaces) {
+            Some(id) => {
+                request.insert("workspaceId".to_string(), json!(id));
+            }
+            None => {
+                request.insert("cwd".to_string(), json!(cwd));
+            }
+        }
+    }
+    json!({ "request": request })
 }
 
 fn workspace_id(path: &str, workspaces: &[Workspace]) -> Option<String> {
@@ -2514,7 +2763,10 @@ fn workspace_id(path: &str, workspaces: &[Workspace]) -> Option<String> {
 
 #[cfg(test)]
 mod workspace_id_tests {
-    use super::{create_request, workspace_id, DshEngine, Workspace};
+    use super::{
+        create_request, create_request_with_session_id, prompt_turn_receipt_from, workspace_id,
+        DshEngine, Workspace,
+    };
 
     fn workspace(id: &str, path: &str) -> Workspace {
         Workspace {
@@ -2563,12 +2815,66 @@ mod workspace_id_tests {
     }
 
     #[test]
+    fn a_caller_owned_id_is_added_to_each_create_location_shape() {
+        let all = vec![workspace("ws-1", "/Users/you/Projects/app")];
+        assert_eq!(
+            create_request_with_session_id(
+                Some("/Users/you/Projects/app"),
+                &all,
+                "planned-session"
+            ),
+            serde_json::json!({
+                "request": {
+                    "workspaceId": "ws-1",
+                    "sessionId": "planned-session"
+                }
+            })
+        );
+        assert_eq!(
+            create_request_with_session_id(
+                Some("/Users/you/Projects/other"),
+                &all,
+                "planned-session"
+            ),
+            serde_json::json!({
+                "request": {
+                    "cwd": "/Users/you/Projects/other",
+                    "sessionId": "planned-session"
+                }
+            })
+        );
+        assert_eq!(
+            create_request_with_session_id(None, &[], "planned-session"),
+            serde_json::json!({
+                "request": { "sessionId": "planned-session" }
+            })
+        );
+    }
+
+    #[test]
     fn returns_the_raw_registry_id_not_the_phone_prefix() {
         let all = vec![workspace("dsh:ws-1", "/Users/you/Projects/app")];
         assert_eq!(
             workspace_id("/Users/you/Projects/app", &all).as_deref(),
             Some("dsh:ws-1")
         );
+    }
+
+    #[test]
+    fn a_correlated_message_without_a_turn_boundary_keeps_the_turn_unknown() {
+        let records = vec![serde_json::json!({
+            "type": "user/message",
+            "seq": 3,
+            "data": {
+                "id": "message-1",
+                "source": { "kind": "user", "rpcId": "operation-1" },
+                "content": [{ "type": "text", "text": "hello" }]
+            }
+        })];
+        let receipt = prompt_turn_receipt_from(&records, "operation-1").unwrap();
+        assert_eq!(receipt.message_id, "message-1");
+        assert_eq!(receipt.turn, None);
+        assert!(!receipt.turn_ended);
     }
 
     #[test]

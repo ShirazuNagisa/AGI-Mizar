@@ -1168,6 +1168,8 @@ mod tests {
             created_at: 0,
             last_seen_at: 0,
             revoked_at: None,
+            access: crate::store::DeviceAccess::Full,
+            expires_at: None,
         }
     }
 

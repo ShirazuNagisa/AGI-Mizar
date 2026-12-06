@@ -29,7 +29,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use agi_engine::{Answer, Engine, EngineError, EngineEvent};
+use agi_engine::{
+    Answer, Engine, EngineError, EngineEvent, FrozenPromptSettings, PromptEngineTurnReceipt,
+    PromptMode, PromptTurnObservation, PromptTurnReceipt,
+};
 use agi_protocol::domain::{
     ActivityEntry, ActivityKind, Interaction, InteractionKind, PermissionPreset, Record,
     RecordKind, Session, SessionKey,
@@ -37,9 +40,10 @@ use agi_protocol::domain::{
 use agi_protocol::engine::{Capabilities, EngineId};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::desktop;
+use crate::frozen;
 use crate::paths::{self, TranscriptFile};
 use crate::transcript;
 
@@ -66,6 +70,25 @@ const PEEK_TAIL_CHUNK: u64 = 128 * 1024;
 /// How many sessions the list will read metadata for.
 const LIST_LIMIT: usize = 300;
 
+/// How long a frozen call waits for the CLI to acknowledge the frame and name
+/// the turn on an assistant frame.
+const FROZEN_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long it waits for the acknowledged frame to appear in the transcript
+/// under this engine's projects root.
+const FROZEN_TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often the transcript and the child are checked while waiting.
+const FROZEN_POLL: Duration = Duration::from_millis(100);
+
+/// How long a frozen call waits, after stdout closes, for the child watcher to
+/// publish the terminal exit status.
+///
+/// stdout EOF and the child's exit are observed by two different tasks. The
+/// reader can reach EOF while `watch_child` has not yet reaped the process, so
+/// an immediate check would misclassify a real nonzero exit as an unknown turn.
+const FROZEN_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// What the operator decided, as the hook layer sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -86,6 +109,96 @@ struct Pending {
 struct Overrides {
     model: Option<String>,
     permission_mode: Option<String>,
+    reasoning_effort: Option<String>,
+}
+
+/// The durable identity of one frozen prompt.
+#[derive(Debug, Clone)]
+struct FrozenTurn {
+    /// The CLI's own assistant identity, once an assistant frame named it.
+    turn_id: Option<String>,
+    turn_ended: bool,
+    end_reason: Option<String>,
+    /// Whether the watcher has observed the process terminate.
+    ///
+    /// This is published under the same lock that removes the child from
+    /// `children`, so a reader that saw stdout EOF never has to depend on the
+    /// child still being present in that map.
+    exited: bool,
+    /// The terminal status, when the watcher reaped it. `exited && status.is_none()`
+    /// means the process is gone but its status is genuinely unknown; that must
+    /// stay unknown rather than be mistaken for success.
+    status: Option<std::process::ExitStatus>,
+}
+
+impl FrozenTurn {
+    fn new() -> Self {
+        Self {
+            turn_id: None,
+            turn_ended: false,
+            end_reason: None,
+            exited: false,
+            status: None,
+        }
+    }
+}
+
+/// The engine receipt for a transcript row. The client message id is the
+/// deterministic frame UUID; the turn id is the native assistant `message.id`.
+fn engine_receipt(
+    request_id: &str,
+    message_id: &str,
+    turn_id: &str,
+    turn_ended: bool,
+) -> PromptEngineTurnReceipt {
+    PromptEngineTurnReceipt {
+        request_id: request_id.to_string(),
+        message_id: message_id.to_string(),
+        turn_id: turn_id.to_string(),
+        turn_ended,
+    }
+}
+
+/// The full journal-shaped receipt for a transcript row.
+///
+/// Claude has no DSH journal, so the numeric `turn` stays absent rather than
+/// inventing an ordering. The config is what the transcript itself proves: the
+/// provider is Claude's own and the model is the one the assistant reported.
+fn observed_receipt(
+    request_id: &str,
+    message_id: &str,
+    receipt: &frozen::TranscriptReceipt,
+) -> PromptTurnReceipt {
+    PromptTurnReceipt {
+        request_id: request_id.to_string(),
+        message_id: message_id.to_string(),
+        turn: None,
+        turn_id: Some(receipt.turn_id.clone()),
+        config: agi_engine::PromptTurnConfig {
+            provider: Some("anthropic".to_string()),
+            model: receipt.model.clone(),
+            reasoning_effort: None,
+            permission: None,
+        },
+        turn_ended: receipt.turn_ended,
+        end_reason: receipt.end_reason.clone(),
+    }
+}
+
+/// What the frozen child's stdout reader reports while the call waits.
+enum FrozenEvent {
+    Replay,
+    Assistant {
+        turn_id: String,
+    },
+    Result,
+    Problem {
+        code: String,
+        message: String,
+    },
+    /// stdout closed. Until this point the CLI may still have been working;
+    /// after it, no further frame can name the turn.
+    Eof,
 }
 
 struct State {
@@ -99,6 +212,10 @@ struct State {
     /// appended to. `UserPromptSubmit` opens this and `Stop` closes it.
     active: HashSet<String>,
     overrides: HashMap<String, Overrides>,
+    /// One writer per session: a plain or frozen child owns it until exit.
+    writers: HashSet<String>,
+    /// Frozen turns by (session id, deterministic frame uuid).
+    frozen: HashMap<(String, String), FrozenTurn>,
 }
 
 impl State {
@@ -108,6 +225,8 @@ impl State {
             children: HashMap::new(),
             active: HashSet::new(),
             overrides: HashMap::new(),
+            writers: HashSet::new(),
+            frozen: HashMap::new(),
         }
     }
 }
@@ -288,6 +407,540 @@ impl ClaudeEngine {
         Ok(())
     }
 
+    /// Claim the single writer slot for a session.
+    ///
+    /// The plain and frozen paths share this slot: Claude Code has one process
+    /// per session, so a second child would race the first transcript.
+    fn claim_writer(&self, session_id: &str) -> Result<(), EngineError> {
+        let mut state = self.state();
+        if state.writers.contains(session_id) || state.children.contains_key(session_id) {
+            return Err(EngineError::Upstream {
+                code: "WRITER_HELD".to_string(),
+                message: "this session is already running a turn".to_string(),
+                details: None,
+            });
+        }
+        state.writers.insert(session_id.to_string());
+        Ok(())
+    }
+
+    fn release_writer(&self, session_id: &str) {
+        self.state().writers.remove(session_id);
+    }
+
+    fn remember_frozen(&self, session_id: &str, frame_uuid: &str) {
+        self.state()
+            .frozen
+            .entry((session_id.to_string(), frame_uuid.to_string()))
+            .or_insert_with(FrozenTurn::new);
+    }
+
+    fn frozen_turn(&self, session_id: &str, frame_uuid: &str) -> Option<FrozenTurn> {
+        self.state()
+            .frozen
+            .get(&(session_id.to_string(), frame_uuid.to_string()))
+            .cloned()
+    }
+
+    fn record_frozen_assistant(&self, session_id: &str, frame_uuid: &str, turn_id: &str) {
+        let mut state = self.state();
+        if let Some(turn) = state
+            .frozen
+            .get_mut(&(session_id.to_string(), frame_uuid.to_string()))
+        {
+            if turn.turn_id.is_none() {
+                turn.turn_id = Some(turn_id.to_string());
+            }
+        }
+    }
+
+    fn record_frozen_result(&self, session_id: &str, frame_uuid: &str, end_reason: Option<String>) {
+        let mut state = self.state();
+        if let Some(turn) = state
+            .frozen
+            .get_mut(&(session_id.to_string(), frame_uuid.to_string()))
+        {
+            turn.turn_ended = true;
+            if turn.end_reason.is_none() {
+                turn.end_reason = end_reason;
+            }
+        }
+    }
+
+    /// Wait a bounded interval for the watcher to publish the terminal state.
+    ///
+    /// Returns the recorded status when the process is known to have exited
+    /// (which may itself be `None` when the status could not be reaped), or
+    /// `None` when the watcher has not published anything in time. The caller
+    /// must treat both `None` cases as unknown, never as success.
+    async fn await_frozen_exit(
+        &self,
+        session_id: &str,
+        frame_uuid: &str,
+    ) -> Option<Option<std::process::ExitStatus>> {
+        let deadline = tokio::time::Instant::now() + FROZEN_EXIT_TIMEOUT;
+        loop {
+            if let Some(turn) = self.frozen_turn(session_id, frame_uuid) {
+                if turn.exited {
+                    return Some(turn.status);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(FROZEN_POLL).await;
+        }
+    }
+
+    /// Read the durable receipt from the transcript, off the async runtime.
+    ///
+    /// A missing transcript is `Absent`, not an error: the operation may never
+    /// have reached the engine. An unreadable or malformed transcript is also
+    /// unknown, which is why the parse errors are folded into `Absent` here and
+    /// the caller must not turn that into success.
+    async fn lookup_frozen(&self, session_id: &str, frame_uuid: &str) -> frozen::TranscriptLookup {
+        let Some(file) = self.transcript_of(session_id) else {
+            return frozen::TranscriptLookup::Absent;
+        };
+        let path = file.path;
+        let session = session_id.to_string();
+        let frame_uuid = frame_uuid.to_string();
+        tokio::task::spawn_blocking(move || {
+            frozen::transcript_lookup(&path, &session, &frame_uuid)
+                .unwrap_or(frozen::TranscriptLookup::Absent)
+        })
+        .await
+        .unwrap_or(frozen::TranscriptLookup::Absent)
+    }
+
+    /// Watch one child until it exits, then release the session.
+    ///
+    /// The terminal state is published in the same critical section that
+    /// removes the child: `stdout` EOF may be observed first, and the reader
+    /// must be able to classify a nonzero exit without finding the child.
+    fn watch_child(&self, session_id: String, frozen_key: Option<(String, String)>) {
+        let Some(engine) = self.me.upgrade() else {
+            return;
+        };
+        tokio::spawn(async move {
+            loop {
+                let exited = {
+                    let mut state = engine.state();
+                    let outcome = match state.children.get_mut(&session_id) {
+                        Some(child) => match child.try_wait() {
+                            Ok(Some(status)) => Some(Some(status)),
+                            Ok(None) => None,
+                            // The process is gone but its status cannot be
+                            // reaped. Publish "exited, unknown" rather than
+                            // inventing success.
+                            Err(_) => Some(None),
+                        },
+                        None => Some(None),
+                    };
+                    if let Some(status) = outcome {
+                        state.children.remove(&session_id);
+                        if let Some(key) = &frozen_key {
+                            if let Some(turn) = state.frozen.get_mut(key) {
+                                turn.exited = true;
+                                if turn.status.is_none() {
+                                    turn.status = status;
+                                }
+                                if !turn.turn_ended {
+                                    turn.turn_ended = true;
+                                    turn.end_reason = Some("process_exit".to_string());
+                                }
+                            }
+                        }
+                        state.writers.remove(&session_id);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if exited {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            engine.refresh_sessions();
+            engine.touch(&session_id);
+        });
+    }
+
+    /// Drain a frozen child's stdout, record its facts, and stop at EOF.
+    ///
+    /// `expected_model` and `expected_permission` are the frozen settings this
+    /// run asked for. The CLI's `system/init` frame reports what it actually
+    /// adopted, so accepting a turn without a matching init frame would only
+    /// prove the flags were parsed, not that they took effect.
+    fn read_frozen_stdout(
+        &self,
+        session_id: String,
+        frame_uuid: String,
+        expected_model: String,
+        expected_permission: String,
+        stdout: tokio::process::ChildStdout,
+        events: mpsc::UnboundedSender<FrozenEvent>,
+    ) {
+        let Some(engine) = self.me.upgrade() else {
+            return;
+        };
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(stdout).lines();
+            let mut init_seen = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                match frozen::classify_frame(&frame, &frame_uuid) {
+                    frozen::FrameKind::Init {
+                        model,
+                        permission_mode,
+                        session_id: found,
+                    } => {
+                        if found.as_deref().is_some_and(|id| id != session_id) {
+                            let _ = events.send(FrozenEvent::Problem {
+                                code: "CLAUDE_FROZEN_SESSION_MISMATCH".to_string(),
+                                message: "the CLI initialised a different session".to_string(),
+                            });
+                            continue;
+                        }
+                        if model.as_deref() != Some(expected_model.as_str()) {
+                            let _ = events.send(FrozenEvent::Problem {
+                                code: "CLAUDE_FROZEN_MODEL_NOT_ADOPTED".to_string(),
+                                message: format!(
+                                    "the CLI initialised the model {model:?}, not {expected_model:?}"
+                                ),
+                            });
+                            continue;
+                        }
+                        if permission_mode.as_deref() != Some(expected_permission.as_str()) {
+                            let _ = events.send(FrozenEvent::Problem {
+                                code: "CLAUDE_FROZEN_PERMISSION_NOT_ADOPTED".to_string(),
+                                message: format!(
+                                    "the CLI initialised the permission mode {permission_mode:?}, not {expected_permission:?}"
+                                ),
+                            });
+                            continue;
+                        }
+                        init_seen = true;
+                    }
+                    frozen::FrameKind::Replay { session_id: found } => {
+                        if found.as_deref().is_some_and(|id| id != session_id) {
+                            let _ = events.send(FrozenEvent::Problem {
+                                code: "CLAUDE_FROZEN_SESSION_MISMATCH".to_string(),
+                                message: "the CLI acknowledged a different session".to_string(),
+                            });
+                        } else {
+                            let _ = events.send(FrozenEvent::Replay);
+                        }
+                    }
+                    frozen::FrameKind::Assistant {
+                        turn_id,
+                        session_id: found,
+                    } => {
+                        if !init_seen {
+                            let _ = events.send(FrozenEvent::Problem {
+                                code: "CLAUDE_FROZEN_INIT_MISSING".to_string(),
+                                message:
+                                    "the CLI named a turn without adopting the frozen settings"
+                                        .to_string(),
+                            });
+                            continue;
+                        }
+                        if found.as_deref().is_some_and(|id| id != session_id) {
+                            let _ = events.send(FrozenEvent::Problem {
+                                code: "CLAUDE_FROZEN_SESSION_MISMATCH".to_string(),
+                                message: "the CLI answered under a different session".to_string(),
+                            });
+                            continue;
+                        }
+                        engine.record_frozen_assistant(&session_id, &frame_uuid, &turn_id);
+                        let _ = events.send(FrozenEvent::Assistant { turn_id });
+                    }
+                    frozen::FrameKind::Result {
+                        end_reason,
+                        session_id: found,
+                    } => {
+                        if found.as_deref().is_some_and(|id| id != session_id) {
+                            let _ = events.send(FrozenEvent::Problem {
+                                code: "CLAUDE_FROZEN_SESSION_MISMATCH".to_string(),
+                                message: "the CLI finished a different session".to_string(),
+                            });
+                            continue;
+                        }
+                        engine.record_frozen_result(&session_id, &frame_uuid, end_reason.clone());
+                        let _ = events.send(FrozenEvent::Result);
+                    }
+                    frozen::FrameKind::Other => {}
+                }
+            }
+            // stdout closed. The caller must stop waiting for a native turn id
+            // and report the operation as unknown/pending, never success.
+            let _ = events.send(FrozenEvent::Eof);
+        });
+    }
+
+    /// Start, acknowledge, and confirm one frozen durable prompt.
+    async fn run_frozen(
+        self: &Arc<Self>,
+        session: &SessionKey,
+        text: &str,
+        operation_id: &str,
+        settings: &FrozenPromptSettings,
+    ) -> Result<PromptEngineTurnReceipt, EngineError> {
+        let frame_uuid = frozen::frame_uuid(operation_id);
+
+        // A retry must never start a second child. Chrome state only proves the
+        // operation was submitted; the transcript is what can prove its turn.
+        let already_submitted = self.frozen_turn(&session.id, &frame_uuid).is_some();
+
+        let existing = self.transcript_of(session.raw());
+        // Presence in the session cache is what lets `reject_desktop_write`
+        // classify the owner. A transcript on disk alone does not say whether
+        // the CLI or Claude Desktop's GUI wrote it, so it cannot authorise a
+        // new child.
+        let known_session = self.state().sessions.contains_key(&session.id);
+        if existing.is_none() && !known_session {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        frozen::validate_settings(settings)?;
+
+        match self.lookup_frozen(&session.id, &frame_uuid).await {
+            frozen::TranscriptLookup::Observed(observed) => {
+                // The operation completed before this engine object existed, or
+                // before a retry: adopt the durable row instead of resubmitting.
+                self.remember_frozen(&session.id, &frame_uuid);
+                let receipt = engine_receipt(
+                    operation_id,
+                    &frame_uuid,
+                    &observed.turn_id,
+                    observed.turn_ended,
+                );
+                self.record_frozen_assistant(&session.id, &frame_uuid, &observed.turn_id);
+                self.record_frozen_result(&session.id, &frame_uuid, observed.end_reason.clone());
+                return Ok(receipt);
+            }
+            frozen::TranscriptLookup::Pending => {
+                return Err(frozen::error(
+                    "CLAUDE_FROZEN_OPERATION_PENDING",
+                    "the transcript already holds this operation's user row without a turn",
+                ))
+            }
+            frozen::TranscriptLookup::Absent => {
+                if already_submitted {
+                    return Err(frozen::error(
+                        "CLAUDE_FROZEN_OPERATION_PENDING",
+                        "this operation was already submitted and has no confirmed transcript row",
+                    ));
+                }
+                // The transcript exists (the UnknownSession check above only
+                // passes when it does) but this engine object has no metadata
+                // for it. That is the fresh-restart shape: the row may belong
+                // to Claude Desktop or the native GUI, and spawning `claude -p`
+                // would race that owner. Only a session whose metadata was
+                // loaded (or one minted by `create`) may start a child here.
+                if !known_session {
+                    return Err(frozen::error(
+                        "CLAUDE_FROZEN_SESSION_UNVERIFIED",
+                        "the transcript exists but this engine has no session metadata to prove its owner",
+                    ));
+                }
+            }
+        }
+
+        self.claim_writer(&session.id)?;
+
+        let mut command = agi_platform::command(Path::new(&self.binary));
+        command
+            .args(frozen::launch_args(
+                session.raw(),
+                existing.is_some(),
+                settings,
+            ))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(cwd) = self
+            .state()
+            .sessions
+            .get(&session.id)
+            .and_then(|session| session.cwd.clone())
+        {
+            command.current_dir(cwd);
+        }
+
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                self.release_writer(&session.id);
+                return Err(EngineError::upstream(format!(
+                    "could not start {}: {error}",
+                    self.binary
+                )));
+            }
+        };
+
+        // Exactly one frame, then EOF: closing stdin is what tells the CLI to
+        // finish this turn and exit instead of waiting for another prompt.
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let frame = frozen::user_frame(session.raw(), &frame_uuid, text);
+            if let Err(error) = stdin.write_all(frame.as_bytes()).await {
+                let _ = child.start_kill();
+                self.release_writer(&session.id);
+                return Err(EngineError::upstream(format!(
+                    "could not send the frozen prompt: {error}"
+                )));
+            }
+            let _ = stdin.shutdown().await;
+        }
+
+        let stdout = child.stdout.take();
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let stderr_tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut text = String::new();
+                let _ = stderr.read_to_string(&mut text).await;
+                if !text.trim().is_empty() {
+                    tracing::debug!("claude frozen stderr: {}", text.trim());
+                    let mut tail = stderr_tail.lock().unwrap_or_else(|p| p.into_inner());
+                    *tail = text.chars().take(4000).collect();
+                }
+            });
+        }
+
+        self.state().children.insert(session.id.clone(), child);
+        self.remember_frozen(&session.id, &frame_uuid);
+        self.watch_child(
+            session.id.clone(),
+            Some((session.id.clone(), frame_uuid.clone())),
+        );
+
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        match stdout {
+            Some(stdout) => self.read_frozen_stdout(
+                session.id.clone(),
+                frame_uuid.clone(),
+                settings.model.clone(),
+                settings.permission.clone(),
+                stdout,
+                events,
+            ),
+            None => {
+                return Err(EngineError::upstream(
+                    "the CLI did not expose a stdout stream",
+                ))
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + FROZEN_ACCEPT_TIMEOUT;
+        let mut turn_id = None;
+        while turn_id.is_none() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, receiver.recv()).await {
+                Ok(Some(FrozenEvent::Assistant { turn_id: found })) => {
+                    turn_id = Some(found);
+                }
+                Ok(Some(FrozenEvent::Problem { code, message })) => {
+                    return Err(EngineError::Upstream {
+                        code,
+                        message,
+                        details: None,
+                    })
+                }
+                // A result before an assistant means the CLI finished a turn it
+                // never named on this operation. Waiting for another frame
+                // would turn that partial outcome into a timeout.
+                Ok(Some(FrozenEvent::Result | FrozenEvent::Eof)) | Ok(None) => break,
+                Ok(Some(FrozenEvent::Replay)) => {}
+                Err(_) => break,
+            }
+        }
+
+        let Some(turn_id) = turn_id else {
+            // A child that already exited unsuccessfully is an upstream error,
+            // not merely an unnamed turn. A clean EOF without an assistant is
+            // partial/unknown. Neither may become a receipt.
+            //
+            // stdout EOF can arrive before `watch_child` reaps the process and
+            // removes the child, so consult the terminal state the watcher
+            // publishes rather than the `children` map. Waiting is bounded: an
+            // exit that never becomes known stays unknown below.
+            match self.await_frozen_exit(&session.id, &frame_uuid).await {
+                Some(Some(status)) if !status.success() => {
+                    let stderr = stderr_tail
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    return Err(frozen::error(
+                        "CLAUDE_FROZEN_UPSTREAM_EXIT",
+                        format!("Claude Code exited with {status}: {}", stderr.trim()),
+                    ));
+                }
+                _ => {}
+            }
+            return Err(frozen::error(
+                "CLAUDE_FROZEN_TURN_UNAVAILABLE",
+                "Claude Code did not name the turn before its output ended",
+            ));
+        };
+
+        // Adopt only a transcript under this engine's projects root, and only
+        // when it contains the exact client uuid this operation wrote.
+        let transcript_deadline = tokio::time::Instant::now() + FROZEN_TRANSCRIPT_TIMEOUT;
+        let mut observed = None;
+        while tokio::time::Instant::now() < transcript_deadline {
+            match self.lookup_frozen(&session.id, &frame_uuid).await {
+                frozen::TranscriptLookup::Observed(receipt) => {
+                    observed = Some(receipt);
+                    break;
+                }
+                frozen::TranscriptLookup::Pending => {}
+                frozen::TranscriptLookup::Absent => {}
+            }
+            tokio::time::sleep(FROZEN_POLL).await;
+        }
+        let Some(observed) = observed else {
+            return Err(frozen::error(
+                "CLAUDE_FROZEN_TRANSCRIPT_UNCONFIRMED",
+                "the frozen prompt was sent but its transcript row was not confirmed",
+            ));
+        };
+        if observed.turn_id != turn_id {
+            return Err(frozen::error(
+                "CLAUDE_FROZEN_TURN_MISMATCH",
+                "the stream and the transcript disagree on the turn identity",
+            ));
+        }
+
+        let receipt = engine_receipt(
+            operation_id,
+            &frame_uuid,
+            &observed.turn_id,
+            observed.turn_ended,
+        );
+        if let Some(turn) = self
+            .state()
+            .frozen
+            .get_mut(&(session.id.clone(), frame_uuid))
+        {
+            turn.turn_id = Some(receipt.turn_id.clone());
+            turn.turn_ended = receipt.turn_ended;
+            if turn.end_reason.is_none() {
+                turn.end_reason = observed.end_reason;
+            }
+        }
+        Ok(receipt)
+    }
+
     /// Tell the UI that one session's row changed.
     fn touch(&self, session_id: &str) {
         let session = {
@@ -459,6 +1112,9 @@ impl ClaudeEngine {
         if let Some(model) = overrides.model {
             command.args(["--model", &model]);
         }
+        if let Some(effort) = overrides.reasoning_effort {
+            command.args(["--effort", &effort]);
+        }
         if let Some(mode) = overrides.permission_mode {
             command.args(["--permission-mode", &mode]);
         }
@@ -532,6 +1188,7 @@ impl ClaudeEngine {
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
+            engine.state().writers.remove(&id);
             engine.refresh_sessions();
             engine.touch(&id);
         });
@@ -1047,6 +1704,173 @@ impl Engine for ClaudeEngine {
         Ok(crate::usage::days_with_cache(&self.projects, &mut cache))
     }
 
+    /// The settings this session would freeze for its next turn.
+    ///
+    /// Claude Code's transcript records the model it actually used but not the
+    /// permission mode or reasoning effort, and it has no settings endpoint.
+    /// The overrides set through this engine are the request-side truth; the
+    /// last assistant model is the durable fallback after a restart. Anything
+    /// that cannot be proven stays `None` instead of being guessed.
+    async fn read_frozen_settings(
+        &self,
+        session: &SessionKey,
+    ) -> Result<FrozenPromptSettings, EngineError> {
+        frozen::validate_session(session)?;
+        self.reject_desktop_write(session)?;
+        let (model_override, permission_override, effort_override) = self
+            .state()
+            .overrides
+            .get(&session.id)
+            .map(|overrides| {
+                (
+                    overrides.model.clone(),
+                    overrides.permission_mode.clone(),
+                    overrides.reasoning_effort.clone(),
+                )
+            })
+            .unwrap_or_default();
+
+        let transcript_model = self
+            .transcript_of(session.raw())
+            .and_then(|file| frozen::last_assistant_model(&file.path));
+        let cached_model = self
+            .state()
+            .sessions
+            .get(&session.id)
+            .and_then(|row| row.model.clone());
+        let model = model_override
+            .or(transcript_model)
+            .or(cached_model)
+            .ok_or_else(|| {
+                frozen::error(
+                    "CLAUDE_FROZEN_SETTINGS_UNAVAILABLE",
+                    "the transcript does not name a model for this session",
+                )
+            })?;
+
+        Ok(FrozenPromptSettings {
+            provider: "anthropic".to_string(),
+            model,
+            // The transcript carries no effort, so only an explicit request-side
+            // override can be reported. A missing override stays `None` rather
+            // than guessing the CLI's default.
+            reasoning_effort: effort_override,
+            permission: permission_override.unwrap_or_else(|| "default".to_string()),
+            approval_policy: Value::Null,
+        })
+    }
+
+    /// Apply one complete settings selection to the next frozen turn.
+    ///
+    /// Claude Code has no live settings endpoint: the choices become process
+    /// arguments on the next run. This stores the same request-side overrides
+    /// `set_model`/`set_permission` use, then reads the boundary back so the
+    /// caller receives the exact values a subsequent turn will freeze.
+    async fn apply_frozen_settings(
+        &self,
+        session: &SessionKey,
+        target: &FrozenPromptSettings,
+    ) -> Result<FrozenPromptSettings, EngineError> {
+        frozen::validate_session(session)?;
+        self.reject_desktop_write(session)?;
+        frozen::validate_settings(target)?;
+        let effort = target
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+            .map(str::to_string);
+        {
+            let mut state = self.state();
+            let overrides = state.overrides.entry(session.id.clone()).or_default();
+            overrides.model = Some(target.model.clone());
+            overrides.permission_mode = Some(target.permission.clone());
+            overrides.reasoning_effort = effort;
+        }
+        self.read_frozen_settings(session).await
+    }
+
+    /// Submit one durable prompt with the exact frozen settings.
+    ///
+    /// A desktop/GUI session is refused: its owner is Claude Desktop, and a
+    /// second `claude -p` would race that process. `Steer` is refused because
+    /// this path launches a fresh child rather than writing into a live one.
+    async fn prompt_with_frozen_settings(
+        &self,
+        session: &SessionKey,
+        text: &str,
+        attachments: &[agi_protocol::domain::PromptAttachment],
+        mode: PromptMode,
+        operation_id: &str,
+        settings: &FrozenPromptSettings,
+    ) -> Result<PromptEngineTurnReceipt, EngineError> {
+        frozen::validate_session(session)?;
+        frozen::require_queue(mode)?;
+        self.reject_desktop_write(session)?;
+        if operation_id.trim().is_empty() {
+            return Err(frozen::error(
+                "CLAUDE_FROZEN_OPERATION_ID",
+                "a stable operation id cannot be empty",
+            ));
+        }
+        if !attachments.is_empty() {
+            return Err(EngineError::Unsupported {
+                engine: EngineId::Claude,
+                feature: "FROZEN_ATTACHMENTS",
+            });
+        }
+        let Some(engine) = self.me.upgrade() else {
+            return Err(EngineError::upstream("the engine is shutting down"));
+        };
+        engine
+            .run_frozen(session, text, operation_id, settings)
+            .await
+    }
+
+    /// Look up the durable row for one operation under this engine's root.
+    ///
+    /// Claude has no DSH journal, so this is a transcript scan keyed by the
+    /// deterministic client uuid. A missing or partial row is `Unknown`; it is
+    /// never reported as a completed turn.
+    async fn prompt_turn_observation(
+        &self,
+        session: &SessionKey,
+        request_id: &str,
+    ) -> Result<PromptTurnObservation, EngineError> {
+        frozen::validate_session(session)?;
+        let frame_uuid = frozen::frame_uuid(request_id);
+        match self.lookup_frozen(&session.id, &frame_uuid).await {
+            frozen::TranscriptLookup::Observed(observed) => Ok(PromptTurnObservation::Observed {
+                receipt: observed_receipt(request_id, &frame_uuid, &observed),
+            }),
+            frozen::TranscriptLookup::Absent | frozen::TranscriptLookup::Pending => {
+                Ok(PromptTurnObservation::Unknown {
+                    request_id: request_id.to_string(),
+                })
+            }
+        }
+    }
+
+    /// The native assistant `message.id` for this operation, when the engine
+    /// can prove it from a durable transcript row.
+    async fn prompt_engine_turn_receipt(
+        &self,
+        session: &SessionKey,
+        request_id: &str,
+    ) -> Result<Option<PromptEngineTurnReceipt>, EngineError> {
+        frozen::validate_session(session)?;
+        let frame_uuid = frozen::frame_uuid(request_id);
+        match self.lookup_frozen(&session.id, &frame_uuid).await {
+            frozen::TranscriptLookup::Observed(observed) => Ok(Some(engine_receipt(
+                request_id,
+                &frame_uuid,
+                &observed.turn_id,
+                observed.turn_ended,
+            ))),
+            frozen::TranscriptLookup::Absent | frozen::TranscriptLookup::Pending => Ok(None),
+        }
+    }
+
     async fn prompt(&self, session: &SessionKey, text: &str) -> Result<(), EngineError> {
         if session.engine != EngineId::Claude {
             return Err(EngineError::UnknownSession(session.clone()));
@@ -1054,17 +1878,20 @@ impl Engine for ClaudeEngine {
         self.reject_desktop_write(session)?;
         // One process per prompt, so a session that is already running has no
         // room for a second. Saying so is better than a queue nobody can see.
-        if self.state().children.contains_key(&session.id) {
-            return Err(EngineError::Upstream {
-                code: "WRITER_HELD".to_string(),
-                message: "this session is already running a turn".to_string(),
-                details: None,
-            });
-        }
+        // The claim also covers a frozen child that has not reached `children`
+        // yet, which is the window a plain prompt would otherwise race.
+        self.claim_writer(&session.id)?;
         let Some(engine) = self.me.upgrade() else {
+            self.release_writer(&session.id);
             return Err(EngineError::upstream("the engine is shutting down"));
         };
-        engine.run_prompt(session, text).await
+        match engine.run_prompt(session, text).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.release_writer(&session.id);
+                Err(error)
+            }
+        }
     }
 
     async fn compact(&self, session: &SessionKey) -> Result<(), EngineError> {
@@ -1163,12 +1990,32 @@ impl Engine for ClaudeEngine {
         self.reject_desktop_write(session)?;
         // Claude Code has no live model switch on a running turn: the choice is
         // an argument to the next process. Storing it is honest; pretending it
-        // applied now would not be.
-        self.state()
-            .overrides
-            .entry(session.id.clone())
-            .or_default()
-            .model = Some(model.to_string());
+        // applied now would not be. A model-only choice selects the model's
+        // default effort, so a previous explicit effort does not survive it.
+        let mut state = self.state();
+        let overrides = state.overrides.entry(session.id.clone()).or_default();
+        overrides.model = Some(model.to_string());
+        overrides.reasoning_effort = None;
+        Ok(())
+    }
+
+    async fn set_model_with_effort(
+        &self,
+        session: &SessionKey,
+        model: &str,
+        reasoning_effort: Option<&str>,
+    ) -> Result<(), EngineError> {
+        if session.engine != EngineId::Claude {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        self.reject_desktop_write(session)?;
+        let mut state = self.state();
+        let overrides = state.overrides.entry(session.id.clone()).or_default();
+        overrides.model = Some(model.to_string());
+        overrides.reasoning_effort = reasoning_effort
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+            .map(str::to_string);
         Ok(())
     }
 
@@ -1246,6 +2093,51 @@ mod tests {
         let permission = engine.set_permission(&key, "acceptEdits").await;
         assert!(matches!(
             permission,
+            Err(EngineError::Unsupported {
+                engine: EngineId::Claude,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_desktop_session_refuses_the_frozen_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ClaudeEngine::new(dir.path(), "claude");
+        let key = SessionKey::new(EngineId::Claude, "11111111-1111-4111-8111-111111111111");
+        {
+            let mut state = engine.state();
+            let mut session = Session::bare(key.clone(), 0);
+            session.source = Some("claude_desktop".to_string());
+            state.sessions.insert(key.id.clone(), session);
+        }
+        let settings = FrozenPromptSettings {
+            provider: "anthropic".to_string(),
+            model: "claude-opus-4".to_string(),
+            reasoning_effort: None,
+            permission: "default".to_string(),
+            approval_policy: Value::Null,
+        };
+        let prompt = engine
+            .prompt_with_frozen_settings(
+                &key,
+                "hello",
+                &[],
+                PromptMode::Queue,
+                "operation",
+                &settings,
+            )
+            .await;
+        assert!(matches!(
+            prompt,
+            Err(EngineError::Unsupported {
+                engine: EngineId::Claude,
+                ..
+            })
+        ));
+        let read = engine.read_frozen_settings(&key).await;
+        assert!(matches!(
+            read,
             Err(EngineError::Unsupported {
                 engine: EngineId::Claude,
                 ..

@@ -62,6 +62,94 @@ pub struct Answer {
     pub answers: Option<Vec<Value>>,
 }
 
+/// How DSH should deliver a prompt that carries a stable operation ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptMode {
+    Queue,
+    Steer,
+}
+
+impl PromptMode {
+    /// The spelling DSH uses on `session/prompt`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Steer => "steer",
+        }
+    }
+}
+
+/// A prompt accepted by an engine under a caller-owned stable request ID.
+///
+/// `Ok(PromptAcceptance)` means the engine accepted the request. It does not
+/// claim that a turn started, completed, or has a separately queryable turn ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptAcceptance {
+    pub request_id: String,
+}
+
+/// A configured thread snapshot or the settings requested for a new turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenPromptSettings {
+    pub provider: String,
+    pub model: String,
+    /// `None` selects the requested model's declared default at dispatch.
+    pub reasoning_effort: Option<String>,
+    /// The engine's exact named permission profile identifier.
+    pub permission: String,
+    /// The engine's approval policy, in its native representation.
+    pub approval_policy: Value,
+}
+
+/// The call configuration DSH records for the request carrying a prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptTurnConfig {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub permission: Option<String>,
+}
+
+/// A prompt found in the engine's durable journal under its stable request ID.
+///
+/// `request_id` remains the RPC idempotency key. `message_id` and `turn` are
+/// separate engine identities established by journal order. `turn` is absent
+/// when the journal has the message but no unambiguous open-turn boundary.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptTurnReceipt {
+    pub request_id: String,
+    pub message_id: String,
+    pub turn: Option<u32>,
+    pub turn_id: Option<String>,
+    pub config: PromptTurnConfig,
+    pub turn_ended: bool,
+    pub end_reason: Option<String>,
+}
+
+/// A turn identity returned by an engine protocol that has no DSH journal.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptEngineTurnReceipt {
+    pub request_id: String,
+    /// Codex exposes the client-supplied message identifier in this protocol.
+    pub message_id: String,
+    pub turn_id: String,
+    pub turn_ended: bool,
+}
+
+/// A successful journal lookup result.
+///
+/// `Unknown` means the requested correlation was not found in the engine's
+/// authoritative readable window. It must not be interpreted as "not sent".
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PromptTurnObservation {
+    Observed { receipt: PromptTurnReceipt },
+    Unknown { request_id: String },
+}
+
 /// Why an engine call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -225,6 +313,78 @@ pub trait Engine: Send + Sync {
         self.prompt(session, text).await
     }
 
+    /// Send a prompt using a caller-owned stable operation ID.
+    ///
+    /// This is separate from [`Engine::prompt_with`] so an adapter that cannot
+    /// carry a durable request ID refuses explicitly instead of generating a
+    /// fresh one, which would make a safe retry start a second prompt.
+    async fn prompt_with_operation_id(
+        &self,
+        _session: &SessionKey,
+        _text: &str,
+        _attachments: &[agi_protocol::domain::PromptAttachment],
+        _mode: PromptMode,
+        _operation_id: &str,
+    ) -> Result<PromptAcceptance, EngineError> {
+        Err(self.unsupported("STABLE_OPERATION_ID"))
+    }
+
+    /// Read the authoritative settings of a session eligible for an exact prompt.
+    async fn read_frozen_settings(
+        &self,
+        _session: &SessionKey,
+    ) -> Result<FrozenPromptSettings, EngineError> {
+        Err(self.unsupported("FROZEN_PROMPT_SETTINGS"))
+    }
+
+    /// Apply a complete settings selection to an idle native session and
+    /// return its verified configuration. The selection carries the current
+    /// approval policy and may omit effort to select the model's default.
+    async fn apply_frozen_settings(
+        &self,
+        _session: &SessionKey,
+        _settings: &FrozenPromptSettings,
+    ) -> Result<FrozenPromptSettings, EngineError> {
+        Err(self.unsupported("FROZEN_SETTINGS_APPLY"))
+    }
+
+    /// Submit content and settings together to start a new engine turn.
+    /// The returned receipt carries the independent engine-issued turn identity.
+    /// An uncertain submission must be queried by its original operation ID.
+    async fn prompt_with_frozen_settings(
+        &self,
+        _session: &SessionKey,
+        _text: &str,
+        _attachments: &[agi_protocol::domain::PromptAttachment],
+        _mode: PromptMode,
+        _operation_id: &str,
+        _settings: &FrozenPromptSettings,
+    ) -> Result<PromptEngineTurnReceipt, EngineError> {
+        Err(self.unsupported("FROZEN_PROMPT_SETTINGS"))
+    }
+
+    /// Look for the durable message, turn, and effective request configuration
+    /// associated with a previously accepted stable request ID.
+    async fn prompt_turn_observation(
+        &self,
+        _session: &SessionKey,
+        _request_id: &str,
+    ) -> Result<PromptTurnObservation, EngineError> {
+        Err(self.unsupported("PROMPT_TURN_RECEIPT"))
+    }
+
+    /// Return a protocol-issued turn ID that is separate from the request ID.
+    ///
+    /// DSH's numeric journal turn uses [`Engine::prompt_turn_observation`].
+    /// Adapters whose protocol returns an opaque turn ID use this lookup.
+    async fn prompt_engine_turn_receipt(
+        &self,
+        _session: &SessionKey,
+        _request_id: &str,
+    ) -> Result<Option<PromptEngineTurnReceipt>, EngineError> {
+        Err(self.unsupported("PROMPT_ENGINE_TURN_RECEIPT"))
+    }
+
     /// Rewrite a draft with a single model call.
     ///
     /// This is a one-shot completion, not a turn: it must not start one, must
@@ -341,6 +501,19 @@ pub trait Engine: Send + Sync {
     /// Start a new session in a directory.
     async fn create(&self, _cwd: Option<&str>) -> Result<SessionKey, EngineError> {
         Err(self.unsupported("create"))
+    }
+
+    /// Start a new session under a caller-owned stable identity.
+    ///
+    /// An adapter must either return a session with exactly `session_id` or
+    /// fail. Retrying the same identity may resume that session, but it must
+    /// never accept a replacement minted by the engine.
+    async fn create_with_session_id(
+        &self,
+        _cwd: Option<&str>,
+        _session_id: &str,
+    ) -> Result<SessionKey, EngineError> {
+        Err(self.unsupported("create_with_session_id"))
     }
 
     /// Give a session a name.

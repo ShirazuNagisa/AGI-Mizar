@@ -12,6 +12,7 @@
 
 mod cdp;
 pub mod engine;
+mod frozen;
 mod gui_ipc;
 mod gui_state;
 pub mod projection;

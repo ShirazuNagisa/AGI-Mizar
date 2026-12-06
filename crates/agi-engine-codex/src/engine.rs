@@ -18,12 +18,15 @@
 //! supervisor spawns another. The UI sees a status change, not a stack of failed
 //! calls.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use agi_engine::{Answer, Engine, EngineError, EngineEvent};
+use agi_engine::{
+    Answer, Engine, EngineError, EngineEvent, FrozenPromptSettings, PromptAcceptance,
+    PromptEngineTurnReceipt, PromptMode,
+};
 use agi_protocol::domain::{
     ActivityEntry, ActivityKind, DeliveredFile, Interaction, InteractionKind, ModelInfo,
     PermissionPreset, Question, Record, RecordKind, Session, SessionKey, Workspace,
@@ -33,15 +36,18 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
-use crate::gui_state;
 use crate::projection;
 use crate::rpc::{AppServer, AppServerConfig, RpcEvent};
+use crate::{frozen, gui_state};
 
 /// How many thread rows one list request asks for.
 const THREAD_PAGE: u64 = 100;
 
 /// How many turns one history read asks for.
 const TURN_PAGE: u64 = 100;
+
+/// How many stable operation receipts remain queryable in this process.
+const OPERATION_TURN_CACHE: usize = 256;
 
 /// How many models one list request asks for.
 const MODEL_PAGE: u64 = 100;
@@ -98,6 +104,10 @@ struct State {
     sessions: HashMap<String, Session>,
     /// What the app-server said about itself at handshake.
     version: Option<String>,
+    connection_epoch: u64,
+    // thread/resume cannot return settings until the first rollout exists.
+    initial_cli_settings: HashMap<String, FrozenPromptSettings>,
+    uncertain_cli_mutations: HashSet<String>,
 }
 
 impl State {
@@ -107,7 +117,25 @@ impl State {
             detail: Some("starting codex app-server".to_string()),
             sessions: HashMap::new(),
             version: None,
+            connection_epoch: 0,
+            initial_cli_settings: HashMap::new(),
+            uncertain_cli_mutations: HashSet::new(),
         }
+    }
+}
+
+#[derive(Default)]
+struct CliTurns {
+    running: HashMap<String, String>,
+    // A turn may finish before the caller records its turn/start reply.
+    completed: VecDeque<(String, String)>,
+}
+
+impl CliTurns {
+    fn completed(&self, thread: &str, turn: &str) -> bool {
+        self.completed
+            .iter()
+            .any(|(id, ended)| id == thread && ended == turn)
     }
 }
 
@@ -133,7 +161,13 @@ pub struct CodexEngine {
     /// `turn/steer` is turn-scoped: the app-server requires `expectedTurnId`.
     /// Keeping the id from `turn/start` avoids a second round trip and, more
     /// importantly, makes "steer" answer a real current turn rather than guess.
-    cli_turns: Mutex<HashMap<String, String>>,
+    cli_turns: Mutex<CliTurns>,
+    /// The owned stdio connection's only direct turn writers share this gate.
+    /// Native turn/start can steer an active turn, so keep it held from the
+    /// exact prompt's readiness checks until submission has been acknowledged.
+    cli_mutation_gate: tokio::sync::Mutex<()>,
+    /// Stable operation to app-server turn receipts for this process.
+    operation_turns: Mutex<VecDeque<(String, PromptEngineTurnReceipt)>>,
     /// Watchers already polling the GUI snapshot for a thread.
     gui_watches: Mutex<HashSet<String>>,
     /// Pending GUI approvals, keyed by the interaction id shown to clients.
@@ -158,7 +192,9 @@ impl CodexEngine {
             usage_cache: Mutex::new(agi_engine::usage::ScanCache::new()),
             deliverables: Mutex::new(HashMap::new()),
             gui_turns: Mutex::new(HashMap::new()),
-            cli_turns: Mutex::new(HashMap::new()),
+            cli_turns: Mutex::new(CliTurns::default()),
+            cli_mutation_gate: tokio::sync::Mutex::new(()),
+            operation_turns: Mutex::new(VecDeque::new()),
             gui_watches: Mutex::new(HashSet::new()),
             gui_approvals: Mutex::new(HashMap::new()),
             gui_records: Mutex::new(HashMap::new()),
@@ -176,6 +212,74 @@ impl CodexEngine {
         self.approvals
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn remember_operation_turn(
+        &self,
+        session: &SessionKey,
+        mut receipt: PromptEngineTurnReceipt,
+    ) -> PromptEngineTurnReceipt {
+        let key = format!("{}\0{}", session.id, receipt.request_id);
+        let mut turns = self
+            .operation_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        receipt.turn_ended |= self.cli_turns().completed(&session.id, &receipt.turn_id);
+        turns.retain(|(existing, _)| existing != &key);
+        turns.push_back((key, receipt.clone()));
+        if turns.len() > OPERATION_TURN_CACHE {
+            turns.pop_front();
+        }
+        receipt
+    }
+
+    fn operation_turn(
+        &self,
+        session: &SessionKey,
+        request_id: &str,
+    ) -> Option<PromptEngineTurnReceipt> {
+        let key = format!("{}\0{request_id}", session.id);
+        self.operation_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|(existing, _)| existing == &key)
+            .map(|(_, receipt)| receipt.clone())
+    }
+
+    fn finish_operation_turn(&self, thread_id: &str, turn_id: &str) {
+        {
+            let mut turns = self.cli_turns();
+            if turns
+                .running
+                .get(thread_id)
+                .is_some_and(|running| running == turn_id)
+            {
+                turns.running.remove(thread_id);
+            }
+            turns
+                .completed
+                .push_back((thread_id.to_owned(), turn_id.to_owned()));
+            if turns.completed.len() > OPERATION_TURN_CACHE {
+                turns.completed.pop_front();
+            }
+        }
+        for (key, receipt) in self
+            .operation_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter_mut()
+        {
+            if key
+                .split_once('\0')
+                .is_some_and(|(thread, _)| thread == thread_id)
+                && receipt.turn_id == turn_id
+            {
+                receipt.turn_ended = true;
+                break;
+            }
+        }
+        tracing::debug!("codex: turn {turn_id} completed on {thread_id}");
     }
 
     fn emit(&self, event: EngineEvent) {
@@ -293,7 +397,11 @@ impl CodexEngine {
             // A new server has a different set of loaded threads, so every cached
             // row is stale.
             state.sessions.clear();
+            state.connection_epoch += 1;
+            state.initial_cli_settings.clear();
+            state.uncertain_cli_mutations.clear();
         }
+        self.cli_turns().running.clear();
         for id in approvals {
             self.emit(EngineEvent::InteractionResolved { id });
         }
@@ -316,6 +424,14 @@ impl CodexEngine {
             }
             "turn/completed" => {
                 if let Some(id) = thread_id {
+                    let turn_id = params
+                        .get("turn")
+                        .and_then(|turn| turn.get("id"))
+                        .or_else(|| params.get("turnId"))
+                        .and_then(Value::as_str);
+                    if let Some(turn_id) = turn_id {
+                        self.finish_operation_turn(id, turn_id);
+                    }
                     self.set_running(id, false);
                 }
             }
@@ -680,6 +796,265 @@ impl CodexEngine {
             == Some("codex_desktop")
     }
 
+    fn cli_turns(&self) -> MutexGuard<'_, CliTurns> {
+        self.cli_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn call_cli_mutation(
+        &self,
+        session: &SessionKey,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, crate::rpc::RpcError> {
+        use crate::rpc::RpcError;
+
+        let (epoch, first_mutation) = {
+            let mut state = self.state();
+            state.initial_cli_settings.remove(&session.id);
+            let first_mutation = state.uncertain_cli_mutations.insert(session.id.clone());
+            (state.connection_epoch, first_mutation)
+        };
+
+        // A cancelled future or lost reply leaves this thread uncertain until
+        // the child exits. A later idle read alone cannot rule out a delayed
+        // submission on this connection.
+        let client_id = params["clientUserMessageId"].as_str().map(str::to_owned);
+        let result = self.server.call(method, params).await;
+        let resolved = match &result {
+            Ok(response) if method == "turn/start" => response["turn"]["id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && Some(id) != client_id.as_deref()),
+            Ok(_) | Err(RpcError::Upstream { .. }) => true,
+            Err(_) => false,
+        };
+        if first_mutation && resolved {
+            let mut state = self.state();
+            if state.connection_epoch == epoch {
+                state.uncertain_cli_mutations.remove(&session.id);
+            }
+        }
+        result
+    }
+
+    async fn frozen_thread(&self, session: &SessionKey) -> Result<Value, EngineError> {
+        let result = self
+            .server
+            .call(
+                "thread/read",
+                json!({ "threadId": session.raw(), "includeTurns": false }),
+            )
+            .await
+            .map_err(engine_error)?;
+        let thread = result.get("thread").cloned().unwrap_or(Value::Null);
+        frozen::require_cli_thread(&thread, session)?;
+        Ok(thread)
+    }
+
+    async fn frozen_cli_settings(
+        &self,
+        session: &SessionKey,
+    ) -> Result<(FrozenPromptSettings, Value), EngineError> {
+        if session.engine != EngineId::Codex {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        if self.is_desktop_session(session) {
+            return Err(self.unsupported("FROZEN_NON_CLI_PROMPT"));
+        }
+        if self.state().uncertain_cli_mutations.contains(&session.id) {
+            return Err(frozen::error(
+                "CODEX_THREAD_NOT_READY",
+                "an earlier mutation on this Codex connection has an unknown outcome",
+            ));
+        }
+
+        if self.cli_turns().running.contains_key(&session.id) {
+            return Err(frozen::error(
+                "CODEX_THREAD_BUSY",
+                "an acknowledged Codex turn has not ended",
+            ));
+        }
+        let thread = self.frozen_thread(session).await?;
+        if thread["status"]["type"].as_str() != Some("notLoaded") {
+            frozen::require_idle(&thread)?;
+        }
+        let initial = self.state().initial_cli_settings.get(&session.id).cloned();
+        if initial.is_none() {
+            frozen::require_no_automatic_turn(&self.server, session).await?;
+        }
+        let settings = if let Some(initial) = initial {
+            Some(initial)
+        } else {
+            let resumed = self
+                .server
+                .call(
+                    "thread/resume",
+                    json!({ "threadId": session.raw(), "excludeTurns": true }),
+                )
+                .await
+                .map_err(engine_error)?;
+            frozen::require_cli_thread(&resumed["thread"], session)?;
+            frozen::require_idle(&resumed["thread"])?;
+            frozen::settings_from_response(&resumed)
+        };
+        let settings = settings.ok_or_else(|| {
+            frozen::error(
+            "CODEX_FROZEN_SETTINGS_UNAVAILABLE",
+            "the app-server did not confirm the model, effort, approval policy and named profile",
+        )
+        })?;
+        let thread = self.frozen_thread(session).await?;
+        frozen::require_idle(&thread)?;
+        frozen::require_settings_match(&thread, &settings)?;
+        Ok((settings, thread))
+    }
+
+    async fn resolve_configured_effort(
+        &self,
+        mut settings: FrozenPromptSettings,
+    ) -> Result<FrozenPromptSettings, EngineError> {
+        if settings.reasoning_effort.is_none() {
+            settings.reasoning_effort =
+                Some(frozen::resolve_effort(&self.server, &settings).await?);
+        }
+        Ok(settings)
+    }
+
+    async fn validate_frozen_target(
+        &self,
+        session: &SessionKey,
+        live: &FrozenPromptSettings,
+        thread: &Value,
+        target: &FrozenPromptSettings,
+    ) -> Result<String, EngineError> {
+        if live.provider != target.provider || live.approval_policy != target.approval_policy {
+            return Err(frozen::error(
+                "CODEX_FROZEN_SETTINGS_CHANGED",
+                "the Codex thread's provider or approval policy differs from the frozen settings",
+            ));
+        }
+        let cwd = thread["cwd"]
+            .as_str()
+            .filter(|cwd| !cwd.is_empty())
+            .ok_or_else(|| {
+                frozen::error(
+                    "CODEX_FROZEN_SETTINGS_UNAVAILABLE",
+                    "the app-server did not confirm the thread's working directory",
+                )
+            })?;
+        frozen::require_profile(&self.server, cwd, &target.permission).await?;
+        let effort = frozen::resolve_effort(&self.server, target).await?;
+        let current = self.frozen_thread(session).await?;
+        frozen::require_idle(&current)?;
+        if ["modelProvider", "cwd", "model", "reasoningEffort"]
+            .iter()
+            .any(|field| current[*field] != thread[*field])
+        {
+            return Err(frozen::error(
+                "CODEX_FROZEN_SETTINGS_CHANGED",
+                "the Codex thread settings changed during preflight",
+            ));
+        }
+        Ok(effort)
+    }
+
+    /// The caller holds the CLI mutation gate across preflight, write and readback.
+    async fn apply_cli_settings(
+        &self,
+        session: &SessionKey,
+        live: &FrozenPromptSettings,
+        thread: &Value,
+        mut target: FrozenPromptSettings,
+    ) -> Result<FrozenPromptSettings, EngineError> {
+        target.reasoning_effort = Some(
+            self.validate_frozen_target(session, live, thread, &target)
+                .await?,
+        );
+        if *live == target {
+            return Ok(target);
+        }
+
+        let has_initial_settings = self.state().initial_cli_settings.contains_key(&session.id);
+        // The first settings change does not materialize a rollout. Subscribe
+        // before writing so its native snapshot can prove the profile and policy.
+        let events = has_initial_settings.then(|| self.server.events().subscribe());
+        self.call_cli_mutation(
+            session,
+            "thread/settings/update",
+            json!({
+                "threadId": session.raw(),
+                "model": target.model,
+                "effort": target.reasoning_effort,
+                "permissions": target.permission,
+            }),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::rpc::RpcError::Upstream {
+                code: -32600 | -32602,
+                ..
+            } => engine_error(error),
+            _ => frozen::error(
+                "CODEX_SETTINGS_OUTCOME_UNKNOWN",
+                "the Codex settings write did not return a verifiable result",
+            ),
+        })?;
+
+        let actual = if let Some(events) = events {
+            self.confirm_initial_settings(session, events, &target)
+                .await
+        } else {
+            self.frozen_cli_settings(session)
+                .await
+                .map(|(readback, _)| readback)
+        };
+        match actual {
+            Ok(actual) if actual == target => Ok(actual),
+            _ => Err(frozen::error(
+                "CODEX_SETTINGS_OUTCOME_UNKNOWN",
+                "the acknowledged Codex settings write could not be confirmed by native readback",
+            )),
+        }
+    }
+
+    async fn confirm_initial_settings(
+        &self,
+        session: &SessionKey,
+        mut events: broadcast::Receiver<RpcEvent>,
+        target: &FrozenPromptSettings,
+    ) -> Result<FrozenPromptSettings, EngineError> {
+        let settings = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match events.recv().await {
+                    Ok(RpcEvent::Notification { method, params })
+                        if method == "thread/settings/updated"
+                            && params["threadId"].as_str() == Some(session.raw()) =>
+                    {
+                        if let Some(settings) = frozen::settings_from_notification(&params)
+                            .filter(|settings| settings == target)
+                        {
+                            return Some(settings);
+                        }
+                    }
+                    Ok(RpcEvent::Exited { .. }) | Err(_) => return None,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or(EngineError::Timeout("initial Codex settings readback"))?;
+        let thread = self.frozen_thread(session).await?;
+        frozen::require_idle(&thread)?;
+        frozen::require_settings_match(&thread, &settings)?;
+        self.state()
+            .initial_cli_settings
+            .insert(session.id.clone(), settings.clone());
+        Ok(settings)
+    }
+
     fn gui_error(message: impl Into<String>) -> EngineError {
         EngineError::Upstream {
             code: "CODEX_DESKTOP_CONTROL".to_string(),
@@ -982,15 +1357,14 @@ async fn list_threads(server: &AppServer, archived: bool) -> Result<Vec<Session>
 
 /// Remember the turn id a CLI `turn/start` produced.
 fn remember_cli_turn(engine: &CodexEngine, session: &SessionKey, turn: &str) {
-    engine
-        .cli_turns
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(session.id.clone(), turn.to_string());
+    let mut turns = engine.cli_turns();
+    if !turns.completed(&session.id, turn) {
+        turns.running.insert(session.id.clone(), turn.to_owned());
+    }
 }
 
 /// Translate a transport failure into an engine failure.
-fn engine_error(error: crate::rpc::RpcError) -> EngineError {
+pub(super) fn engine_error(error: crate::rpc::RpcError) -> EngineError {
     use crate::rpc::RpcError;
     match error {
         RpcError::NotRunning => EngineError::NotConnected {
@@ -1400,6 +1774,11 @@ impl Engine for CodexEngine {
             .and_then(|thread| thread.get("id"))
             .and_then(Value::as_str)
             .ok_or_else(|| EngineError::upstream("thread/start answered without a thread"))?;
+        if let Some(settings) = frozen::settings_from_response(&value) {
+            self.state()
+                .initial_cli_settings
+                .insert(id.to_owned(), settings);
+        }
         // Insert the thread the server just returned, without waiting for
         // `thread/list`: that list is only eventually consistent, and a phone
         // creates a thread and prompts it immediately. Without the cache entry
@@ -1438,10 +1817,14 @@ impl Engine for CodexEngine {
         // Codex owns compaction as an app-server thread operation. It installs
         // a compaction item and drives the context rewrite itself; there is no
         // prompt to send and no transcript file this process may rewrite.
-        self.server
-            .call("thread/compact/start", json!({ "threadId": session.raw() }))
-            .await
-            .map_err(engine_error)?;
+        let _gate = self.cli_mutation_gate.lock().await;
+        self.call_cli_mutation(
+            session,
+            "thread/compact/start",
+            json!({ "threadId": session.raw() }),
+        )
+        .await
+        .map_err(engine_error)?;
         Ok(())
     }
 
@@ -1538,6 +1921,7 @@ impl Engine for CodexEngine {
             return Ok(());
         }
 
+        let _gate = self.cli_mutation_gate.lock().await;
         // A thread has to be loaded before it can take a turn, and resuming first
         // is what turns "another window owns this" into a clear error instead of
         // an opaque refusal from `turn/start`.
@@ -1565,8 +1949,8 @@ impl Engine for CodexEngine {
         }
 
         let started = self
-            .server
-            .call(
+            .call_cli_mutation(
+                session,
                 "turn/start",
                 json!({
                     "threadId": session.raw(),
@@ -1621,6 +2005,7 @@ impl Engine for CodexEngine {
             return Ok(());
         }
 
+        let _gate = self.cli_mutation_gate.lock().await;
         // The CLI app-server path is the same as prompt, with extra input parts.
         match self
             .server
@@ -1649,8 +2034,8 @@ impl Engine for CodexEngine {
         })];
         input.extend(values);
         let started = self
-            .server
-            .call(
+            .call_cli_mutation(
+                session,
                 "turn/start",
                 json!({
                     "threadId": session.raw(),
@@ -1670,6 +2055,201 @@ impl Engine for CodexEngine {
         Ok(())
     }
 
+    async fn prompt_with_operation_id(
+        &self,
+        session: &SessionKey,
+        text: &str,
+        attachments: &[agi_protocol::domain::PromptAttachment],
+        mode: PromptMode,
+        operation_id: &str,
+    ) -> Result<PromptAcceptance, EngineError> {
+        if session.engine != EngineId::Codex {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        if operation_id.trim().is_empty() {
+            return Err(EngineError::upstream(
+                "a stable operation id cannot be empty",
+            ));
+        }
+        if mode != PromptMode::Queue {
+            return Err(EngineError::Unsupported {
+                engine: EngineId::Codex,
+                feature: "STABLE_STEER_OPERATION_ID",
+            });
+        }
+        if self.is_desktop_session(session) {
+            return Err(EngineError::Unsupported {
+                engine: EngineId::Codex,
+                feature: "STABLE_DESKTOP_OPERATION_ID",
+            });
+        }
+
+        let _gate = self.cli_mutation_gate.lock().await;
+        match self
+            .server
+            .call(
+                "thread/resume",
+                json!({ "threadId": session.raw(), "excludeTurns": true }),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(crate::rpc::RpcError::Upstream { message, .. })
+                if error_is_writer_held(&message) =>
+            {
+                return Err(EngineError::Upstream {
+                    code: "WRITER_HELD".to_string(),
+                    message,
+                    details: None,
+                });
+            }
+            Err(_) => {}
+        }
+
+        let mut input = vec![json!({
+            "type": "text",
+            "text": text,
+            "text_elements": [],
+        })];
+        input.extend(attachment_values(attachments));
+        let started = self
+            .call_cli_mutation(
+                session,
+                "turn/start",
+                json!({
+                    "threadId": session.raw(),
+                    "input": input,
+                    "clientUserMessageId": operation_id,
+                }),
+            )
+            .await
+            .map_err(engine_error)?;
+        let turn_id = started
+            .get("turn")
+            .and_then(|turn| turn.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(turn_id) = turn_id.as_deref() {
+            remember_cli_turn(self, session, turn_id);
+        }
+        if let Some(turn_id) = turn_id {
+            self.remember_operation_turn(
+                session,
+                PromptEngineTurnReceipt {
+                    request_id: operation_id.to_string(),
+                    message_id: operation_id.to_string(),
+                    turn_id,
+                    turn_ended: false,
+                },
+            );
+        }
+        Ok(PromptAcceptance {
+            request_id: operation_id.to_string(),
+        })
+    }
+
+    async fn read_frozen_settings(
+        &self,
+        session: &SessionKey,
+    ) -> Result<FrozenPromptSettings, EngineError> {
+        let _gate = self.cli_mutation_gate.lock().await;
+        let (settings, _) = self.frozen_cli_settings(session).await?;
+        self.resolve_configured_effort(settings).await
+    }
+
+    async fn apply_frozen_settings(
+        &self,
+        session: &SessionKey,
+        target: &FrozenPromptSettings,
+    ) -> Result<FrozenPromptSettings, EngineError> {
+        let _gate = self.cli_mutation_gate.lock().await;
+        let (live, thread) = self.frozen_cli_settings(session).await?;
+        self.apply_cli_settings(session, &live, &thread, target.clone())
+            .await
+    }
+
+    async fn prompt_with_frozen_settings(
+        &self,
+        session: &SessionKey,
+        text: &str,
+        attachments: &[agi_protocol::domain::PromptAttachment],
+        mode: PromptMode,
+        operation_id: &str,
+        settings: &FrozenPromptSettings,
+    ) -> Result<PromptEngineTurnReceipt, EngineError> {
+        if mode != PromptMode::Queue {
+            return Err(self.unsupported("FROZEN_STEER_PROMPT"));
+        }
+        if operation_id.trim().is_empty() {
+            return Err(EngineError::upstream(
+                "a stable operation id cannot be empty",
+            ));
+        }
+        let mut input = vec![json!({ "type": "text", "text": text, "text_elements": [] })];
+        let values = attachment_values(attachments);
+        if values.len() != attachments.len() {
+            return Err(EngineError::upstream("Codex attachments need a local path"));
+        }
+        input.extend(values);
+
+        let _gate = self.cli_mutation_gate.lock().await;
+        let (live, thread) = self.frozen_cli_settings(session).await?;
+        let effort = self
+            .validate_frozen_target(session, &live, &thread, settings)
+            .await?;
+
+        let started = self
+            .call_cli_mutation(
+                session,
+                "turn/start",
+                json!({
+                    "threadId": session.raw(),
+                    "input": input,
+                    "clientUserMessageId": operation_id,
+                    "model": settings.model,
+                    "effort": effort,
+                    "permissions": settings.permission,
+                    "approvalPolicy": settings.approval_policy,
+                }),
+            )
+            .await
+            .map_err(engine_error)?;
+        let turn_id = started["turn"]["id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && *id != operation_id)
+            .ok_or_else(|| {
+                frozen::error(
+                    "CODEX_TURN_RECEIPT_UNAVAILABLE",
+                    "the app-server did not return a distinct native turn ID",
+                )
+            })?;
+        let turn_ended = matches!(
+            started["turn"]["status"].as_str(),
+            Some("completed" | "interrupted" | "failed")
+        );
+        if !turn_ended {
+            remember_cli_turn(self, session, turn_id);
+        }
+        let receipt = PromptEngineTurnReceipt {
+            request_id: operation_id.to_owned(),
+            message_id: operation_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            turn_ended,
+        };
+        Ok(self.remember_operation_turn(session, receipt))
+    }
+
+    async fn prompt_engine_turn_receipt(
+        &self,
+        session: &SessionKey,
+        request_id: &str,
+    ) -> Result<Option<PromptEngineTurnReceipt>, EngineError> {
+        if session.engine != EngineId::Codex {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        Ok(self.operation_turn(session, request_id))
+    }
+
     async fn steer(&self, session: &SessionKey, text: &str) -> Result<(), EngineError> {
         if session.engine != EngineId::Codex {
             return Err(EngineError::UnknownSession(session.clone()));
@@ -1685,25 +2265,25 @@ impl Engine for CodexEngine {
                 .map_err(Self::gui_error)?;
             return Ok(());
         }
+        let _gate = self.cli_mutation_gate.lock().await;
         let expected = self
-            .cli_turns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cli_turns()
+            .running
             .get(&session.id)
             .cloned()
             .ok_or_else(|| EngineError::upstream("no running Codex CLI turn to steer"))?;
-        self.server
-            .call(
-                "turn/steer",
-                json!({
-                    "threadId": session.raw(),
-                    "expectedTurnId": expected,
-                    "input": [{ "type": "text", "text": text, "text_elements": [] }],
-                    "clientUserMessageId": format!("agi-steer-{}", now_ms()),
-                }),
-            )
-            .await
-            .map_err(engine_error)?;
+        self.call_cli_mutation(
+            session,
+            "turn/steer",
+            json!({
+                "threadId": session.raw(),
+                "expectedTurnId": expected,
+                "input": [{ "type": "text", "text": text, "text_elements": [] }],
+                "clientUserMessageId": format!("agi-steer-{}", now_ms()),
+            }),
+        )
+        .await
+        .map_err(engine_error)?;
         Ok(())
     }
 
@@ -1922,13 +2502,41 @@ impl Engine for CodexEngine {
                 .map_err(Self::gui_error)?;
             return Ok(());
         }
-        self.server
-            .call(
-                "thread/settings/update",
-                json!({ "threadId": session.raw(), "model": model }),
-            )
-            .await
-            .map_err(engine_error)?;
+        let _gate = self.cli_mutation_gate.lock().await;
+        self.call_cli_mutation(
+            session,
+            "thread/settings/update",
+            json!({ "threadId": session.raw(), "model": model }),
+        )
+        .await
+        .map_err(engine_error)?;
+        Ok(())
+    }
+
+    async fn set_model_with_effort(
+        &self,
+        session: &SessionKey,
+        model: &str,
+        reasoning_effort: Option<&str>,
+    ) -> Result<(), EngineError> {
+        if session.engine != EngineId::Codex {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        if self.is_desktop_session(session) {
+            return match reasoning_effort {
+                None => self.set_model(session, model).await,
+                Some(_) => Err(self.unsupported("CODEX_DESKTOP_REASONING_EFFORT")),
+            };
+        }
+        let _gate = self.cli_mutation_gate.lock().await;
+        let (live, thread) = self.frozen_cli_settings(session).await?;
+        let target = FrozenPromptSettings {
+            model: model.to_owned(),
+            reasoning_effort: reasoning_effort.map(str::to_owned),
+            ..live.clone()
+        };
+        self.apply_cli_settings(session, &live, &thread, target)
+            .await?;
         Ok(())
     }
 
@@ -1949,13 +2557,14 @@ impl Engine for CodexEngine {
         } else {
             format!(":{preset}")
         };
-        self.server
-            .call(
-                "thread/settings/update",
-                json!({ "threadId": session.raw(), "permissions": id }),
-            )
-            .await
-            .map_err(engine_error)?;
+        let _gate = self.cli_mutation_gate.lock().await;
+        self.call_cli_mutation(
+            session,
+            "thread/settings/update",
+            json!({ "threadId": session.raw(), "permissions": id }),
+        )
+        .await
+        .map_err(engine_error)?;
         Ok(())
     }
 

@@ -11,16 +11,26 @@
 //! mocked on the transport: the failures this guards against were in the frames,
 //! not in the adapters.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agi_core::Core;
-use agi_engine::{Engine, EngineEvent};
+use agi_engine::{
+    Engine, EngineEvent, FrozenPromptSettings, PromptAcceptance, PromptEngineTurnReceipt,
+    PromptMode, PromptTurnConfig, PromptTurnObservation, PromptTurnReceipt,
+};
 use agi_mizar::{DeviceStore, MizarServer};
+use agi_protocol::api::{ModelUsage, UsageDay};
+use agi_protocol::catalog::{
+    ModelCatalog, ModelOption, PermissionCatalog, PermissionOption, ProviderGroup, ReasoningEffort,
+};
 use agi_protocol::domain::{
     ContextPressure, Interaction, Record, RecordKind, Session, SessionKey, Workspace,
 };
 use agi_protocol::engine::{Capabilities, EngineId};
+use agi_protocol::settings::SessionSettingsConfiguration;
+use agi_protocol::usage::{ModelPair, ModelSelection, SessionUsage};
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -46,6 +56,25 @@ struct Fake {
     /// an incremental sync costing one record and costing a whole page.
     records: Vec<Record>,
     events: broadcast::Sender<EngineEvent>,
+    create_calls: AtomicUsize,
+    /// Every `create_with_session_id` entry, including adapters that refuse it.
+    create_with_session_id_calls: AtomicUsize,
+    /// Makes a planned create answer with a different engine identity.
+    create_identity_mismatch: std::sync::atomic::AtomicBool,
+    prompt_calls: AtomicUsize,
+    model_set_calls: AtomicUsize,
+    permission_set_calls: AtomicUsize,
+    settings: Mutex<SessionSettingsConfiguration>,
+    prompt_receipt: Mutex<Option<PromptTurnReceipt>>,
+    engine_prompt_receipt: Mutex<Option<PromptEngineTurnReceipt>>,
+    frozen_prompt: Mutex<Option<FrozenPromptSettings>>,
+    frozen_settings_unknown: std::sync::atomic::AtomicBool,
+    /// Makes the CLI frozen boundary refuse this session, the way a Claude
+    /// Desktop transcript or a missing session model does.
+    frozen_unavailable: std::sync::atomic::AtomicBool,
+    /// Makes one frozen submission return a Claude ambiguous-outcome code after
+    /// recording that the prompt was attempted.
+    frozen_prompt_ambiguous: std::sync::atomic::AtomicBool,
 }
 
 impl Fake {
@@ -88,6 +117,26 @@ impl Fake {
             sessions: vec![session],
             records,
             events,
+            create_calls: AtomicUsize::new(0),
+            create_with_session_id_calls: AtomicUsize::new(0),
+            create_identity_mismatch: std::sync::atomic::AtomicBool::new(false),
+            prompt_calls: AtomicUsize::new(0),
+            model_set_calls: AtomicUsize::new(0),
+            permission_set_calls: AtomicUsize::new(0),
+            settings: Mutex::new(SessionSettingsConfiguration {
+                model: Some(ModelSelection {
+                    provider: format!("{id_text}-provider"),
+                    model: format!("{id_text}-model"),
+                    reasoning_effort: Some("medium".to_string()),
+                }),
+                permission_preset: Some(format!("{id_text}-permission")),
+            }),
+            prompt_receipt: Mutex::new(None),
+            engine_prompt_receipt: Mutex::new(None),
+            frozen_prompt: Mutex::new(None),
+            frozen_settings_unknown: std::sync::atomic::AtomicBool::new(false),
+            frozen_unavailable: std::sync::atomic::AtomicBool::new(false),
+            frozen_prompt_ambiguous: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -115,6 +164,12 @@ impl Fake {
                 },
             })
             .ok();
+    }
+
+    fn set_running(&self, running: bool) {
+        let mut session = self.sessions[0].clone();
+        session.running = running;
+        self.events.send(EngineEvent::SessionUpdated(session)).ok();
     }
 }
 
@@ -146,7 +201,29 @@ impl Engine for Fake {
     }
 
     async fn create(&self, _cwd: Option<&str>) -> Result<SessionKey, agi_engine::EngineError> {
+        self.create_calls.fetch_add(1, Ordering::SeqCst);
         Ok(SessionKey::new(self.id, "peer-created"))
+    }
+
+    async fn create_with_session_id(
+        &self,
+        _cwd: Option<&str>,
+        session_id: &str,
+    ) -> Result<SessionKey, agi_engine::EngineError> {
+        self.create_with_session_id_calls
+            .fetch_add(1, Ordering::SeqCst);
+        // Only DSH implements the caller-owned identity; the other two keep
+        // the trait's explicit unsupported answer, never a minted fallback.
+        if self.id != EngineId::Dsh {
+            return Err(agi_engine::EngineError::Unsupported {
+                engine: self.id,
+                feature: "create_with_session_id",
+            });
+        }
+        if self.create_identity_mismatch.load(Ordering::SeqCst) {
+            return Ok(SessionKey::new(self.id, "replacement-session"));
+        }
+        Ok(SessionKey::new(self.id, session_id))
     }
 
     async fn records(
@@ -188,21 +265,319 @@ impl Engine for Fake {
     async fn set_model(
         &self,
         _session: &SessionKey,
-        _model: &str,
+        model: &str,
     ) -> Result<(), agi_engine::EngineError> {
+        let (provider, model) = model.split_once('/').unwrap_or((self.id.as_str(), model));
+        self.settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .model = Some(ModelSelection {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            reasoning_effort: None,
+        });
+        Ok(())
+    }
+
+    async fn set_model_with_effort(
+        &self,
+        _session: &SessionKey,
+        model: &str,
+        reasoning_effort: Option<&str>,
+    ) -> Result<(), agi_engine::EngineError> {
+        self.model_set_calls.fetch_add(1, Ordering::SeqCst);
+        let (provider, model) = model.split_once('/').unwrap_or((self.id.as_str(), model));
+        self.settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .model = Some(ModelSelection {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            reasoning_effort: reasoning_effort.map(str::to_string),
+        });
         Ok(())
     }
 
     async fn set_permission(
         &self,
         _session: &SessionKey,
-        _preset: &str,
+        preset: &str,
     ) -> Result<(), agi_engine::EngineError> {
+        self.permission_set_calls.fetch_add(1, Ordering::SeqCst);
+        self.settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .permission_preset = Some(preset.to_string());
         Ok(())
     }
 
     async fn workspaces(&self) -> Result<Vec<Workspace>, agi_engine::EngineError> {
         Ok(vec![self.workspace.clone()])
+    }
+
+    async fn usage_history(&self) -> Result<Vec<UsageDay>, agi_engine::EngineError> {
+        Ok(vec![UsageDay {
+            date: "2026-12-04".to_string(),
+            messages: 1,
+            models: vec![ModelUsage {
+                model: format!("{}-usage", self.id.as_str()),
+                messages: 1,
+                ..ModelUsage::default()
+            }],
+            ..UsageDay::default()
+        }])
+    }
+
+    async fn model_catalog(&self) -> Result<ModelCatalog, agi_engine::EngineError> {
+        let model = format!("{}-model", self.id.as_str());
+        Ok(ModelCatalog {
+            default: Some(ModelSelection {
+                provider: format!("{}-provider", self.id.as_str()),
+                model: model.clone(),
+                reasoning_effort: None,
+            }),
+            providers: vec![ProviderGroup {
+                id: format!("{}-provider", self.id.as_str()),
+                name: format!("{}-provider", self.id.as_str()),
+                models: vec![ModelOption {
+                    id: model.clone(),
+                    name: model,
+                    description: None,
+                    efforts: ["medium", "high"]
+                        .into_iter()
+                        .map(|effort| ReasoningEffort {
+                            id: effort.to_string(),
+                            name: effort.to_string(),
+                            description: None,
+                        })
+                        .collect(),
+                    default_effort: Some("medium".to_string()),
+                }],
+            }],
+            failures: Vec::new(),
+        })
+    }
+
+    async fn permission_catalog(&self) -> Result<PermissionCatalog, agi_engine::EngineError> {
+        let option = PermissionOption {
+            value: format!("{}-permission", self.id.as_str()),
+            name: format!("{}-permission", self.id.as_str()),
+            description: None,
+        };
+        let read_only = PermissionOption {
+            value: "read-only".to_string(),
+            name: "Read only".to_string(),
+            description: None,
+        };
+        Ok(PermissionCatalog {
+            options: vec![option.clone(), read_only.clone()],
+            defaults: vec![option, read_only],
+            default_preset: format!("{}-permission", self.id.as_str()),
+        })
+    }
+
+    async fn usage(&self, _session: &SessionKey) -> Result<SessionUsage, agi_engine::EngineError> {
+        let settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Ok(SessionUsage {
+            model: settings.model.map(|model| ModelPair {
+                last_used: Some(model.clone()),
+                next: Some(model),
+            }),
+            permission_preset: settings.permission_preset,
+            ..SessionUsage::default()
+        })
+    }
+
+    async fn prompt_with_operation_id(
+        &self,
+        _session: &SessionKey,
+        _text: &str,
+        _attachments: &[agi_protocol::domain::PromptAttachment],
+        _mode: PromptMode,
+        operation_id: &str,
+    ) -> Result<PromptAcceptance, agi_engine::EngineError> {
+        self.prompt_calls.fetch_add(1, Ordering::SeqCst);
+        let settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let receipt = PromptTurnReceipt {
+            request_id: operation_id.to_string(),
+            message_id: format!("message-{operation_id}"),
+            turn: Some(1),
+            turn_id: Some("turn-1".to_string()),
+            config: PromptTurnConfig {
+                provider: settings.model.as_ref().map(|model| model.provider.clone()),
+                model: settings.model.as_ref().map(|model| model.model.clone()),
+                reasoning_effort: settings
+                    .model
+                    .as_ref()
+                    .and_then(|model| model.reasoning_effort.clone()),
+                permission: settings.permission_preset,
+            },
+            turn_ended: false,
+            end_reason: None,
+        };
+        *self
+            .prompt_receipt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(receipt);
+        Ok(PromptAcceptance {
+            request_id: operation_id.to_string(),
+        })
+    }
+
+    async fn prompt_turn_observation(
+        &self,
+        _session: &SessionKey,
+        request_id: &str,
+    ) -> Result<PromptTurnObservation, agi_engine::EngineError> {
+        if self.id != EngineId::Dsh {
+            return Err(agi_engine::EngineError::Unsupported {
+                engine: self.id,
+                feature: "PROMPT_TURN_RECEIPT",
+            });
+        }
+        match self
+            .prompt_receipt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .filter(|receipt| receipt.request_id == request_id)
+        {
+            Some(receipt) => Ok(PromptTurnObservation::Observed { receipt }),
+            None => Ok(PromptTurnObservation::Unknown {
+                request_id: request_id.to_string(),
+            }),
+        }
+    }
+
+    async fn read_frozen_settings(
+        &self,
+        _session: &SessionKey,
+    ) -> Result<FrozenPromptSettings, agi_engine::EngineError> {
+        if !matches!(self.id, EngineId::Codex | EngineId::Claude)
+            || self.frozen_unavailable.load(Ordering::SeqCst)
+        {
+            return Err(agi_engine::EngineError::Unsupported {
+                engine: self.id,
+                feature: "FROZEN_PROMPT_SETTINGS",
+            });
+        }
+        let settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let model = settings
+            .model
+            .ok_or_else(|| agi_engine::EngineError::upstream("fixture has no frozen model"))?;
+        Ok(FrozenPromptSettings {
+            provider: model.provider,
+            model: model.model,
+            reasoning_effort: model.reasoning_effort,
+            permission: settings
+                .permission_preset
+                .unwrap_or_else(|| "codex-permission".to_string()),
+            approval_policy: json!("on-request"),
+        })
+    }
+
+    async fn prompt_with_frozen_settings(
+        &self,
+        _session: &SessionKey,
+        _text: &str,
+        _attachments: &[agi_protocol::domain::PromptAttachment],
+        _mode: PromptMode,
+        operation_id: &str,
+        settings: &FrozenPromptSettings,
+    ) -> Result<PromptEngineTurnReceipt, agi_engine::EngineError> {
+        if !matches!(self.id, EngineId::Codex | EngineId::Claude)
+            || self.frozen_unavailable.load(Ordering::SeqCst)
+        {
+            return Err(agi_engine::EngineError::Unsupported {
+                engine: self.id,
+                feature: "FROZEN_PROMPT_SETTINGS",
+            });
+        }
+        self.prompt_calls.fetch_add(1, Ordering::SeqCst);
+        *self
+            .frozen_prompt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(settings.clone());
+        if self.id == EngineId::Claude && self.frozen_prompt_ambiguous.swap(false, Ordering::SeqCst)
+        {
+            return Err(agi_engine::EngineError::Upstream {
+                code: "CLAUDE_FROZEN_TRANSCRIPT_UNCONFIRMED".to_string(),
+                message: "fixture could not confirm the transcript row".to_string(),
+                details: None,
+            });
+        }
+        let receipt = PromptEngineTurnReceipt {
+            request_id: operation_id.to_string(),
+            message_id: format!("message-{operation_id}"),
+            turn_id: format!("turn-{operation_id}"),
+            turn_ended: false,
+        };
+        *self
+            .engine_prompt_receipt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(receipt.clone());
+        Ok(receipt)
+    }
+
+    async fn apply_frozen_settings(
+        &self,
+        _session: &SessionKey,
+        settings: &FrozenPromptSettings,
+    ) -> Result<FrozenPromptSettings, agi_engine::EngineError> {
+        if !matches!(self.id, EngineId::Codex | EngineId::Claude)
+            || self.frozen_unavailable.load(Ordering::SeqCst)
+        {
+            return Err(agi_engine::EngineError::Unsupported {
+                engine: self.id,
+                feature: "FROZEN_SETTINGS_APPLY",
+            });
+        }
+        if self
+            .frozen_settings_unknown
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(agi_engine::EngineError::Upstream {
+                code: "CODEX_SETTINGS_OUTCOME_UNKNOWN".to_string(),
+                message: "fixture unknown settings outcome".to_string(),
+                details: None,
+            });
+        }
+        let mut current = self
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        current.model = Some(ModelSelection {
+            provider: settings.provider.clone(),
+            model: settings.model.clone(),
+            reasoning_effort: settings.reasoning_effort.clone(),
+        });
+        current.permission_preset = Some(settings.permission.clone());
+        Ok(settings.clone())
+    }
+
+    async fn prompt_engine_turn_receipt(
+        &self,
+        _session: &SessionKey,
+        request_id: &str,
+    ) -> Result<Option<PromptEngineTurnReceipt>, agi_engine::EngineError> {
+        Ok(self
+            .engine_prompt_receipt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .filter(|receipt| receipt.request_id == request_id))
     }
 
     fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
@@ -312,6 +687,1367 @@ async fn host_info_names_the_agents_the_computer_serves() {
     // A phone that did not choose is told so, rather than being handed a filter
     // it never asked for.
     assert_eq!(value["result"]["engine"], Value::Null);
+
+    let advertised = value["result"]["plugin"]["capabilities"]
+        .as_array()
+        .expect("plugin.capabilities[]");
+    for capability in [
+        "ios.bootstrap.v1",
+        "agent.capabilities.v1",
+        "session.settings.v1",
+        "session.queue.v1",
+    ] {
+        assert!(
+            advertised.iter().any(|item| item == capability),
+            "missing {capability}: {value}"
+        );
+    }
+    assert!(
+        advertised.iter().any(|item| item == "session.create.v1"),
+        "an unscoped connection can name engineId for durable create: {value}"
+    );
+
+    let missing_engine = call(
+        &mut socket,
+        "session.create",
+        json!({ "operationId": "missing-engine" }),
+    )
+    .await;
+    assert_eq!(missing_engine["type"], "error", "{missing_engine}");
+    assert_eq!(
+        missing_engine["code"], "MALFORMED_FRAME",
+        "{missing_engine}"
+    );
+    // A Claude CLI session has a real frozen settings boundary, so the host
+    // advertises it rather than treating the agent as read-only. Claude Desktop
+    // sessions still refuse it, which the dedicated applicability test covers.
+    let claude_settings = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "claude:session-1" }),
+    )
+    .await;
+    assert_eq!(claude_settings["type"], "ok", "{claude_settings}");
+    assert_eq!(
+        claude_settings["result"]["configuration"]["model"]["model"], "claude-model",
+        "{claude_settings}"
+    );
+
+    let dsh = engines
+        .iter()
+        .find(|engine| engine["id"] == "dsh")
+        .expect("DSH engine");
+    assert_eq!(dsh["connected"], true);
+    assert_eq!(dsh["capabilities"]["workspaces"]["supported"], true);
+    assert_eq!(dsh["capabilities"]["sessions"]["supported"], true);
+    assert_eq!(dsh["capabilities"]["stats"]["supported"], true);
+    assert_eq!(dsh["capabilities"]["models"]["supported"], true);
+    assert_eq!(dsh["capabilities"]["reasoningEffort"]["supported"], true);
+    assert_eq!(dsh["capabilities"]["permissions"]["supported"], true);
+    let claude = engines
+        .iter()
+        .find(|engine| engine["id"] == "claude")
+        .expect("Claude engine");
+    assert_eq!(claude["capabilities"]["settings"]["supported"], true);
+    assert_eq!(claude["capabilities"]["queue"]["supported"], true);
+    let codex = engines
+        .iter()
+        .find(|engine| engine["id"] == "codex")
+        .expect("Codex engine");
+    assert_eq!(codex["capabilities"]["settings"]["supported"], true);
+    assert_eq!(codex["capabilities"]["queue"]["supported"], true);
+}
+
+#[tokio::test]
+async fn bootstrap_engine_scopes_all_five_reads_without_merging_agents() {
+    let (server, store, _core, _fakes, _dir) = start().await;
+    let issued = store.issue("iPhone", None).unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+
+    let sessions = call(
+        &mut socket,
+        "session.list",
+        json!({ "bootstrapEngine": "codex" }),
+    )
+    .await;
+    let ids: Vec<&str> = sessions["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["sessionId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["codex:session-1"]);
+
+    let workspaces = call(
+        &mut socket,
+        "workspace.list",
+        json!({ "bootstrapEngine": "codex" }),
+    )
+    .await;
+    let engines: Vec<&str> = workspaces["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["engine"].as_str().unwrap())
+        .collect();
+    assert_eq!(engines, ["codex"]);
+
+    let models = call(
+        &mut socket,
+        "model.catalog",
+        json!({ "bootstrapEngine": "codex" }),
+    )
+    .await;
+    assert_eq!(
+        models["result"]["providers"][0]["id"], "codex-provider",
+        "{models}"
+    );
+    assert_eq!(models["result"]["providers"].as_array().unwrap().len(), 1);
+
+    let permissions = call(
+        &mut socket,
+        "permissions.catalog",
+        json!({ "bootstrapEngine": "codex" }),
+    )
+    .await;
+    let options: Vec<&str> = permissions["result"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| option["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(options, ["codex-permission", "read-only"]);
+
+    let usage = call(
+        &mut socket,
+        "usage.overview",
+        json!({ "bootstrapEngine": "codex" }),
+    )
+    .await;
+    assert_eq!(usage["result"]["sessions"], 1, "{usage}");
+    assert_eq!(
+        usage["result"]["days"][0]["models"][0]["model"], "codex-usage",
+        "{usage}"
+    );
+
+    let scoped = store
+        .issue("iPhone", Some("account:acct-1:phone-1:dsh".to_string()))
+        .unwrap();
+    let (mut scoped_socket, _) = connect(server.port(), &scoped.token, None).await;
+    let conflict = call(
+        &mut scoped_socket,
+        "session.list",
+        json!({ "bootstrapEngine": "codex" }),
+    )
+    .await;
+    assert_eq!(conflict["type"], "error", "{conflict}");
+    assert_eq!(conflict["code"], "MALFORMED_FRAME", "{conflict}");
+}
+
+#[tokio::test]
+async fn settings_apply_waits_for_idle_and_queue_fails_closed() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:dsh".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+
+    let initial = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "dsh:session-1" }),
+    )
+    .await;
+    assert_eq!(initial["type"], "ok", "{initial}");
+    let old_revision = initial["result"]["revision"]
+        .as_str()
+        .expect("revision is a lossless string")
+        .to_string();
+
+    let target = json!({
+        "model": {
+            "provider": "dsh-provider",
+            "model": "dsh-model",
+            "reasoningEffort": "high",
+        },
+        "permissionPreset": "read-only",
+    });
+    fakes[0].set_running(true);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let applied = call(
+        &mut socket,
+        "session.settings.apply",
+        json!({
+            "operationId": "settings-once",
+            "sessionId": "dsh:session-1",
+            "expectedRevision": old_revision,
+            "configuration": target.clone(),
+        }),
+    )
+    .await;
+    assert_eq!(applied["type"], "ok", "{applied}");
+    assert_eq!(applied["result"]["status"], "running", "{applied}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        fakes[0].model_set_calls.load(Ordering::SeqCst),
+        0,
+        "settings must wait for the running turn"
+    );
+
+    fakes[0].set_running(false);
+    let mut settings = Value::Null;
+    for _ in 0..50 {
+        let status = call(
+            &mut socket,
+            "session.operation.status",
+            json!({
+                "operationId": "settings-once",
+                "sessionId": "dsh:session-1",
+            }),
+        )
+        .await;
+        if status["result"]["status"] == "completed" {
+            settings = status;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(settings["result"]["status"], "completed", "{settings}");
+    assert_eq!(fakes[0].model_set_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fakes[0].permission_set_calls.load(Ordering::SeqCst), 1);
+
+    let replay_apply = call(
+        &mut socket,
+        "session.settings.apply",
+        json!({
+            "operationId": "settings-once",
+            "sessionId": "dsh:session-1",
+            "expectedRevision": old_revision,
+            "configuration": target.clone(),
+        }),
+    )
+    .await;
+    assert_eq!(replay_apply["type"], "ok", "{replay_apply}");
+    assert_eq!(replay_apply["result"]["status"], "completed");
+
+    let current = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "dsh:session-1" }),
+    )
+    .await;
+    assert_eq!(
+        current["result"]["configuration"]["model"]["model"],
+        "dsh-model"
+    );
+    assert_eq!(
+        current["result"]["configuration"]["model"]["reasoningEffort"],
+        "high"
+    );
+    assert_eq!(
+        current["result"]["configuration"]["permissionPreset"],
+        "read-only"
+    );
+    let revision = current["result"]["revision"].as_str().unwrap();
+    let configuration = current["result"]["configuration"].clone();
+
+    let dispatched = call(
+        &mut socket,
+        "session.queue.dispatch",
+        json!({
+            "operationId": "queue-once",
+            "sessionId": "dsh:session-1",
+            "expectedRevision": revision,
+            "configuration": configuration.clone(),
+            "text": "queued once",
+        }),
+    )
+    .await;
+    assert_eq!(dispatched["type"], "error", "{dispatched}");
+    assert_eq!(dispatched["code"], "QUEUE_UNAVAILABLE", "{dispatched}");
+    assert_eq!(fakes[0].prompt_calls.load(Ordering::SeqCst), 0);
+
+    fakes[0]
+        .set_model_with_effort(
+            &SessionKey::new(EngineId::Dsh, "session-1"),
+            "dsh-provider/dsh-model",
+            Some("medium"),
+        )
+        .await
+        .unwrap();
+    fakes[0]
+        .set_permission(
+            &SessionKey::new(EngineId::Dsh, "session-1"),
+            "dsh-permission",
+        )
+        .await
+        .unwrap();
+    let moved = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "dsh:session-1" }),
+    )
+    .await;
+    let moved_revision = moved["result"]["revision"].as_str().unwrap();
+    assert_ne!(moved_revision, revision);
+
+    // A→B→A must retain a new monotonic revision.
+    fakes[0]
+        .set_permission(&SessionKey::new(EngineId::Dsh, "session-1"), "read-only")
+        .await
+        .unwrap();
+    let returned = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "dsh:session-1" }),
+    )
+    .await;
+    assert_ne!(returned["result"]["revision"], moved_revision);
+    assert_ne!(returned["result"]["revision"], revision);
+
+    let other_device = store
+        .issue("iPhone", Some("account:acct-1:phone-2:dsh".to_string()))
+        .unwrap();
+    let (mut other_socket, _) = connect(server.port(), &other_device.token, None).await;
+    let stale = call(
+        &mut other_socket,
+        "session.settings.apply",
+        json!({
+            "operationId": "settings-stale",
+            "sessionId": "dsh:session-1",
+            "expectedRevision": old_revision,
+            "configuration": target,
+        }),
+    )
+    .await;
+    assert_eq!(stale["type"], "error", "{stale}");
+    assert_eq!(stale["code"], "SETTINGS_CONFLICT", "{stale}");
+}
+
+#[tokio::test]
+async fn queue_dispatch_fails_closed_without_frozen_turn_config() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:dsh".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+    let current = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "dsh:session-1" }),
+    )
+    .await;
+    let revision = current["result"]["revision"].clone();
+    let configuration = current["result"]["configuration"].clone();
+    let dispatch = call(
+        &mut socket,
+        "session.queue.dispatch",
+        json!({
+            "operationId": "ambiguous-prompt",
+            "sessionId": "dsh:session-1",
+            "expectedRevision": revision,
+            "configuration": configuration,
+            "text": "possibly handed off",
+        }),
+    )
+    .await;
+    assert_eq!(dispatch["type"], "error", "{dispatch}");
+    assert_eq!(dispatch["code"], "QUEUE_UNAVAILABLE", "{dispatch}");
+    assert_eq!(fakes[0].prompt_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn codex_cli_queue_waits_for_idle_and_freezes_the_turn_config() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:codex".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+    let current = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "codex:session-1" }),
+    )
+    .await;
+    let target = json!({
+        "model": {
+            "provider": "codex-provider",
+            "model": "codex-model-2",
+            "reasoningEffort": "high",
+        },
+        "permissionPreset": "read-only",
+    });
+    let applied = call(
+        &mut socket,
+        "session.settings.apply",
+        json!({
+            "operationId": "codex-settings-once",
+            "sessionId": "codex:session-1",
+            "expectedRevision": current["result"]["revision"],
+            "configuration": target,
+        }),
+    )
+    .await;
+    assert_eq!(applied["type"], "ok", "{applied}");
+    let mut settled = Value::Null;
+    for _ in 0..50 {
+        let status = call(
+            &mut socket,
+            "session.operation.status",
+            json!({
+                "operationId": "codex-settings-once",
+                "sessionId": "codex:session-1",
+            }),
+        )
+        .await;
+        if status["result"]["status"] == "completed" {
+            settled = status;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(settled["result"]["status"], "completed", "{settled}");
+    let current = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "codex:session-1" }),
+    )
+    .await;
+    let revision = current["result"]["revision"].clone();
+    let configuration = current["result"]["configuration"].clone();
+    let mut wrong_provider = configuration.clone();
+    wrong_provider["model"]["provider"] = json!("silently-coerced-provider");
+    let rejected = call(
+        &mut socket,
+        "session.queue.dispatch",
+        json!({
+            "operationId": "codex-wrong-provider",
+            "sessionId": "codex:session-1",
+            "expectedRevision": revision,
+            "configuration": wrong_provider,
+            "text": "must not run",
+        }),
+    )
+    .await;
+    assert_eq!(rejected["type"], "error", "{rejected}");
+    assert_eq!(rejected["code"], "SETTINGS_CONFLICT", "{rejected}");
+    assert_eq!(fakes[2].prompt_calls.load(Ordering::SeqCst), 0);
+
+    fakes[2].set_running(true);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let dispatch = call(
+        &mut socket,
+        "session.queue.dispatch",
+        json!({
+            "operationId": "codex-queue-once",
+            "sessionId": "codex:session-1",
+            "expectedRevision": revision,
+            "configuration": configuration.clone(),
+            "text": "queued after the busy turn",
+        }),
+    );
+    let (dispatched, ()) = tokio::join!(dispatch, async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        fakes[2].set_running(false);
+    });
+    assert_eq!(dispatched["type"], "ok", "{dispatched}");
+    assert_eq!(dispatched["result"]["status"], "running");
+    assert_eq!(dispatched["result"]["requestId"], "codex-queue-once");
+    assert_eq!(fakes[2].prompt_calls.load(Ordering::SeqCst), 1);
+    let frozen = fakes[2]
+        .frozen_prompt
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .expect("frozen settings");
+    assert_eq!(frozen.provider, "codex-provider");
+    assert_eq!(frozen.model, "codex-model-2");
+    assert_eq!(frozen.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(frozen.permission, "read-only");
+
+    let replay = call(
+        &mut socket,
+        "session.queue.dispatch",
+        json!({
+            "operationId": "codex-queue-once",
+            "sessionId": "codex:session-1",
+            "expectedRevision": revision,
+            "configuration": configuration,
+            "text": "queued after the busy turn",
+        }),
+    )
+    .await;
+    assert_eq!(replay["type"], "ok", "{replay}");
+    assert_eq!(
+        fakes[2].prompt_calls.load(Ordering::SeqCst),
+        1,
+        "the durable operation id prevents a second Codex turn"
+    );
+}
+
+/// The Claude CLI frozen boundary is the second supported queue path.
+///
+/// Claude has no live settings endpoint, so apply stores the next-turn choices
+/// at the adapter boundary; the queue then freezes exactly those values into the
+/// one stream-json frame whose client UUID is derived from the operation id.
+#[tokio::test]
+async fn claude_cli_settings_wait_for_idle_and_queue_freezes_the_turn_config() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:claude".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+
+    let initial = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "claude:session-1" }),
+    )
+    .await;
+    assert_eq!(initial["type"], "ok", "{initial}");
+    let old_revision = initial["result"]["revision"]
+        .as_str()
+        .expect("a lossless decimal revision")
+        .to_string();
+    assert!(
+        old_revision.chars().all(|digit| digit.is_ascii_digit()),
+        "revision must stay a decimal string: {initial}"
+    );
+
+    let target = json!({
+        "model": {
+            "provider": "claude-provider",
+            "model": "claude-model-2",
+            "reasoningEffort": "high",
+        },
+        "permissionPreset": "read-only",
+    });
+    fakes[1].set_running(true);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let applied = call(
+        &mut socket,
+        "session.settings.apply",
+        json!({
+            "operationId": "claude-settings-once",
+            "sessionId": "claude:session-1",
+            "expectedRevision": old_revision,
+            "configuration": target,
+        }),
+    )
+    .await;
+    assert_eq!(applied["type"], "ok", "{applied}");
+    assert_eq!(applied["result"]["status"], "running", "{applied}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let pending = call(
+        &mut socket,
+        "session.operation.status",
+        json!({
+            "operationId": "claude-settings-once",
+            "sessionId": "claude:session-1",
+        }),
+    )
+    .await;
+    assert_ne!(
+        pending["result"]["status"], "completed",
+        "settings must wait for the running turn: {pending}"
+    );
+
+    fakes[1].set_running(false);
+    let mut settled = Value::Null;
+    for _ in 0..50 {
+        let status = call(
+            &mut socket,
+            "session.operation.status",
+            json!({
+                "operationId": "claude-settings-once",
+                "sessionId": "claude:session-1",
+            }),
+        )
+        .await;
+        if status["result"]["status"] == "completed" {
+            settled = status;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(settled["result"]["status"], "completed", "{settled}");
+
+    let current = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "claude:session-1" }),
+    )
+    .await;
+    assert_eq!(
+        current["result"]["configuration"]["model"]["model"], "claude-model-2",
+        "{current}"
+    );
+    assert_eq!(
+        current["result"]["configuration"]["model"]["reasoningEffort"], "high",
+        "{current}"
+    );
+    assert_eq!(
+        current["result"]["configuration"]["permissionPreset"], "read-only",
+        "{current}"
+    );
+    let revision = current["result"]["revision"].clone();
+    let configuration = current["result"]["configuration"].clone();
+
+    // A stale expected revision is a conflict, not a second write.
+    let stale = call(
+        &mut socket,
+        "session.settings.apply",
+        json!({
+            "operationId": "claude-settings-stale",
+            "sessionId": "claude:session-1",
+            "expectedRevision": old_revision,
+            "configuration": target,
+        }),
+    )
+    .await;
+    assert_eq!(stale["type"], "error", "{stale}");
+    assert_eq!(stale["code"], "SETTINGS_CONFLICT", "{stale}");
+
+    // The queue checks the same revision, so a stale snapshot cannot dispatch.
+    let stale_dispatch = call(
+        &mut socket,
+        "session.queue.dispatch",
+        json!({
+            "operationId": "claude-queue-stale",
+            "sessionId": "claude:session-1",
+            "expectedRevision": old_revision,
+            "configuration": configuration.clone(),
+            "text": "stale snapshot",
+        }),
+    )
+    .await;
+    assert_eq!(stale_dispatch["type"], "error", "{stale_dispatch}");
+    assert_eq!(
+        stale_dispatch["code"], "SETTINGS_CONFLICT",
+        "{stale_dispatch}"
+    );
+    assert_eq!(fakes[1].prompt_calls.load(Ordering::SeqCst), 0);
+
+    fakes[1].set_running(true);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let dispatch = call(
+        &mut socket,
+        "session.queue.dispatch",
+        json!({
+            "operationId": "claude-queue-once",
+            "sessionId": "claude:session-1",
+            "expectedRevision": revision,
+            "configuration": configuration.clone(),
+            "text": "queued after the busy turn",
+        }),
+    );
+    let (dispatched, ()) = tokio::join!(dispatch, async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        fakes[1].set_running(false);
+    });
+    assert_eq!(dispatched["type"], "ok", "{dispatched}");
+    assert_eq!(dispatched["result"]["status"], "running", "{dispatched}");
+    assert_eq!(dispatched["result"]["requestId"], "claude-queue-once");
+    assert!(
+        dispatched["result"]["turnId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("turn-claude-queue-once")),
+        "the native turn identity is distinct from the request id: {dispatched}"
+    );
+    assert_eq!(fakes[1].prompt_calls.load(Ordering::SeqCst), 1);
+    let frozen = fakes[1]
+        .frozen_prompt
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .expect("frozen settings");
+    assert_eq!(frozen.provider, "claude-provider");
+    assert_eq!(frozen.model, "claude-model-2");
+    assert_eq!(frozen.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(frozen.permission, "read-only");
+
+    let replay = call(
+        &mut socket,
+        "session.queue.dispatch",
+        json!({
+            "operationId": "claude-queue-once",
+            "sessionId": "claude:session-1",
+            "expectedRevision": revision,
+            "configuration": configuration,
+            "text": "queued after the busy turn",
+        }),
+    )
+    .await;
+    assert_eq!(replay["type"], "ok", "{replay}");
+    assert_eq!(
+        fakes[1].prompt_calls.load(Ordering::SeqCst),
+        1,
+        "the durable operation id prevents a second Claude child"
+    );
+}
+
+/// A Claude submission whose result cannot be confirmed stays query-only. The
+/// retry must resolve the same operation, not launch another child.
+#[tokio::test]
+async fn ambiguous_claude_queue_outcome_stays_query_only_without_a_second_child() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:claude".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+    let current = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "claude:session-1" }),
+    )
+    .await;
+    let revision = current["result"]["revision"].clone();
+    let configuration = current["result"]["configuration"].clone();
+    fakes[1]
+        .frozen_prompt_ambiguous
+        .store(true, Ordering::SeqCst);
+    let request = json!({
+        "operationId": "claude-queue-ambiguous",
+        "sessionId": "claude:session-1",
+        "expectedRevision": revision,
+        "configuration": configuration,
+        "text": "possibly handed off",
+    });
+    let first = call(&mut socket, "session.queue.dispatch", request.clone()).await;
+    assert_eq!(first["type"], "ok", "{first}");
+    assert_eq!(first["result"]["status"], "unknown", "{first}");
+    assert_eq!(first["result"]["retryable"], false, "{first}");
+    assert_eq!(fakes[1].prompt_calls.load(Ordering::SeqCst), 1);
+
+    let retry = call(&mut socket, "session.queue.dispatch", request).await;
+    assert_eq!(retry["type"], "ok", "{retry}");
+    assert_eq!(retry["result"]["status"], "unknown", "{retry}");
+    assert_eq!(
+        fakes[1].prompt_calls.load(Ordering::SeqCst),
+        1,
+        "an ambiguous Claude turn must not start a second child"
+    );
+}
+
+/// Without a frozen boundary for this exact session the host refuses both
+/// settings and the queue; the legacy prompt path is never used as a fallback.
+#[tokio::test]
+async fn claude_unavailable_frozen_contract_fails_closed() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    fakes[1].frozen_unavailable.store(true, Ordering::SeqCst);
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:claude".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+
+    let info = call(&mut socket, "host.info", json!({})).await;
+    let claude = info["result"]["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|engine| engine["id"] == "claude")
+        .expect("Claude engine");
+    assert_eq!(claude["capabilities"]["settings"]["supported"], false);
+    assert_eq!(claude["capabilities"]["queue"]["supported"], false);
+
+    let settings = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "claude:session-1" }),
+    )
+    .await;
+    assert_eq!(settings["type"], "error", "{settings}");
+    assert_eq!(settings["code"], "SETTINGS_UNSUPPORTED", "{settings}");
+
+    let dispatch = call(
+        &mut socket,
+        "session.queue.dispatch",
+        json!({
+            "operationId": "claude-queue-unavailable",
+            "sessionId": "claude:session-1",
+            "expectedRevision": "0",
+            "configuration": {
+                "model": {
+                    "provider": "claude-provider",
+                    "model": "claude-model",
+                    "reasoningEffort": "medium",
+                },
+                "permissionPreset": "claude-permission",
+            },
+            "text": "must not fall back",
+        }),
+    )
+    .await;
+    assert_eq!(dispatch["type"], "error", "{dispatch}");
+    assert_eq!(dispatch["code"], "QUEUE_UNAVAILABLE", "{dispatch}");
+    assert_eq!(fakes[1].prompt_calls.load(Ordering::SeqCst), 0);
+}
+
+/// A token scoped to one agent cannot name another agent's session, even with
+/// an otherwise valid settings or queue request.
+#[tokio::test]
+async fn claude_settings_and_queue_reject_another_agents_session_scope() {
+    let (server, store, _core, _fakes, _dir) = start().await;
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:codex".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+
+    let settings = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "claude:session-1" }),
+    )
+    .await;
+    assert_eq!(settings["type"], "error", "{settings}");
+    assert_eq!(settings["code"], "MALFORMED_FRAME", "{settings}");
+
+    let dispatch = call(
+        &mut socket,
+        "session.queue.dispatch",
+        json!({
+            "operationId": "claude-wrong-scope",
+            "sessionId": "claude:session-1",
+            "expectedRevision": "0",
+            "configuration": {},
+            "text": "wrong scope",
+        }),
+    )
+    .await;
+    assert_eq!(dispatch["type"], "error", "{dispatch}");
+    assert_eq!(dispatch["code"], "MALFORMED_FRAME", "{dispatch}");
+}
+
+#[tokio::test]
+async fn ambiguous_codex_settings_outcome_stays_running_and_query_only() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:codex".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+    let current = call(
+        &mut socket,
+        "session.settings.get",
+        json!({ "sessionId": "codex:session-1" }),
+    )
+    .await;
+    let target = json!({
+        "model": {
+            "provider": "codex-provider",
+            "model": "codex-model-ambiguous",
+            "reasoningEffort": "high",
+        },
+        "permissionPreset": "read-only",
+    });
+    fakes[2]
+        .frozen_settings_unknown
+        .store(true, Ordering::SeqCst);
+    let applied = call(
+        &mut socket,
+        "session.settings.apply",
+        json!({
+            "operationId": "codex-settings-ambiguous",
+            "sessionId": "codex:session-1",
+            "expectedRevision": current["result"]["revision"],
+            "configuration": target,
+        }),
+    )
+    .await;
+    assert_eq!(applied["type"], "ok", "{applied}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let status = call(
+        &mut socket,
+        "session.operation.status",
+        json!({
+            "operationId": "codex-settings-ambiguous",
+            "sessionId": "codex:session-1",
+        }),
+    )
+    .await;
+    assert_eq!(status["result"]["status"], "running", "{status}");
+    assert!(status["result"].get("failureCode").is_none(), "{status}");
+}
+
+#[tokio::test]
+async fn durable_session_create_replays_across_token_rotation_and_server_reopen() {
+    let (server, store, core, fakes, _dir) = start().await;
+    let marker = "account:acct-1:phone-1:dsh";
+    let first = store.issue("iPhone", Some(marker.to_string())).unwrap();
+    let (mut socket, _) = connect(server.port(), &first.token, None).await;
+
+    let info = call(&mut socket, "host.info", json!({})).await;
+    assert!(
+        info["result"]["plugin"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|capability| capability == "session.create.v1"),
+        "{info}"
+    );
+
+    let created = call(
+        &mut socket,
+        "session.create",
+        json!({
+            "cwd": "/tmp/dsh-project",
+            "operationId": "create-once",
+        }),
+    )
+    .await;
+    assert_eq!(created["type"], "ok", "{created}");
+    assert_eq!(created["result"]["status"], "completed");
+    assert_eq!(created["result"]["sessionId"], "dsh:peer-created");
+    assert_eq!(fakes[0].create_calls.load(Ordering::SeqCst), 1);
+
+    let conflicting = call(
+        &mut socket,
+        "session.create",
+        json!({
+            "cwd": "/tmp/another-project",
+            "operationId": "create-once",
+        }),
+    )
+    .await;
+    assert_eq!(conflicting["type"], "error", "{conflicting}");
+    assert_eq!(conflicting["code"], "MALFORMED_FRAME", "{conflicting}");
+    assert_eq!(fakes[0].create_calls.load(Ordering::SeqCst), 1);
+
+    // A rotated token for the same official phone keeps the ledger identity.
+    let rotated = store.issue("iPhone", Some(marker.to_string())).unwrap();
+    let (mut rotated_socket, _) = connect(server.port(), &rotated.token, None).await;
+    let status = call(
+        &mut rotated_socket,
+        "session.operation.status",
+        json!({ "operationId": "create-once" }),
+    )
+    .await;
+    assert_eq!(status["result"]["status"], "completed", "{status}");
+    assert_eq!(status["result"]["sessionId"], "dsh:peer-created");
+
+    // A fresh server opens the same ledger beside the same roster file.
+    let reopened = MizarServer::new(Arc::clone(&core), Arc::clone(&store), "/tmp/dsh-home");
+    reopened.bind(0).await.unwrap();
+    let (mut reopened_socket, _) = connect(reopened.port(), &rotated.token, None).await;
+    let replay = call(
+        &mut reopened_socket,
+        "session.create",
+        json!({
+            "cwd": "/tmp/dsh-project",
+            "operationId": "create-once",
+        }),
+    )
+    .await;
+    assert_eq!(replay["type"], "ok", "{replay}");
+    assert_eq!(replay["result"]["sessionId"], "dsh:peer-created");
+    assert_eq!(
+        fakes[0].create_calls.load(Ordering::SeqCst),
+        1,
+        "the same operation id must cross the external create boundary once"
+    );
+}
+
+#[tokio::test]
+async fn durable_session_create_uses_and_replays_a_planned_session_id() {
+    let (server, store, core, fakes, _dir) = start().await;
+    let marker = "account:acct-1:phone-1:dsh";
+    let first = store.issue("iPhone", Some(marker.to_string())).unwrap();
+    let (mut socket, _) = connect(server.port(), &first.token, None).await;
+
+    let request = json!({
+        "cwd": "/tmp/dsh-project",
+        "operationId": "planned-create",
+        "sessionId": "planned-session",
+    });
+    let created = call(&mut socket, "session.create", request.clone()).await;
+    assert_eq!(created["type"], "ok", "{created}");
+    assert_eq!(created["result"]["status"], "completed", "{created}");
+    assert_eq!(created["result"]["sessionId"], "dsh:planned-session");
+    assert_eq!(
+        fakes[0].create_with_session_id_calls.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        fakes[0].create_calls.load(Ordering::SeqCst),
+        0,
+        "a planned create must never fall back to a minted identity"
+    );
+
+    // The same operation on the same server replays without crossing the
+    // engine boundary a second time.
+    let replay = call(&mut socket, "session.create", request.clone()).await;
+    assert_eq!(replay["type"], "ok", "{replay}");
+    assert_eq!(replay["result"]["sessionId"], "dsh:planned-session");
+    assert_eq!(
+        fakes[0].create_with_session_id_calls.load(Ordering::SeqCst),
+        1
+    );
+
+    // A rotated token for the same official phone keeps the ledger identity.
+    let rotated = store.issue("iPhone", Some(marker.to_string())).unwrap();
+    let (mut rotated_socket, _) = connect(server.port(), &rotated.token, None).await;
+    let status = call(
+        &mut rotated_socket,
+        "session.operation.status",
+        json!({ "operationId": "planned-create" }),
+    )
+    .await;
+    assert_eq!(status["result"]["status"], "completed", "{status}");
+    assert_eq!(status["result"]["sessionId"], "dsh:planned-session");
+
+    // A fresh server opens the same ledger beside the same roster file and
+    // replays with the caller's original identity.
+    let reopened = MizarServer::new(Arc::clone(&core), Arc::clone(&store), "/tmp/dsh-home");
+    reopened.bind(0).await.unwrap();
+    let (mut reopened_socket, _) = connect(reopened.port(), &rotated.token, None).await;
+    let replay = call(&mut reopened_socket, "session.create", request).await;
+    assert_eq!(replay["type"], "ok", "{replay}");
+    assert_eq!(replay["result"]["status"], "completed", "{replay}");
+    assert_eq!(replay["result"]["sessionId"], "dsh:planned-session");
+    assert_eq!(
+        fakes[0].create_with_session_id_calls.load(Ordering::SeqCst),
+        1,
+        "a reopened ledger must replay the planned identity"
+    );
+}
+
+#[tokio::test]
+async fn durable_session_create_conflicts_when_the_planned_id_or_cwd_changes() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:dsh".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+
+    let created = call(
+        &mut socket,
+        "session.create",
+        json!({
+            "cwd": "/tmp/dsh-project",
+            "operationId": "planned-conflict",
+            "sessionId": "planned-a",
+        }),
+    )
+    .await;
+    assert_eq!(created["type"], "ok", "{created}");
+    assert_eq!(created["result"]["sessionId"], "dsh:planned-a");
+
+    let changed_id = call(
+        &mut socket,
+        "session.create",
+        json!({
+            "cwd": "/tmp/dsh-project",
+            "operationId": "planned-conflict",
+            "sessionId": "planned-b",
+        }),
+    )
+    .await;
+    assert_eq!(changed_id["type"], "error", "{changed_id}");
+    assert_eq!(changed_id["code"], "MALFORMED_FRAME", "{changed_id}");
+
+    let changed_cwd = call(
+        &mut socket,
+        "session.create",
+        json!({
+            "cwd": "/tmp/another-project",
+            "operationId": "planned-conflict",
+            "sessionId": "planned-a",
+        }),
+    )
+    .await;
+    assert_eq!(changed_cwd["type"], "error", "{changed_cwd}");
+    assert_eq!(changed_cwd["code"], "MALFORMED_FRAME", "{changed_cwd}");
+    assert_eq!(
+        fakes[0].create_with_session_id_calls.load(Ordering::SeqCst),
+        1
+    );
+}
+
+#[tokio::test]
+async fn durable_session_create_rejects_a_mismatched_engine_identity() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:dsh".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+
+    fakes[0]
+        .create_identity_mismatch
+        .store(true, Ordering::SeqCst);
+    let created = call(
+        &mut socket,
+        "session.create",
+        json!({
+            "cwd": "/tmp/dsh-project",
+            "operationId": "planned-mismatch",
+            "sessionId": "planned-strict",
+        }),
+    )
+    .await;
+    assert_eq!(created["type"], "error", "{created}");
+    assert_eq!(created["code"], "REMOTE_ERROR", "{created}");
+    assert!(
+        created["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("instead of the planned"),
+        "{created}"
+    );
+
+    let status = call(
+        &mut socket,
+        "session.operation.status",
+        json!({ "operationId": "planned-mismatch" }),
+    )
+    .await;
+    assert_eq!(status["result"]["status"], "failed", "{status}");
+    assert!(status["result"].get("sessionId").is_none(), "{status}");
+    assert_eq!(
+        fakes[0].create_with_session_id_calls.load(Ordering::SeqCst),
+        1
+    );
+}
+
+#[tokio::test]
+async fn durable_session_create_rejects_invalid_planned_ids() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:dsh".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+
+    for (index, case) in [
+        json!({ "operationId": "bad-blank", "sessionId": "" }),
+        json!({ "operationId": "bad-space", "sessionId": "   " }),
+        json!({ "operationId": "bad-type", "sessionId": 7 }),
+        json!({ "operationId": "bad-prefix", "sessionId": "dsh:planned" }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rejected = call(&mut socket, "session.create", case).await;
+        assert_eq!(rejected["type"], "error", "case {index}: {rejected}");
+        assert_eq!(
+            rejected["code"], "MALFORMED_FRAME",
+            "case {index}: {rejected}"
+        );
+    }
+    assert_eq!(
+        fakes[0].create_with_session_id_calls.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(fakes[0].create_calls.load(Ordering::SeqCst), 0);
+
+    // Without a durable operation there is nowhere to replay the identity, so
+    // the host refuses instead of silently minting a different session.
+    let unscoped = call(
+        &mut socket,
+        "session.create",
+        json!({ "sessionId": "planned-without-operation" }),
+    )
+    .await;
+    assert_eq!(unscoped["type"], "error", "{unscoped}");
+    assert_eq!(unscoped["code"], "MALFORMED_FRAME", "{unscoped}");
+}
+
+#[tokio::test]
+async fn durable_session_create_without_a_planned_id_keeps_the_minted_path() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:dsh".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+
+    let created = call(
+        &mut socket,
+        "session.create",
+        json!({ "operationId": "minted-create" }),
+    )
+    .await;
+    assert_eq!(created["type"], "ok", "{created}");
+    assert_eq!(created["result"]["status"], "completed", "{created}");
+    assert_eq!(created["result"]["sessionId"], "dsh:peer-created");
+    assert_eq!(fakes[0].create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fakes[0].create_with_session_id_calls.load(Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test]
+async fn planned_session_create_on_an_unsupported_adapter_fails_explicitly() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    let issued = store.issue("iPhone", None).unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+
+    let created = call(
+        &mut socket,
+        "session.create",
+        json!({
+            "operationId": "codex-planned",
+            "engineId": "codex",
+            "sessionId": "planned-codex",
+        }),
+    )
+    .await;
+    assert_eq!(created["type"], "error", "{created}");
+    assert_eq!(created["code"], "REMOTE_ERROR", "{created}");
+    assert!(
+        created["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("create_with_session_id"),
+        "{created}"
+    );
+    assert_eq!(
+        fakes[2].create_with_session_id_calls.load(Ordering::SeqCst),
+        1,
+        "the server must ask the adapter, not fall back to create"
+    );
+    assert_eq!(
+        fakes[2].create_calls.load(Ordering::SeqCst),
+        0,
+        "an unsupported planned create must not mint a session"
+    );
+
+    let status = call(
+        &mut socket,
+        "session.operation.status",
+        json!({ "operationId": "codex-planned", "engineId": "codex" }),
+    )
+    .await;
+    assert_eq!(status["result"]["status"], "failed", "{status}");
+}
+
+#[tokio::test]
+async fn self_hosted_unscoped_create_names_and_recovers_an_exact_engine() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    let issued = store.issue("iPhone", None).unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+
+    let info = call(&mut socket, "host.info", json!({})).await;
+    assert!(
+        info["result"]["plugin"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|capability| capability == "session.create.v1"),
+        "{info}"
+    );
+    let created = call(
+        &mut socket,
+        "session.create",
+        json!({
+            "cwd": "/tmp/codex-project",
+            "operationId": "unscoped-create",
+            "engineId": "codex",
+        }),
+    )
+    .await;
+    assert_eq!(created["type"], "ok", "{created}");
+    assert_eq!(created["result"]["sessionId"], "codex:peer-created");
+    assert_eq!(fakes[2].create_calls.load(Ordering::SeqCst), 1);
+
+    let recovered = call(
+        &mut socket,
+        "session.operation.status",
+        json!({
+            "operationId": "unscoped-create",
+            "engineId": "codex",
+        }),
+    )
+    .await;
+    assert_eq!(recovered["result"]["status"], "completed", "{recovered}");
+    assert_eq!(recovered["result"]["sessionId"], "codex:peer-created");
+
+    let scoped = store
+        .issue("iPhone", Some("account:acct-1:phone-1:dsh".to_string()))
+        .unwrap();
+    let (mut scoped_socket, _) = connect(server.port(), &scoped.token, None).await;
+    let mismatch = call(
+        &mut scoped_socket,
+        "session.create",
+        json!({
+            "operationId": "wrong-engine",
+            "engineId": "codex",
+        }),
+    )
+    .await;
+    assert_eq!(mismatch["type"], "error", "{mismatch}");
+    assert_eq!(mismatch["code"], "MALFORMED_FRAME", "{mismatch}");
+}
+
+#[tokio::test]
+async fn operation_status_does_not_cross_account_or_agent_scopes() {
+    let (server, store, _core, _fakes, _dir) = start().await;
+    let owner = store
+        .issue("iPhone", Some("account:acct-1:phone-1:dsh".to_string()))
+        .unwrap();
+    let (mut owner_socket, _) = connect(server.port(), &owner.token, None).await;
+    let created = call(
+        &mut owner_socket,
+        "session.create",
+        json!({ "operationId": "private-create" }),
+    )
+    .await;
+    assert_eq!(created["type"], "ok", "{created}");
+
+    let other_account = store
+        .issue("iPhone", Some("account:acct-2:phone-2:dsh".to_string()))
+        .unwrap();
+    let (mut other_account_socket, _) = connect(server.port(), &other_account.token, None).await;
+    let hidden = call(
+        &mut other_account_socket,
+        "session.operation.status",
+        json!({ "operationId": "private-create" }),
+    )
+    .await;
+    assert_eq!(hidden["result"]["status"], "unknown", "{hidden}");
+    assert!(hidden["result"].get("sessionId").is_none());
+
+    let other_agent = store
+        .issue("iPhone", Some("account:acct-1:phone-1:codex".to_string()))
+        .unwrap();
+    let (mut other_agent_socket, _) = connect(server.port(), &other_agent.token, None).await;
+    let hidden = call(
+        &mut other_agent_socket,
+        "session.operation.status",
+        json!({ "operationId": "private-create" }),
+    )
+    .await;
+    assert_eq!(hidden["result"]["status"], "unknown", "{hidden}");
+    assert!(hidden["result"].get("sessionId").is_none());
+}
+
+#[tokio::test]
+async fn missing_operation_is_unknown_and_a_ledger_read_error_is_not_unreceived() {
+    let (server, store, _core, _fakes, _dir) = start().await;
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:dsh".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+    let missing = call(
+        &mut socket,
+        "session.operation.status",
+        json!({ "operationId": "never-recorded" }),
+    )
+    .await;
+    assert_eq!(missing["type"], "ok", "{missing}");
+    assert_eq!(missing["result"]["status"], "unknown");
+
+    let (corrupt_server, corrupt_store, _core, _fakes, dir) = start().await;
+    std::fs::write(dir.path().join("operation-ledger.json"), b"not json").unwrap();
+    let issued = corrupt_store
+        .issue("iPhone", Some("account:acct-1:phone-1:dsh".to_string()))
+        .unwrap();
+    let (mut corrupt_socket, _) = connect(corrupt_server.port(), &issued.token, None).await;
+    let unreadable = call(
+        &mut corrupt_socket,
+        "session.operation.status",
+        json!({ "operationId": "never-recorded" }),
+    )
+    .await;
+    assert_eq!(unreadable["type"], "error", "{unreadable}");
+    assert_eq!(unreadable["code"], "REMOTE_ERROR", "{unreadable}");
 }
 
 #[tokio::test]

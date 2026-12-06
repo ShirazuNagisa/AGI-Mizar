@@ -14,9 +14,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agi_engine::{Answer, Engine, EngineEvent};
+use agi_engine::{Answer, Engine, EngineEvent, PromptMode};
 use agi_engine_codex::{AppServerConfig, CodexEngine};
-use agi_protocol::domain::{ActivityKind, RecordKind, SessionKey};
+use agi_protocol::domain::{
+    ActivityKind, AttachmentKind, PromptAttachment, RecordKind, SessionKey,
+};
 use agi_protocol::engine::EngineId;
 use serde_json::json;
 
@@ -201,6 +203,271 @@ async fn answers_the_approval_codex_is_waiting_on() {
 }
 
 #[tokio::test]
+async fn stable_operation_id_reaches_turn_start_and_returns_the_real_turn() {
+    let h = start_connected().await;
+    let accepted = h
+        .engine
+        .prompt_with_operation_id(
+            &key(),
+            "run the build",
+            &[],
+            PromptMode::Queue,
+            "operation-42",
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted.request_id, "operation-42");
+    let receipt = h
+        .engine
+        .prompt_engine_turn_receipt(&key(), "operation-42")
+        .await
+        .unwrap()
+        .expect("turn/start returned no queryable turn");
+    assert_eq!(receipt.request_id, "operation-42");
+    assert_eq!(receipt.message_id, "operation-42");
+    assert_eq!(receipt.turn_id, "t_new");
+    assert!(!receipt.turn_ended);
+
+    let record = wait_for_record(&h.record, r#""clientUserMessageId":"operation-42""#);
+    assert!(record.contains(r#""threadId":"th_1""#));
+}
+
+fn rpc_records(h: &Harness) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(&h.record)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn frozen_prompt_submits_settings_content_and_stable_id_in_one_native_rpc() {
+    let h = start_connected().await;
+    let mut frozen = h.engine.read_frozen_settings(&key()).await.unwrap();
+    assert_eq!(frozen.provider, "fixture-provider");
+    assert_eq!(frozen.model, "gpt-5");
+    assert_eq!(frozen.reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(frozen.permission, ":read-only");
+    assert_eq!(frozen.approval_policy, "on-request");
+
+    frozen.model = "target-model".into();
+    frozen.reasoning_effort = None;
+    frozen.permission = "project-safe".into();
+    let attachments = [PromptAttachment {
+        kind: AttachmentKind::Image,
+        name: "diagram.png".into(),
+        media_type: "image/png".into(),
+        bytes: vec![],
+        path: Some("/tmp/work/diagram.png".into()),
+    }];
+    let receipt = h
+        .engine
+        .prompt_with_frozen_settings(
+            &key(),
+            "check the diagram",
+            &attachments,
+            PromptMode::Queue,
+            "operation-exact",
+            &frozen,
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.request_id, "operation-exact");
+    assert_eq!(receipt.turn_id, "019aa2cf-73b8-79f3-bf04-e509d1d33099");
+    assert_eq!(
+        h.engine
+            .prompt_engine_turn_receipt(&key(), "operation-exact")
+            .await
+            .unwrap(),
+        Some(receipt)
+    );
+
+    let records = rpc_records(&h);
+    assert!(records.iter().all(|row| row.get("settings").is_none()));
+    let prompts: Vec<_> = records.iter().filter_map(|row| row.get("prompt")).collect();
+    assert_eq!(
+        prompts,
+        [&json!({
+            "threadId": "th_1",
+            "input": [
+                { "type": "text", "text": "check the diagram", "text_elements": [] },
+                { "type": "localImage", "path": "/tmp/work/diagram.png" }
+            ],
+            "clientUserMessageId": "operation-exact",
+            "model": "target-model",
+            "effort": "high",
+            "permissions": "project-safe",
+            "approvalPolicy": "on-request",
+        })]
+    );
+    assert!(records
+        .iter()
+        .filter_map(|row| row.get("frozenModels"))
+        .all(|params| params["modelProvider"] == "fixture-provider"));
+    assert!(records
+        .iter()
+        .any(|row| row["frozenProfiles"]["cwd"] == "/Users/example/project"));
+}
+
+#[tokio::test]
+async fn frozen_prompt_refuses_unsafe_or_unproven_dispatch_before_sending_content() {
+    let h = start_connected().await;
+    let settings = h.engine.read_frozen_settings(&key()).await.unwrap();
+    let mut unknown_profile = settings.clone();
+    unknown_profile.permission = ":missing".into();
+    let mut blocked_profile = settings.clone();
+    blocked_profile.permission = "blocked-profile".into();
+    let mut provider_drift = settings.clone();
+    provider_drift.provider = "different-provider".into();
+    let mut policy_drift = settings.clone();
+    policy_drift.approval_policy = json!("never");
+    for (thread, mode, settings, error) in [
+        ("th_busy", PromptMode::Queue, &settings, "CODEX_THREAD_BUSY"),
+        ("th_gui", PromptMode::Queue, &settings, "UNSUPPORTED"),
+        ("th_goal", PromptMode::Queue, &settings, "UNSUPPORTED"),
+        (
+            "th_unknown",
+            PromptMode::Queue,
+            &settings,
+            "CODEX_THREAD_NOT_READY",
+        ),
+        ("th_1", PromptMode::Steer, &settings, "UNSUPPORTED"),
+        (
+            "th_1",
+            PromptMode::Queue,
+            &unknown_profile,
+            "CODEX_FROZEN_PROFILE_UNAVAILABLE",
+        ),
+        (
+            "th_1",
+            PromptMode::Queue,
+            &blocked_profile,
+            "CODEX_FROZEN_PROFILE_UNAVAILABLE",
+        ),
+        (
+            "th_1",
+            PromptMode::Queue,
+            &provider_drift,
+            "CODEX_FROZEN_SETTINGS_CHANGED",
+        ),
+        (
+            "th_1",
+            PromptMode::Queue,
+            &policy_drift,
+            "CODEX_FROZEN_SETTINGS_CHANGED",
+        ),
+    ] {
+        let session = SessionKey::new(EngineId::Codex, thread);
+        let result = h
+            .engine
+            .prompt_with_frozen_settings(
+                &session,
+                "unsent",
+                &[],
+                mode,
+                "operation-invalid",
+                settings,
+            )
+            .await;
+        assert_eq!(result.unwrap_err().code(), error);
+    }
+    assert!(rpc_records(&h)
+        .iter()
+        .all(|row| row.get("prompt").is_none()));
+}
+
+#[tokio::test]
+async fn frozen_first_prompt_uses_the_thread_start_settings_without_a_rollout() {
+    let h = start_connected().await;
+    let created = h.engine.create(Some("/tmp/new")).await.unwrap();
+    let settings = h.engine.read_frozen_settings(&created).await.unwrap();
+    assert_eq!(settings.permission, ":read-only");
+    let receipt = h
+        .engine
+        .prompt_with_frozen_settings(
+            &created,
+            "first prompt",
+            &[],
+            PromptMode::Queue,
+            "initial-operation",
+            &settings,
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.turn_id, "019aa2cf-73b8-79f3-bf04-e509d1d33099");
+}
+
+#[tokio::test]
+async fn frozen_prompts_on_the_same_thread_cannot_both_pass_the_idle_guard() {
+    let h = start_connected().await;
+    let settings = h.engine.read_frozen_settings(&key()).await.unwrap();
+    let session = key();
+    let (first, second) = tokio::join!(
+        h.engine.prompt_with_frozen_settings(
+            &session,
+            "first",
+            &[],
+            PromptMode::Queue,
+            "first-operation",
+            &settings,
+        ),
+        h.engine.prompt_with_frozen_settings(
+            &session,
+            "second",
+            &[],
+            PromptMode::Queue,
+            "second-operation",
+            &settings,
+        ),
+    );
+    assert!(first.is_ok());
+    assert_eq!(second.unwrap_err().code(), "CODEX_THREAD_BUSY");
+    assert_eq!(
+        rpc_records(&h)
+            .iter()
+            .filter(|row| row.get("prompt").is_some())
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn missing_turn_id_stays_unknown_and_blocks_a_second_exact_submission() {
+    let h = start_connected().await;
+    let session = SessionKey::new(EngineId::Codex, "th_no_receipt");
+    let settings = h.engine.read_frozen_settings(&session).await.unwrap();
+    let submit = || {
+        h.engine.prompt_with_frozen_settings(
+            &session,
+            "possibly accepted",
+            &[],
+            PromptMode::Queue,
+            "operation-no-receipt",
+            &settings,
+        )
+    };
+
+    assert_eq!(
+        submit().await.unwrap_err().code(),
+        "CODEX_TURN_RECEIPT_UNAVAILABLE"
+    );
+    assert!(h
+        .engine
+        .prompt_engine_turn_receipt(&session, "operation-no-receipt")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(submit().await.unwrap_err().code(), "CODEX_THREAD_NOT_READY");
+    assert_eq!(
+        rpc_records(&h)
+            .iter()
+            .filter(|row| row.get("prompt").is_some())
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn refuses_an_approval_it_does_not_know() {
     let h = start_connected().await;
 
@@ -228,6 +495,109 @@ async fn switches_model_and_permission_through_settings() {
     wait_for_record(&h.record, r#""model":"gpt-5-mini""#);
     // Codex names a profile with a leading colon.
     wait_for_record(&h.record, r#""permissions":":workspace""#);
+}
+
+#[tokio::test]
+async fn applies_frozen_cli_settings_once_and_reads_the_native_configuration_back() {
+    let h = start_connected().await;
+    let mut target = h.engine.read_frozen_settings(&key()).await.unwrap();
+    target.model = "target-model".into();
+    target.reasoning_effort = None;
+    target.permission = "project-safe".into();
+    let actual = h
+        .engine
+        .apply_frozen_settings(&key(), &target)
+        .await
+        .unwrap();
+
+    assert_eq!(actual.model, "target-model");
+    assert_eq!(actual.provider, "fixture-provider");
+    assert_eq!(actual.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(actual.permission, "project-safe");
+    assert_eq!(actual.approval_policy, target.approval_policy);
+    assert_eq!(h.engine.read_frozen_settings(&key()).await.unwrap(), actual);
+    let records = rpc_records(&h);
+    assert!(records.iter().all(|row| row.get("prompt").is_none()));
+    assert_eq!(
+        records
+            .iter()
+            .filter_map(|row| row.get("settings"))
+            .collect::<Vec<_>>(),
+        [&json!({
+            "threadId": "th_1",
+            "model": "target-model",
+            "effort": "high",
+            "permissions": "project-safe",
+        })],
+    );
+}
+
+#[tokio::test]
+async fn confirms_first_settings_from_native_notification_without_a_rollout() {
+    let h = start_connected().await;
+    let session = h.engine.create(Some("/tmp/new")).await.unwrap();
+    let mut target = h.engine.read_frozen_settings(&session).await.unwrap();
+    target.permission = "project-safe".into();
+    let actual = h
+        .engine
+        .apply_frozen_settings(&session, &target)
+        .await
+        .unwrap();
+
+    assert_eq!(actual, target);
+    assert_eq!(
+        h.engine.read_frozen_settings(&session).await.unwrap(),
+        target
+    );
+    assert_eq!(
+        rpc_records(&h)
+            .iter()
+            .filter(|row| row.get("settings").is_some())
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn frozen_settings_require_idle_and_report_an_unconfirmed_write_as_unknown() {
+    let h = start_connected().await;
+    let mut target = h.engine.read_frozen_settings(&key()).await.unwrap();
+    target.permission = "project-safe".into();
+    for (thread, code) in [
+        ("th_busy", "CODEX_THREAD_BUSY"),
+        ("th_gui", "UNSUPPORTED"),
+        ("th_unknown", "CODEX_THREAD_NOT_READY"),
+        ("th_settings_no_effect", "CODEX_SETTINGS_OUTCOME_UNKNOWN"),
+    ] {
+        let session = SessionKey::new(EngineId::Codex, thread);
+        let error = h
+            .engine
+            .apply_frozen_settings(&session, &target)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code, "{thread}");
+    }
+    assert_eq!(
+        rpc_records(&h)
+            .iter()
+            .filter_map(|row| row["settings"]["threadId"].as_str())
+            .collect::<Vec<_>>(),
+        ["th_settings_no_effect"],
+    );
+}
+
+#[tokio::test]
+async fn set_model_with_effort_preserves_the_explicit_cli_effort() {
+    let h = start_connected().await;
+    h.engine
+        .set_model_with_effort(&key(), "target-model", Some("low"))
+        .await
+        .unwrap();
+    let actual = h.engine.read_frozen_settings(&key()).await.unwrap();
+    assert_eq!(actual.model, "target-model");
+    assert_eq!(actual.reasoning_effort.as_deref(), Some("low"));
+    assert_eq!(actual.permission, ":read-only");
+    assert_eq!(actual.approval_policy, "on-request");
 }
 
 #[tokio::test]

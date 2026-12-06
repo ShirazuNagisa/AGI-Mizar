@@ -35,6 +35,7 @@ pub mod activity;
 pub mod frames;
 pub mod git;
 pub mod net;
+pub mod operation_ledger;
 pub mod pairing;
 pub mod relay;
 pub mod server;

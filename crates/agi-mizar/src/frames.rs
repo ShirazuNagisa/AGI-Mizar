@@ -157,6 +157,14 @@ pub enum ErrorCode {
     AttachmentFailed,
     /// A peer asked for a directory outside the operator's remote allowlist.
     WorkspaceNotAllowed,
+    /// The settings revision no longer names the engine's current value.
+    SettingsConflict,
+    /// The engine could not provide an authoritative settings snapshot.
+    SettingsUnavailable,
+    /// This agent does not expose the requested settings authority.
+    SettingsUnsupported,
+    /// Stable prompt handoff lacks a proven frozen per-turn configuration.
+    QueueUnavailable,
 }
 
 impl ErrorCode {
@@ -190,12 +198,19 @@ impl ErrorCode {
             Self::AttachmentUnsupported => "ATTACHMENT_UNSUPPORTED",
             Self::AttachmentFailed => "ATTACHMENT_FAILED",
             Self::WorkspaceNotAllowed => "WORKSPACE_NOT_ALLOWED",
+            Self::SettingsConflict => "SETTINGS_CONFLICT",
+            Self::SettingsUnavailable => "SETTINGS_UNAVAILABLE",
+            Self::SettingsUnsupported => "SETTINGS_UNSUPPORTED",
+            Self::QueueUnavailable => "QUEUE_UNAVAILABLE",
         }
     }
 
     /// Whether the client may retry the same call.
     pub fn retryable(self) -> bool {
-        matches!(self, Self::RateLimited | Self::Internal)
+        matches!(
+            self,
+            Self::RateLimited | Self::Internal | Self::SettingsUnavailable
+        )
     }
 
     /// Map an engine failure's code onto a protocol code.

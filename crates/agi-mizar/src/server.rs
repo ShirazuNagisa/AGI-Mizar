@@ -22,6 +22,9 @@
 //! build does not have yet — uploads, file preview, workspace listing, activity,
 //! relay switching, push registration — say so instead of pretending.
 
+mod operation_service;
+mod session_service;
+
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
@@ -29,11 +32,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use agi_core::Core;
-use agi_engine::MAX_SLICE_BYTES;
+use agi_engine::{EngineError, PromptMode, PromptTurnObservation, MAX_SLICE_BYTES};
+use agi_engine::{FrozenPromptSettings, PromptEngineTurnReceipt, PromptTurnReceipt};
 use agi_protocol::domain::{
     AttachmentKind, Balance, InteractionKind, RecordKind, SessionKey, Wallet,
 };
-use agi_protocol::engine::EngineId;
+use agi_protocol::engine::{EngineId, ReadCapabilities, ReadCapability};
+use agi_protocol::settings::SessionSettingsConfiguration;
 use agi_protocol::usage::UsageContext;
 use agi_protocol::SessionState;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -41,7 +46,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{future::join_all, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 
@@ -50,12 +55,22 @@ use crate::frames::{
     SessionRow, SessionRowContext, WelcomeInput, HTTP_PREFIX, PAGE_BYTES_MAX, PROTOCOL_VERSION,
     WS_PATH,
 };
+use crate::operation_ledger::{
+    request_fingerprint, OperationKind, OperationRecord, OperationScope, OperationStatus,
+};
 use crate::pairing::{self, PairingCode};
 use crate::relay::RelayClient;
-use crate::store::{Device, DeviceStore};
+use crate::store::{Device, DeviceAccess, DeviceStore};
+
+use operation_service::{OperationService, OperationServiceError};
+use session_service::{SessionService, SettingsError};
 
 /// How many pairing attempts a minute are allowed.
 const PAIR_ATTEMPTS_PER_MINUTE: usize = 5;
+
+/// Discovery answers a phone's first-run question without letting one stalled
+/// adapter hold the whole `host.info` frame open.
+const READ_CAPABILITY_TIMEOUT: Duration = Duration::from_millis(750);
 
 /// The path a phone dials to exchange direct-path candidates.
 ///
@@ -127,6 +142,9 @@ pub struct MizarServer {
     /// tunnel) and the core's state subscription, both of which only exist after
     /// the listener is about to serve.
     stash: Mutex<Option<Arc<crate::stash::StashManager>>>,
+    /// Durable phone-originated operation keys, beside the device roster.
+    operations: Arc<OperationService>,
+    sessions: Arc<SessionService>,
 }
 
 /// Where the direct path listens, and the name a phone dials it by.
@@ -197,6 +215,18 @@ impl Drop for LiveSocket {
     }
 }
 
+/// Retires a read-only token on every disconnect path.
+struct BootstrapReadSocket {
+    store: Arc<DeviceStore>,
+    device: String,
+}
+
+impl Drop for BootstrapReadSocket {
+    fn drop(&mut self) {
+        let _ = self.store.revoke(&self.device);
+    }
+}
+
 /// The models a pairing client uses when it is not a phone.
 ///
 /// `/pair` believes whatever name and model the caller sends, which is what lets
@@ -224,7 +254,10 @@ fn is_a_phone(device: &Device) -> bool {
         // Peer tokens are minted by this host for another computer, and the peer
         // path writes its own hardware marker. The name filter above catches the
         // computer this roster belongs to; this catches the others.
-        if value.starts_with("peer:") || value.eq_ignore_ascii_case("agi-peer") {
+        if value.starts_with("peer:")
+            || value.starts_with("bootstrap-read:")
+            || value.eq_ignore_ascii_case("agi-peer")
+        {
             return false;
         }
         // A computer, under whatever name it signed in with: the account device
@@ -247,6 +280,26 @@ fn is_a_phone(device: &Device) -> bool {
         }
     }
     true
+}
+
+fn bootstrap_read_method_allowed(device: &Device, method: &str) -> bool {
+    if device
+        .model
+        .as_deref()
+        .and_then(crate::relay::engine_of_marker)
+        == Some(crate::relay::BOOTSTRAP_DISCOVERY_ENGINE)
+    {
+        return method == "host.info";
+    }
+    matches!(
+        method,
+        "host.info"
+            | "session.list"
+            | "workspace.list"
+            | "usage.overview"
+            | "model.catalog"
+            | "permissions.catalog"
+    )
 }
 
 impl agi_core::DeviceStatusSource for MizarServer {
@@ -430,9 +483,286 @@ impl agi_core::RelayStatusSource for MizarServer {
     }
 }
 
+fn read_capability<T>(result: Result<T, EngineError>) -> Option<ReadCapability> {
+    match result {
+        Ok(_) => Some(ReadCapability { supported: true }),
+        Err(EngineError::Unsupported { .. }) => Some(ReadCapability { supported: false }),
+        Err(_) => None,
+    }
+}
+
+async fn probe_read<T>(
+    future: impl std::future::Future<Output = Result<T, EngineError>>,
+) -> Option<ReadCapability> {
+    match tokio::time::timeout(READ_CAPABILITY_TIMEOUT, future).await {
+        Ok(result) => read_capability(result),
+        Err(_) => None,
+    }
+}
+
+async fn probe_model_capabilities(
+    engine: &dyn agi_engine::Engine,
+) -> (Option<ReadCapability>, Option<ReadCapability>) {
+    match tokio::time::timeout(READ_CAPABILITY_TIMEOUT, engine.model_catalog()).await {
+        Ok(Ok(catalog)) => {
+            let models = Some(ReadCapability { supported: true });
+            let reasoning_effort = catalog
+                .providers
+                .iter()
+                .flat_map(|provider| &provider.models)
+                .any(|model| !model.efforts.is_empty());
+            (
+                models,
+                Some(ReadCapability {
+                    supported: reasoning_effort,
+                }),
+            )
+        }
+        Ok(Err(EngineError::Unsupported { .. })) => (
+            Some(ReadCapability { supported: false }),
+            Some(ReadCapability { supported: false }),
+        ),
+        Ok(Err(_)) | Err(_) => (None, None),
+    }
+}
+
+async fn probe_settings_capability(
+    engine: &dyn agi_engine::Engine,
+    session: &SessionKey,
+) -> Option<ReadCapability> {
+    // DSH's authority is its live projection; the CLI adapters prove their
+    // boundary by returning a frozen settings snapshot for this exact session.
+    // A Claude Desktop session answers Unsupported here, so the capability is
+    // false rather than a promise the CLI path cannot keep.
+    if engine.id() == EngineId::Dsh {
+        return match tokio::time::timeout(READ_CAPABILITY_TIMEOUT, engine.usage(session)).await {
+            Ok(Ok(usage)) => (usage.model.is_some() || usage.permission_preset.is_some())
+                .then_some(ReadCapability { supported: true }),
+            Ok(Err(EngineError::Unsupported { .. })) => Some(ReadCapability { supported: false }),
+            Ok(Err(_)) | Err(_) => None,
+        };
+    }
+    if !matches!(engine.id(), EngineId::Claude | EngineId::Codex) {
+        return Some(ReadCapability { supported: false });
+    }
+    match tokio::time::timeout(
+        READ_CAPABILITY_TIMEOUT,
+        engine.read_frozen_settings(session),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Some(ReadCapability { supported: true }),
+        Ok(Err(EngineError::Unsupported { .. })) => Some(ReadCapability { supported: false }),
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
+async fn probe_queue_capability(
+    engine: &dyn agi_engine::Engine,
+    session: &SessionKey,
+) -> Option<ReadCapability> {
+    // A queue needs both the frozen settings boundary and the frozen turn
+    // submission that consumes it. DSH has the former only as a read refusal
+    // and no per-turn configuration on `session/prompt`, so it stays closed.
+    if !matches!(engine.id(), EngineId::Claude | EngineId::Codex) {
+        return Some(ReadCapability { supported: false });
+    }
+    match tokio::time::timeout(
+        READ_CAPABILITY_TIMEOUT,
+        engine.read_frozen_settings(session),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Some(ReadCapability { supported: true }),
+        Ok(Err(EngineError::Unsupported { .. })) => Some(ReadCapability { supported: false }),
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
+enum DurablePromptObservation {
+    Journal(PromptTurnReceipt),
+    Engine(PromptEngineTurnReceipt),
+    Unknown,
+}
+
+async fn observe_prompt(
+    engine: &dyn agi_engine::Engine,
+    session: &SessionKey,
+    request_id: &str,
+) -> Result<DurablePromptObservation, EngineError> {
+    let (journal, engine_turn) = tokio::join!(
+        engine.prompt_turn_observation(session, request_id),
+        engine.prompt_engine_turn_receipt(session, request_id),
+    );
+    let mut journal_supported = true;
+    match journal {
+        Ok(PromptTurnObservation::Observed { receipt }) => {
+            return Ok(DurablePromptObservation::Journal(receipt));
+        }
+        Ok(PromptTurnObservation::Unknown { .. }) => {}
+        Err(EngineError::Unsupported { .. }) => journal_supported = false,
+        Err(error) => return Err(error),
+    }
+    match engine_turn {
+        Ok(Some(receipt)) => Ok(DurablePromptObservation::Engine(receipt)),
+        Ok(None) => Ok(DurablePromptObservation::Unknown),
+        Err(EngineError::Unsupported { .. }) if journal_supported => {
+            Ok(DurablePromptObservation::Unknown)
+        }
+        Err(EngineError::Unsupported { .. }) => Err(EngineError::Unsupported {
+            engine: engine.id(),
+            feature: "PROMPT_TURN_RECEIPT",
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+async fn probe_read_capabilities(
+    engine: &dyn agi_engine::Engine,
+    session: Option<&SessionKey>,
+) -> ReadCapabilities {
+    if !engine.status().0 {
+        return ReadCapabilities::default();
+    }
+
+    let (workspaces, sessions, stats, (models, reasoning_effort), permissions, settings, queue) = tokio::join!(
+        probe_read(engine.workspaces()),
+        probe_read(engine.sessions()),
+        probe_read(engine.usage_history()),
+        probe_model_capabilities(engine),
+        probe_read(engine.permission_catalog()),
+        async {
+            match session {
+                Some(session) => probe_settings_capability(engine, session).await,
+                None => None,
+            }
+        },
+        async {
+            match session {
+                Some(session) => probe_queue_capability(engine, session).await,
+                None => None,
+            }
+        },
+    );
+
+    ReadCapabilities {
+        workspaces,
+        sessions,
+        stats,
+        models,
+        reasoning_effort,
+        permissions,
+        settings,
+        queue,
+    }
+}
+
+/// Checks a caller-owned planned session identity.
+///
+/// The wire's `sessionId` is normally an `engine:id` [`SessionKey`], and that
+/// engine prefix is advisory: it tells a reader which adapter owns the string
+/// and is added by the host, never sent to an engine. A planned id is the
+/// engine's own raw identity, so accepting a prefixed value here would ask the
+/// engine to create a session literally named `dsh:...` and then fail the
+/// exact-identity check on the way back.
+fn validate_planned_session_id(value: &str) -> Result<(), &'static str> {
+    if value.trim().is_empty() {
+        return Err("session.create sessionId must not be blank");
+    }
+    if value.chars().any(char::is_control) {
+        return Err("session.create sessionId must not contain control characters");
+    }
+    if value.contains(':') {
+        return Err("session.create sessionId must be a raw engine id without an engine prefix");
+    }
+    Ok(())
+}
+
+fn stable_operation_identity(device: &Device) -> Result<(Option<String>, String), ()> {
+    if let Some(marker) = device
+        .model
+        .as_deref()
+        .filter(|marker| marker.starts_with("account:"))
+    {
+        let parts: Vec<&str> = marker.split(':').collect();
+        if !matches!(parts.len(), 3 | 4)
+            || parts[1].is_empty()
+            || parts[2].is_empty()
+            || parts.get(3).is_some_and(|engine| engine.is_empty())
+        {
+            return Err(());
+        }
+        return Ok((Some(parts[1].to_string()), format!("phone:{}", parts[2])));
+    }
+    if let Some(marker) = device
+        .model
+        .as_deref()
+        .filter(|marker| marker.starts_with("peer:"))
+    {
+        let parts: Vec<&str> = marker.split(':').collect();
+        if !matches!(parts.len(), 3 | 4)
+            || parts[1].is_empty()
+            || parts[2].is_empty()
+            || parts.get(3).is_some_and(|engine| engine.is_empty())
+        {
+            return Err(());
+        }
+        return Ok((Some(parts[1].to_string()), format!("peer:{}", parts[2])));
+    }
+    Ok((None, format!("device:{}", device.id)))
+}
+
+fn operation_status_view(record: &OperationRecord) -> Value {
+    let status = match record.status {
+        OperationStatus::Reserved => "reserved",
+        OperationStatus::Accepted => "accepted",
+        OperationStatus::Enqueued => "enqueued",
+        OperationStatus::Running => "running",
+        OperationStatus::Completed => "completed",
+        OperationStatus::Failed => "failed",
+    };
+    let mut view = json!({
+        "operationId": record.operation_id,
+        "operationKind": record.kind,
+        "status": status,
+        "acceptedRevision": record.accepted_revision,
+    });
+    if let Some(result_id) = &record.result_id {
+        match record.kind {
+            OperationKind::SessionCreate => view["sessionId"] = json!(result_id),
+            OperationKind::SessionSettings => view["revision"] = json!(result_id),
+            OperationKind::QueueDispatch => {
+                view["requestId"] = json!(record.operation_id);
+                view["messageId"] = json!(result_id);
+            }
+        }
+    }
+    if let Some(failure_code) = &record.failure_code {
+        view["failureCode"] = json!(failure_code);
+    }
+    if let Some(receipt) = &record.turn_receipt {
+        view["requestId"] = json!(receipt.request_id);
+        view["messageId"] = json!(receipt.message_id);
+        view["turn"] = json!(receipt.turn);
+        view["turnId"] = json!(receipt.turn_id);
+        view["config"] = json!(receipt.config);
+        view["turnEnded"] = json!(receipt.turn_ended);
+        view["endReason"] = json!(receipt.end_reason);
+    }
+    if let Some(receipt) = &record.engine_turn_receipt {
+        view["requestId"] = json!(receipt.request_id);
+        view["messageId"] = json!(receipt.message_id);
+        view["turnId"] = json!(receipt.turn_id);
+        view["turnEnded"] = json!(receipt.turn_ended);
+    }
+    view
+}
+
 impl MizarServer {
     /// Build the server over a kernel and a device roster.
     pub fn new(core: Arc<Core>, store: Arc<DeviceStore>, home: impl Into<String>) -> Arc<Self> {
+        let operation_path = store.path().with_file_name("operation-ledger.json");
+        let settings_path = store.path().with_file_name("session-settings.json");
         Arc::new(Self {
             core,
             store,
@@ -457,6 +787,8 @@ impl MizarServer {
             peer_sessions_path: Mutex::new(None),
             activity_clocks: Mutex::new(std::collections::HashMap::new()),
             stash: Mutex::new(None),
+            operations: Arc::new(OperationService::new(operation_path)),
+            sessions: Arc::new(SessionService::new(settings_path)),
         })
     }
 
@@ -1241,6 +1573,160 @@ impl MizarServer {
         scope.is_none_or(|engine| session.engine == engine)
     }
 
+    /// Optional scope for one first-screen read.
+    ///
+    /// A self-hosted scanner token may have no token-level engine. Bootstrap
+    /// lets that authenticated phone name one per read. A token that already
+    /// carries an engine is authoritative and the payload cannot widen it.
+    fn bootstrap_scope(
+        &self,
+        scope: Option<EngineId>,
+        frame: &ClientFrame,
+    ) -> Result<Option<EngineId>, &'static str> {
+        self.payload_engine_scope(scope, frame, "bootstrapEngine")
+    }
+
+    fn operation_engine_scope(
+        &self,
+        scope: Option<EngineId>,
+        frame: &ClientFrame,
+    ) -> Result<Option<EngineId>, &'static str> {
+        self.payload_engine_scope(scope, frame, "engineId")
+    }
+
+    fn payload_engine_scope(
+        &self,
+        scope: Option<EngineId>,
+        frame: &ClientFrame,
+        field: &'static str,
+    ) -> Result<Option<EngineId>, &'static str> {
+        let Some(engine) = frame.payload.get(field) else {
+            return Ok(scope);
+        };
+        let Some(engine) = engine.as_str().and_then(EngineId::parse) else {
+            return Err("the requested engine is not supported");
+        };
+        if self.core.engine(engine).is_none() {
+            return Err("the requested engine is not hosted on this computer");
+        }
+        if scope.is_some_and(|authenticated| authenticated != engine) {
+            return Err("the requested engine conflicts with the authenticated engine scope");
+        }
+        Ok(Some(engine))
+    }
+
+    /// The exact durable operation scope this authenticated connection can use.
+    fn operation_scope(
+        &self,
+        device: &Device,
+        scope: Option<EngineId>,
+        session: Option<&SessionKey>,
+    ) -> Result<OperationScope, ()> {
+        let server_prefs = self.core.server_prefs();
+        let server = if server_prefs.is_self_hosted() {
+            let origin = agi_core::relay_probe::normalize_origin(server_prefs.origin_trimmed())
+                .map_err(|_| ())?;
+            format!("self-hosted:{origin}")
+        } else {
+            "official".to_string()
+        };
+        let (account, stable_device) = stable_operation_identity(device)?;
+        let engine = session.map(|session| session.engine).or(scope).ok_or(())?;
+        if self.core.engine(engine).is_none() {
+            return Err(());
+        }
+        Ok(OperationScope::new(
+            server,
+            account,
+            stable_device,
+            engine.as_str(),
+            session.map(ToString::to_string),
+        ))
+    }
+
+    fn operation_error(id: String, error: OperationServiceError) -> ServerFrame {
+        match error {
+            OperationServiceError::Invalid => ServerFrame::error(
+                Some(id),
+                ErrorCode::MalformedFrame,
+                "the operation id or request is invalid",
+            ),
+            OperationServiceError::Conflict => ServerFrame::error(
+                Some(id),
+                ErrorCode::MalformedFrame,
+                "the operation id was already used for a different request",
+            ),
+            OperationServiceError::Unavailable | OperationServiceError::Inconsistent => {
+                ServerFrame::error(
+                    Some(id),
+                    ErrorCode::RemoteError,
+                    "the desktop could not read or persist the operation state",
+                )
+            }
+        }
+    }
+
+    fn settings_error(id: String, error: SettingsError) -> ServerFrame {
+        match error {
+            SettingsError::Unavailable => ServerFrame::error(
+                Some(id),
+                ErrorCode::SettingsUnavailable,
+                "the engine could not provide authoritative session settings",
+            ),
+            SettingsError::Unsupported => ServerFrame::error(
+                Some(id),
+                ErrorCode::SettingsUnsupported,
+                "this agent does not expose authoritative session settings",
+            ),
+            SettingsError::Conflict => ServerFrame::error(
+                Some(id),
+                ErrorCode::SettingsConflict,
+                "the session settings changed before this operation was applied",
+            ),
+            SettingsError::NotApplied | SettingsError::Partial => ServerFrame::error(
+                Some(id),
+                ErrorCode::SettingsUnavailable,
+                "the engine did not atomically confirm the requested settings",
+            ),
+            SettingsError::Ambiguous => ServerFrame::error(
+                Some(id),
+                ErrorCode::SettingsUnavailable,
+                "the engine settings write has an unknown outcome",
+            ),
+        }
+    }
+
+    fn settings_failure_code(error: SettingsError) -> &'static str {
+        match error {
+            SettingsError::Unavailable | SettingsError::NotApplied | SettingsError::Partial => {
+                "SETTINGS_UNAVAILABLE"
+            }
+            SettingsError::Unsupported => "SETTINGS_UNSUPPORTED",
+            SettingsError::Conflict => "SETTINGS_CONFLICT",
+            SettingsError::Ambiguous => "SETTINGS_OUTCOME_UNKNOWN",
+        }
+    }
+
+    fn prompt_delivery_is_ambiguous(error: &EngineError) -> bool {
+        match error {
+            EngineError::NotConnected { .. } | EngineError::Timeout(_) => true,
+            EngineError::Upstream { code, .. } => matches!(
+                code.as_str(),
+                // Generic transport failures.
+                "NOT_CONNECTED" | "REMOTE_ERROR" | "TIMEOUT" | "LINK_CLOSED" | "CLOSED"
+                    // Claude: every code emitted after the child may have read
+                    // the frame. A retry must observe the original operation id
+                    // rather than starting a second child.
+                    | "CLAUDE_FROZEN_OPERATION_PENDING"
+                    | "CLAUDE_FROZEN_TURN_UNAVAILABLE"
+                    | "CLAUDE_FROZEN_TRANSCRIPT_UNCONFIRMED"
+                    | "CLAUDE_FROZEN_TURN_MISMATCH"
+                    | "CLAUDE_FROZEN_UPSTREAM_EXIT"
+            ),
+            EngineError::Unsupported { .. } | EngineError::UnknownSession(_) => false,
+        }
+    }
+
     /// One Mizar method call.
     async fn call(
         &self,
@@ -1249,6 +1735,15 @@ impl MizarServer {
         frame: &ClientFrame,
     ) -> ServerFrame {
         let id = frame.id.clone().unwrap_or_default();
+        if device.access == DeviceAccess::BootstrapRead
+            && !bootstrap_read_method_allowed(device, &frame.kind)
+        {
+            return ServerFrame::error(
+                Some(id),
+                ErrorCode::Unauthenticated,
+                "this token is limited to read-only onboarding methods",
+            );
+        }
 
         match frame.kind.as_str() {
             // The cheapest frame the phone can ask for, and the only one that
@@ -1295,19 +1790,68 @@ impl MizarServer {
                 // Which agents this computer serves, so the phone can ask which
                 // one to open instead of having to guess from a merged list. The
                 // keys are the wire names `EngineId::parse` accepts.
-                let engines: Vec<Value> = agi_protocol::engine::EngineId::all()
+                let session_snapshot = self.core.snapshot().sessions;
+                let available: Vec<_> = agi_protocol::engine::EngineId::all()
                     .into_iter()
                     .filter_map(|engine_id| {
-                        let engine = self.core.engine(engine_id)?;
-                        let (connected, detail) = engine.status();
-                        Some(json!({
-                            "id": engine_id.as_str(),
-                            "label": engine_id.label(),
-                            "connected": connected,
-                            "detail": detail,
-                        }))
+                        self.core.engine(engine_id).map(|engine| {
+                            let session = session_snapshot
+                                .iter()
+                                .find(|session| session.key.engine == engine_id)
+                                .map(|session| session.key.clone());
+                            (engine_id, engine, session)
+                        })
                     })
                     .collect();
+                let (probes, operations_ready, settings_state_ready) = tokio::join!(
+                    join_all(available.into_iter().map(
+                        |(engine_id, engine, session)| async move {
+                            let (connected, detail) = engine.status();
+                            let capabilities =
+                                probe_read_capabilities(engine.as_ref(), session.as_ref()).await;
+                            (engine_id, connected, detail, capabilities)
+                        }
+                    )),
+                    self.operations.ready(),
+                    self.sessions.ready(),
+                );
+                let settings_supported = probes.iter().any(|(_, _, _, capabilities)| {
+                    capabilities.settings == Some(ReadCapability { supported: true })
+                });
+                let queue_supported = probes.iter().any(|(_, _, _, capabilities)| {
+                    capabilities.queue == Some(ReadCapability { supported: true })
+                });
+                let engines: Vec<Value> = probes
+                    .into_iter()
+                    .map(|(engine_id, connected, detail, read_capabilities)| {
+                        json!({
+                        "id": engine_id.as_str(),
+                        "label": engine_id.label(),
+                        "connected": connected,
+                        "detail": detail,
+                        "capabilities": read_capabilities,
+                        })
+                    })
+                    .collect();
+                // These two bits describe methods this host implements. The
+                // per-engine fields above carry the actual current answers, so
+                // an offline agent is represented by an empty capability object
+                // plus `connected:false`, not by pretending this desktop is old.
+                capabilities.push("ios.bootstrap.v1");
+                capabilities.push("agent.capabilities.v1");
+                if settings_supported && settings_state_ready {
+                    capabilities.push("session.settings.v1");
+                }
+                if queue_supported && settings_state_ready {
+                    capabilities.push("session.queue.v1");
+                }
+                if operations_ready
+                    && EngineId::all()
+                        .into_iter()
+                        .any(|engine| self.core.engine(engine).is_some())
+                {
+                    capabilities.push("session.create.v1");
+                }
                 ServerFrame::ok(
                     id,
                     json!({
@@ -1345,18 +1889,27 @@ impl MizarServer {
             }
 
             "session.list" => {
+                let effective_scope = match self.bootstrap_scope(scope, frame) {
+                    Ok(scope) => scope,
+                    Err(message) => {
+                        return ServerFrame::error(Some(id), ErrorCode::MalformedFrame, message)
+                    }
+                };
                 // A client asking for the list is the moment to make it
                 // current: the store only moves on engine events, and an
                 // archive made in DSH's own GUI emits none. One persistence
                 // read per reader is the price of "refresh" being true.
-                self.core.refresh_sessions(EngineId::Dsh).await;
+                if effective_scope.is_none_or(|engine| engine == EngineId::Dsh) {
+                    self.core.refresh_sessions(EngineId::Dsh).await;
+                }
                 let snapshot = self.core.snapshot();
                 let activity = self.current_card().unwrap_or_default();
                 let items: Vec<SessionRow> = snapshot
                     .sessions
                     .iter()
                     .filter(|session| {
-                        Self::in_scope(scope, &session.key) && self.peer_owns(device, &session.key)
+                        Self::in_scope(effective_scope, &session.key)
+                            && self.peer_owns(device, &session.key)
                     })
                     .map(|session| SessionRow {
                         session_id: session.key.to_string(),
@@ -1882,9 +2435,15 @@ impl MizarServer {
             // `session.list` uses, so the two halves of one screen cannot
             // disagree about which agent is being looked at.
             "workspace.list" => {
+                let effective_scope = match self.bootstrap_scope(scope, frame) {
+                    Ok(scope) => scope,
+                    Err(message) => {
+                        return ServerFrame::error(Some(id), ErrorCode::MalformedFrame, message)
+                    }
+                };
                 let mut items = Vec::new();
                 let mut complete = true;
-                for engine_id in Self::visible_engines(scope) {
+                for engine_id in Self::visible_engines(effective_scope) {
                     let Some(engine) = self.core.engine(engine_id) else {
                         continue;
                     };
@@ -1967,13 +2526,19 @@ impl MizarServer {
             // the merged list; the default route comes from the first engine
             // that names one.
             "model.catalog" => {
+                let effective_scope = match self.bootstrap_scope(scope, frame) {
+                    Ok(scope) => scope,
+                    Err(message) => {
+                        return ServerFrame::error(Some(id), ErrorCode::MalformedFrame, message)
+                    }
+                };
                 let mut catalog = agi_protocol::catalog::ModelCatalog::default();
                 // An engine with no catalog concept is not a failure; one that
                 // broke is. An empty answer would be cached by the app until the
                 // next connection, while an error is retried when the picker
                 // opens.
                 let mut broken = false;
-                for engine_id in Self::visible_engines(scope) {
+                for engine_id in Self::visible_engines(effective_scope) {
                     let Some(engine) = self.core.engine(engine_id) else {
                         continue;
                     };
@@ -2110,7 +2675,13 @@ impl MizarServer {
             // the switch goes to the session's engine, so the first engine that
             // answers wins rather than merging two vocabularies.
             "permissions.catalog" => {
-                for engine_id in Self::visible_engines(scope) {
+                let effective_scope = match self.bootstrap_scope(scope, frame) {
+                    Ok(scope) => scope,
+                    Err(message) => {
+                        return ServerFrame::error(Some(id), ErrorCode::MalformedFrame, message)
+                    }
+                };
+                for engine_id in Self::visible_engines(effective_scope) {
                     let Some(engine) = self.core.engine(engine_id) else {
                         continue;
                     };
@@ -2128,10 +2699,164 @@ impl MizarServer {
                 )
             }
 
-            // Start a session. The phone names a directory, not a product, so the
-            // first engine that can take one answers.
+            // Query one durable operation in the authenticated connection's
+            // exact account/device/engine/session scope. A miss is unknown, not
+            // "never received"; cross-scope ids deliberately look the same as a
+            // miss so a phone cannot probe another account's work.
+            "session.operation.status" => {
+                let operation_id = match frame.payload.get("operationId") {
+                    Some(Value::String(operation_id)) => operation_id.clone(),
+                    _ => {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::MalformedFrame,
+                            "session.operation.status needs operationId",
+                        )
+                    }
+                };
+                let requested_scope = match self.operation_engine_scope(scope, frame) {
+                    Ok(scope) => scope,
+                    Err(message) => {
+                        return ServerFrame::error(Some(id), ErrorCode::MalformedFrame, message)
+                    }
+                };
+                let session = match frame.payload.get("sessionId") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => match text.parse::<SessionKey>() {
+                        Ok(key)
+                            if Self::in_scope(scope, &key)
+                                && requested_scope.is_none_or(|engine| engine == key.engine)
+                                && self.peer_owns(device, &key)
+                                && self
+                                    .core
+                                    .snapshot()
+                                    .sessions
+                                    .iter()
+                                    .any(|session| session.key == key) =>
+                        {
+                            Some(key)
+                        }
+                        _ => {
+                            return ServerFrame::ok(
+                                id,
+                                json!({ "operationId": operation_id, "status": "unknown" }),
+                            )
+                        }
+                    },
+                    Some(_) => {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::MalformedFrame,
+                            "session.operation.status sessionId must be a string",
+                        )
+                    }
+                };
+                let scope_for_operation = session
+                    .as_ref()
+                    .map(|session| session.engine)
+                    .or(requested_scope);
+                let operation_scope =
+                    match self.operation_scope(device, scope_for_operation, session.as_ref()) {
+                        Ok(scope) => scope,
+                        Err(()) => {
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::MalformedFrame,
+                                "session.operation.status needs an exact engine or visible session",
+                            )
+                        }
+                    };
+                match self
+                    .operations
+                    .status(&operation_scope, &operation_id)
+                    .await
+                {
+                    Ok(Some(record)) if record.kind == OperationKind::QueueDispatch => {
+                        let session = record
+                            .scope
+                            .session
+                            .as_deref()
+                            .and_then(|session| session.parse::<SessionKey>().ok());
+                        let Some(session_key) = session else {
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::RemoteError,
+                                "the queue operation has no valid session scope",
+                            );
+                        };
+                        let Some(engine) = self.core.engine(session_key.engine) else {
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::RemoteError,
+                                "the queue operation's engine is unavailable",
+                            );
+                        };
+                        match observe_prompt(engine.as_ref(), &session_key, &operation_id).await {
+                            Ok(DurablePromptObservation::Journal(receipt)) => {
+                                match self
+                                    .operations
+                                    .record_turn_receipt(&operation_scope, &operation_id, receipt)
+                                    .await
+                                {
+                                    Ok(record) => {
+                                        ServerFrame::ok(id, operation_status_view(&record))
+                                    }
+                                    Err(error) => Self::operation_error(id, error),
+                                }
+                            }
+                            Ok(DurablePromptObservation::Engine(receipt)) => {
+                                match self
+                                    .operations
+                                    .record_engine_turn_receipt(
+                                        &operation_scope,
+                                        &operation_id,
+                                        receipt,
+                                    )
+                                    .await
+                                {
+                                    Ok(record) => {
+                                        ServerFrame::ok(id, operation_status_view(&record))
+                                    }
+                                    Err(error) => Self::operation_error(id, error),
+                                }
+                            }
+                            Ok(DurablePromptObservation::Unknown) => {
+                                let mut view = operation_status_view(&record);
+                                view["requestId"] = json!(operation_id);
+                                ServerFrame::ok(id, view)
+                            }
+                            Err(error) => ServerFrame::error(
+                                Some(id),
+                                ErrorCode::from_engine(error.code()),
+                                error.to_string(),
+                            ),
+                        }
+                    }
+                    Ok(Some(record)) => ServerFrame::ok(id, operation_status_view(&record)),
+                    Ok(None) => ServerFrame::ok(
+                        id,
+                        json!({ "operationId": operation_id, "status": "unknown" }),
+                    ),
+                    Err(error) => Self::operation_error(id, error),
+                }
+            }
+
+            // Start a session. Without an operation id this keeps the legacy
+            // first-engine-wins behaviour. A durable operation requires one
+            // authenticated engine scope so its id can never drift to another
+            // account, device, server, or agent.
             "session.create" => {
-                let cwd = frame.payload.get("cwd").and_then(Value::as_str);
+                let cwd = match frame.payload.get("cwd") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(cwd)) => Some(cwd.as_str()),
+                    Some(_) => {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::MalformedFrame,
+                            "session.create cwd must be a string",
+                        )
+                    }
+                };
                 let peer = Self::peer_key(device).is_some();
                 if peer && !cwd.is_some_and(|path| self.core.remote_workspace_allowed(path)) {
                     return ServerFrame::error(
@@ -2140,6 +2865,246 @@ impl MizarServer {
                         "a peer may only start work in the operator's remote workspaces",
                     );
                 }
+
+                let planned_session_id = match frame.payload.get("sessionId") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(session_id)) => {
+                        if let Err(message) = validate_planned_session_id(session_id) {
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::MalformedFrame,
+                                message,
+                            );
+                        }
+                        Some(session_id.clone())
+                    }
+                    Some(_) => {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::MalformedFrame,
+                            "session.create sessionId must be a string",
+                        )
+                    }
+                };
+
+                let operation_id = match frame.payload.get("operationId") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(operation_id)) => Some(operation_id.clone()),
+                    Some(_) => {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::MalformedFrame,
+                            "session.create operationId must be a string",
+                        )
+                    }
+                };
+
+                if operation_id.is_none() && planned_session_id.is_some() {
+                    // A planned identity is only meaningful beside the durable
+                    // operation that owns it: without a ledger key the next
+                    // retry has nothing to replay and would ask the engine to
+                    // create a second session under the same name.
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.create sessionId requires an operationId",
+                    );
+                }
+
+                if let Some(operation_id) = operation_id {
+                    let requested_scope = match self.operation_engine_scope(scope, frame) {
+                        Ok(scope) => scope,
+                        Err(message) => {
+                            return ServerFrame::error(Some(id), ErrorCode::MalformedFrame, message)
+                        }
+                    };
+                    let operation_scope = match self.operation_scope(device, requested_scope, None)
+                    {
+                        Ok(scope) => scope,
+                        Err(()) => {
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::MalformedFrame,
+                                "session.create operationId needs an exact engine scope",
+                            )
+                        }
+                    };
+                    // The planned identity is part of the request's meaning:
+                    // the same operation must never replay under a different
+                    // caller-owned session, and an absent field keeps the
+                    // exact fingerprint older ledgers already hold.
+                    let mut canonical = json!({
+                        "kind": "session.create",
+                        "cwd": cwd,
+                    });
+                    if let Some(session_id) = planned_session_id.as_deref() {
+                        canonical["sessionId"] = json!(session_id);
+                    }
+                    let fingerprint = request_fingerprint(
+                        &serde_json::to_vec(&canonical).expect("the create fingerprint is JSON"),
+                    );
+                    let begun = match self
+                        .operations
+                        .begin_create(operation_scope.clone(), operation_id.clone(), fingerprint)
+                        .await
+                    {
+                        Ok(begun) => begun,
+                        Err(error) => return Self::operation_error(id, error),
+                    };
+
+                    match begun.record.status {
+                        OperationStatus::Completed => {
+                            let Some(result_id) = begun.record.result_id else {
+                                return ServerFrame::error(
+                                    Some(id),
+                                    ErrorCode::RemoteError,
+                                    "the completed session operation has no session id",
+                                );
+                            };
+                            let Ok(key) = result_id.parse::<SessionKey>() else {
+                                return ServerFrame::error(
+                                    Some(id),
+                                    ErrorCode::RemoteError,
+                                    "the completed session operation has an invalid session id",
+                                );
+                            };
+                            self.record_peer_session(device, &key);
+                            return ServerFrame::ok(
+                                id,
+                                json!({
+                                    "sessionId": key.to_string(),
+                                    "operationId": operation_id,
+                                    "status": "completed",
+                                }),
+                            );
+                        }
+                        OperationStatus::Failed => {
+                            let failure_code = begun
+                                .record
+                                .failure_code
+                                .as_deref()
+                                .unwrap_or("REMOTE_ERROR");
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::from_engine(failure_code),
+                                format!("session.create previously failed: {failure_code}"),
+                            );
+                        }
+                        OperationStatus::Running
+                        | OperationStatus::Enqueued
+                        | OperationStatus::Reserved
+                        | OperationStatus::Accepted
+                            if !begun.execute =>
+                        {
+                            return ServerFrame::ok(
+                                id,
+                                json!({
+                                    "accepted": true,
+                                    "operationId": operation_id,
+                                    "status": "running",
+                                }),
+                            );
+                        }
+                        OperationStatus::Running => {}
+                        OperationStatus::Enqueued
+                        | OperationStatus::Reserved
+                        | OperationStatus::Accepted => {
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::RemoteError,
+                                "the session operation could not advance safely",
+                            )
+                        }
+                    }
+
+                    let engine_id = EngineId::parse(&operation_scope.engine).ok_or_else(|| {
+                        ServerFrame::error(
+                            Some(id.clone()),
+                            ErrorCode::RemoteError,
+                            "the session operation has an invalid engine",
+                        )
+                    });
+                    let engine_id = match engine_id {
+                        Ok(engine_id) => engine_id,
+                        Err(error) => return error,
+                    };
+                    let Some(engine) = self.core.engine(engine_id) else {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::RemoteError,
+                            "the session operation's engine is unavailable",
+                        );
+                    };
+                    let created = match planned_session_id.as_deref() {
+                        Some(planned) => match engine.create_with_session_id(cwd, planned).await {
+                            Ok(key) => {
+                                // The adapter owns this contract, but the ledger
+                                // must never record a completed operation whose
+                                // identity is not the one the caller planned.
+                                if key.engine != engine_id || key.id != planned {
+                                    let message = format!(
+                                        "the engine created {key} instead of the planned {engine_id}:{planned}"
+                                    );
+                                    if let Err(ledger_error) = self
+                                        .operations
+                                        .fail(
+                                            &operation_scope,
+                                            &operation_id,
+                                            "SESSION_IDENTITY_MISMATCH",
+                                        )
+                                        .await
+                                    {
+                                        return Self::operation_error(id, ledger_error);
+                                    }
+                                    return ServerFrame::error(
+                                        Some(id),
+                                        ErrorCode::RemoteError,
+                                        message,
+                                    );
+                                }
+                                Ok(key)
+                            }
+                            Err(error) => Err(error),
+                        },
+                        None => engine.create(cwd).await,
+                    };
+                    return match created {
+                        Ok(key) => {
+                            let result_id = key.to_string();
+                            if let Err(error) = self
+                                .operations
+                                .complete(&operation_scope, &operation_id, result_id.clone())
+                                .await
+                            {
+                                return Self::operation_error(id, error);
+                            }
+                            self.record_peer_session(device, &key);
+                            ServerFrame::ok(
+                                id,
+                                json!({
+                                    "sessionId": result_id,
+                                    "operationId": operation_id,
+                                    "status": "completed",
+                                }),
+                            )
+                        }
+                        Err(error) => {
+                            if let Err(ledger_error) = self
+                                .operations
+                                .fail(&operation_scope, &operation_id, error.code())
+                                .await
+                            {
+                                return Self::operation_error(id, ledger_error);
+                            }
+                            ServerFrame::error(
+                                Some(id),
+                                ErrorCode::from_engine(error.code()),
+                                error.to_string(),
+                            )
+                        }
+                    };
+                }
+
                 let mut last: Option<ServerFrame> = None;
                 for engine_id in Self::visible_engines(scope) {
                     let Some(engine) = self.core.engine(engine_id) else {
@@ -2206,6 +3171,45 @@ impl MizarServer {
             // together (a date two agents worked on is one row), so this is a
             // pass-through rather than a second accumulation.
             "usage.overview" => {
+                let effective_scope = match self.bootstrap_scope(scope, frame) {
+                    Ok(scope) => scope,
+                    Err(message) => {
+                        return ServerFrame::error(Some(id), ErrorCode::MalformedFrame, message)
+                    }
+                };
+                if let Some(engine_id) = effective_scope {
+                    let Some(engine) = self.core.engine(engine_id) else {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::RemoteError,
+                            "the requested engine is unavailable",
+                        );
+                    };
+                    let days = match engine.usage_history().await {
+                        Ok(days) => days,
+                        Err(error) => {
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::from_engine(error.code()),
+                                error.to_string(),
+                            )
+                        }
+                    };
+                    let sessions = self
+                        .core
+                        .snapshot()
+                        .sessions
+                        .into_iter()
+                        .filter(|session| {
+                            session.key.engine == engine_id && session.parent.is_none()
+                        })
+                        .count() as u64;
+                    let overview = agi_protocol::api::UsageOverview { sessions, days };
+                    return ServerFrame::ok(
+                        id,
+                        serde_json::to_value(overview).unwrap_or(Value::Null),
+                    );
+                }
                 let response = self
                     .core
                     .dispatch(agi_protocol::api::Command::UsageOverview)
@@ -2652,6 +3656,7 @@ impl MizarServer {
                 let Some(engine) = self.core.engine(key.engine) else {
                     return ServerFrame::error(Some(id), ErrorCode::RemoteError, "no such engine");
                 };
+                let _guard = self.sessions.lock_session(&key).await;
                 // Resolved before the engine sees them: ownership, session and
                 // expiry are checked here, and the record is spent by this call.
                 let attachments = if attachment_ids.is_empty() {
@@ -2694,6 +3699,596 @@ impl MizarServer {
                         ErrorCode::from_engine(error.code()),
                         error.to_string(),
                     ),
+                }
+            }
+
+            "session.queue.dispatch" => {
+                let Some(key) = self.scoped_session_of(device, scope, frame) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.queue.dispatch needs a sessionId",
+                    );
+                };
+                let Some(operation_id) = frame
+                    .payload
+                    .get("operationId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.queue.dispatch needs operationId",
+                    );
+                };
+                let Some(expected_revision) = frame
+                    .payload
+                    .get("expectedRevision")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.queue.dispatch needs expectedRevision as a string",
+                    );
+                };
+                let Some(configuration) =
+                    frame
+                        .payload
+                        .get("configuration")
+                        .cloned()
+                        .and_then(|value| {
+                            serde_json::from_value::<SessionSettingsConfiguration>(value).ok()
+                        })
+                else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.queue.dispatch needs frozen configuration",
+                    );
+                };
+                let text = frame
+                    .payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let attachment_ids: Vec<String> = frame
+                    .payload
+                    .get("attachmentIds")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|row| row.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if text.trim().is_empty() && attachment_ids.is_empty() {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.queue.dispatch needs text or an attachment",
+                    );
+                }
+                let mode = match frame
+                    .payload
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("queue")
+                {
+                    "queue" => PromptMode::Queue,
+                    "steer" => PromptMode::Steer,
+                    _ => {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::MalformedFrame,
+                            "session.queue.dispatch mode must be queue or steer",
+                        )
+                    }
+                };
+                let operation_scope = match self.operation_scope(device, scope, Some(&key)) {
+                    Ok(scope) => scope,
+                    Err(()) => {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::MalformedFrame,
+                            "session.queue.dispatch needs an exact session scope",
+                        )
+                    }
+                };
+                let fingerprint = request_fingerprint(
+                    &serde_json::to_vec(&json!({
+                        "kind": "session.queue.dispatch",
+                        "expectedRevision": expected_revision,
+                        "configuration": configuration,
+                        "text": text,
+                        "attachmentIds": attachment_ids,
+                        "mode": mode.as_str(),
+                    }))
+                    .expect("the dispatch fingerprint is JSON"),
+                );
+                let _guard = self.sessions.lock_session(&key).await;
+                let existing = match self
+                    .operations
+                    .status(&operation_scope, &operation_id)
+                    .await
+                {
+                    Ok(existing) => existing,
+                    Err(error) => return Self::operation_error(id, error),
+                };
+                if let Some(record) = existing {
+                    if record.kind != OperationKind::QueueDispatch
+                        || record.request_fingerprint != fingerprint
+                    {
+                        return Self::operation_error(id, OperationServiceError::Conflict);
+                    }
+                    match record.status {
+                        OperationStatus::Completed => {
+                            return ServerFrame::ok(id, operation_status_view(&record));
+                        }
+                        OperationStatus::Failed => {
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::from_engine(
+                                    record.failure_code.as_deref().unwrap_or("REMOTE_ERROR"),
+                                ),
+                                "session.queue.dispatch previously failed",
+                            );
+                        }
+                        OperationStatus::Enqueued | OperationStatus::Running => {
+                            let Some(engine) = self.core.engine(key.engine) else {
+                                return ServerFrame::error(
+                                    Some(id),
+                                    ErrorCode::RemoteError,
+                                    "no such engine",
+                                );
+                            };
+                            return match observe_prompt(engine.as_ref(), &key, &operation_id).await
+                            {
+                                Ok(DurablePromptObservation::Journal(receipt)) => {
+                                    match self
+                                        .operations
+                                        .record_turn_receipt(
+                                            &operation_scope,
+                                            &operation_id,
+                                            receipt,
+                                        )
+                                        .await
+                                    {
+                                        Ok(record) => {
+                                            ServerFrame::ok(id, operation_status_view(&record))
+                                        }
+                                        Err(error) => Self::operation_error(id, error),
+                                    }
+                                }
+                                Ok(DurablePromptObservation::Engine(receipt)) => {
+                                    match self
+                                        .operations
+                                        .record_engine_turn_receipt(
+                                            &operation_scope,
+                                            &operation_id,
+                                            receipt,
+                                        )
+                                        .await
+                                    {
+                                        Ok(record) => {
+                                            ServerFrame::ok(id, operation_status_view(&record))
+                                        }
+                                        Err(error) => Self::operation_error(id, error),
+                                    }
+                                }
+                                Ok(DurablePromptObservation::Unknown) => {
+                                    let mut view = operation_status_view(&record);
+                                    view["requestId"] = json!(operation_id);
+                                    ServerFrame::ok(id, view)
+                                }
+                                Err(error) => ServerFrame::ok(
+                                    id,
+                                    json!({
+                                        "operationId": operation_id,
+                                        "status": "unknown",
+                                        "requestId": operation_id,
+                                        "observationError": error.code(),
+                                    }),
+                                ),
+                            };
+                        }
+                        OperationStatus::Reserved => {}
+                        OperationStatus::Accepted => {
+                            return ServerFrame::ok(
+                                id,
+                                json!({
+                                    "operationId": operation_id,
+                                    "requestId": operation_id,
+                                    "status": "unknown",
+                                }),
+                            )
+                        }
+                    }
+                }
+                if self.core.engine(key.engine).is_none() {
+                    return ServerFrame::error(Some(id), ErrorCode::RemoteError, "no such engine");
+                }
+                // Only a CLI adapter whose frozen settings boundary answers for
+                // this exact session may enter the queue. DSH has no per-turn
+                // frozen configuration on `session/prompt`; a Claude Desktop
+                // session refuses the boundary because another process owns it.
+                // In both cases the phone gets a refusal, never the legacy
+                // prompt path.
+                if key.engine == EngineId::Dsh {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::QueueUnavailable,
+                        "this agent has no proven frozen turn configuration boundary",
+                    );
+                }
+                if key.engine == EngineId::Claude {
+                    if mode != PromptMode::Queue {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::QueueUnavailable,
+                            "the Claude CLI frozen boundary supports queue mode only",
+                        );
+                    }
+                    let Some(engine) = self.core.engine(key.engine) else {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::RemoteError,
+                            "no such engine",
+                        );
+                    };
+                    match engine.read_frozen_settings(&key).await {
+                        Ok(_) => {}
+                        Err(EngineError::Unsupported { .. }) => {
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::QueueUnavailable,
+                                "this Claude session has no applicable frozen turn contract",
+                            )
+                        }
+                        Err(error) => {
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::from_engine(error.code()),
+                                error.to_string(),
+                            )
+                        }
+                    }
+                }
+                let begun = match self
+                    .operations
+                    .begin(
+                        operation_scope.clone(),
+                        OperationKind::QueueDispatch,
+                        operation_id.clone(),
+                        fingerprint,
+                        0,
+                    )
+                    .await
+                {
+                    Ok(begun) => begun,
+                    Err(error) => return Self::operation_error(id, error),
+                };
+                if !begun.execute {
+                    return ServerFrame::ok(
+                        id,
+                        json!({
+                            "operationId": operation_id,
+                            "requestId": operation_id,
+                            "status": "unknown",
+                        }),
+                    );
+                }
+                if let Err(error) = self.sessions.wait_until_idle(&self.core, &key).await {
+                    let _ = self
+                        .operations
+                        .fail(
+                            &operation_scope,
+                            &operation_id,
+                            MizarServer::settings_failure_code(error),
+                        )
+                        .await;
+                    return Self::settings_error(id, error);
+                }
+                let current = match self
+                    .sessions
+                    .read_settings(&self.core, &key, &operation_scope)
+                    .await
+                {
+                    Ok(settings) => settings,
+                    Err(error) => return Self::settings_error(id, error),
+                };
+                if current.revision != expected_revision || current.configuration != configuration {
+                    let _ = self
+                        .operations
+                        .fail(&operation_scope, &operation_id, "SETTINGS_CONFLICT")
+                        .await;
+                    return Self::settings_error(id, SettingsError::Conflict);
+                }
+                let Some(engine) = self.core.engine(key.engine) else {
+                    return ServerFrame::error(Some(id), ErrorCode::RemoteError, "no such engine");
+                };
+                let attachments = if attachment_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    match self.uploads.resolve_for_prompt(
+                        &device.id,
+                        &key.to_string(),
+                        &attachment_ids,
+                    ) {
+                        Ok(attachments) => attachments,
+                        Err(error) => {
+                            let _ = self
+                                .operations
+                                .fail(&operation_scope, &operation_id, "ATTACHMENT_UNAVAILABLE")
+                                .await;
+                            return upload_error(Some(id), error);
+                        }
+                    }
+                };
+                if !attachments.is_empty() && !engine.supports_attachments() {
+                    let _ = self
+                        .operations
+                        .fail(&operation_scope, &operation_id, "ATTACHMENT_UNSUPPORTED")
+                        .await;
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::AttachmentUnsupported,
+                        "this engine cannot carry an attachment",
+                    );
+                }
+                if matches!(key.engine, EngineId::Codex | EngineId::Claude) {
+                    let label = match key.engine {
+                        EngineId::Claude => "Claude Code",
+                        _ => "Codex",
+                    };
+                    let code_prefix = match key.engine {
+                        EngineId::Claude => "CLAUDE",
+                        _ => "CODEX",
+                    };
+                    let live = match engine.read_frozen_settings(&key).await {
+                        Ok(settings) => settings,
+                        Err(error) => {
+                            if Self::prompt_delivery_is_ambiguous(&error) {
+                                return ServerFrame::ok(
+                                    id,
+                                    json!({
+                                        "operationId": operation_id,
+                                        "requestId": operation_id,
+                                        "status": "unknown",
+                                    }),
+                                );
+                            }
+                            if key.engine == EngineId::Claude
+                                && matches!(error, EngineError::Unsupported { .. })
+                            {
+                                let _ = self
+                                    .operations
+                                    .fail(&operation_scope, &operation_id, "QUEUE_UNAVAILABLE")
+                                    .await;
+                                return ServerFrame::error(
+                                    Some(id),
+                                    ErrorCode::QueueUnavailable,
+                                    "this Claude session has no applicable frozen turn contract",
+                                );
+                            }
+                            let _ = self
+                                .operations
+                                .fail(&operation_scope, &operation_id, error.code())
+                                .await;
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::from_engine(error.code()),
+                                error.to_string(),
+                            );
+                        }
+                    };
+                    let Some(model) = configuration.model.as_ref() else {
+                        let _ = self
+                            .operations
+                            .fail(
+                                &operation_scope,
+                                &operation_id,
+                                &format!("{code_prefix}_FROZEN_MODEL_REQUIRED"),
+                            )
+                            .await;
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::MalformedFrame,
+                            format!("{label} queueing needs a frozen model"),
+                        );
+                    };
+                    let Some(permission) = configuration.permission_preset.as_deref() else {
+                        let _ = self
+                            .operations
+                            .fail(
+                                &operation_scope,
+                                &operation_id,
+                                &format!("{code_prefix}_FROZEN_PERMISSION_REQUIRED"),
+                            )
+                            .await;
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::MalformedFrame,
+                            format!("{label} queueing needs a frozen permission profile"),
+                        );
+                    };
+                    if model.provider != live.provider {
+                        let _ = self
+                            .operations
+                            .fail(
+                                &operation_scope,
+                                &operation_id,
+                                &format!("{code_prefix}_FROZEN_PROVIDER_CHANGED"),
+                            )
+                            .await;
+                        return Self::settings_error(id, SettingsError::Conflict);
+                    }
+                    let frozen = FrozenPromptSettings {
+                        provider: live.provider,
+                        model: model.model.clone(),
+                        reasoning_effort: model.reasoning_effort.clone(),
+                        permission: permission.to_string(),
+                        approval_policy: live.approval_policy,
+                    };
+                    return match engine
+                        .prompt_with_frozen_settings(
+                            &key,
+                            text,
+                            &attachments,
+                            mode,
+                            &operation_id,
+                            &frozen,
+                        )
+                        .await
+                    {
+                        Ok(receipt) => {
+                            if !attachment_ids.is_empty() {
+                                self.uploads
+                                    .consume(&device.id, &key.to_string(), &attachment_ids);
+                            }
+                            if let Err(error) = self
+                                .operations
+                                .mark_enqueued(
+                                    &operation_scope,
+                                    &operation_id,
+                                    receipt.request_id.clone(),
+                                )
+                                .await
+                            {
+                                return Self::operation_error(id, error);
+                            }
+                            match self
+                                .operations
+                                .record_engine_turn_receipt(
+                                    &operation_scope,
+                                    &operation_id,
+                                    receipt,
+                                )
+                                .await
+                            {
+                                Ok(record) => ServerFrame::ok(id, operation_status_view(&record)),
+                                Err(error) => Self::operation_error(id, error),
+                            }
+                        }
+                        Err(error) if Self::prompt_delivery_is_ambiguous(&error) => {
+                            ServerFrame::ok(
+                                id,
+                                json!({
+                                    "operationId": operation_id,
+                                    "requestId": operation_id,
+                                    "status": "unknown",
+                                    "retryable": false,
+                                }),
+                            )
+                        }
+                        Err(error) => {
+                            let _ = self
+                                .operations
+                                .fail(&operation_scope, &operation_id, error.code())
+                                .await;
+                            ServerFrame::error(
+                                Some(id),
+                                ErrorCode::from_engine(error.code()),
+                                error.to_string(),
+                            )
+                        }
+                    };
+                }
+                match engine
+                    .prompt_with_operation_id(&key, text, &attachments, mode, &operation_id)
+                    .await
+                {
+                    Ok(acceptance) => {
+                        if !attachment_ids.is_empty() {
+                            self.uploads
+                                .consume(&device.id, &key.to_string(), &attachment_ids);
+                        }
+                        if let Err(error) = self
+                            .operations
+                            .mark_enqueued(
+                                &operation_scope,
+                                &operation_id,
+                                acceptance.request_id.clone(),
+                            )
+                            .await
+                        {
+                            return Self::operation_error(id, error);
+                        }
+                        match observe_prompt(engine.as_ref(), &key, &acceptance.request_id).await {
+                            Ok(DurablePromptObservation::Journal(receipt)) => {
+                                match self
+                                    .operations
+                                    .record_turn_receipt(&operation_scope, &operation_id, receipt)
+                                    .await
+                                {
+                                    Ok(record) => {
+                                        ServerFrame::ok(id, operation_status_view(&record))
+                                    }
+                                    Err(error) => Self::operation_error(id, error),
+                                }
+                            }
+                            Ok(DurablePromptObservation::Engine(receipt)) => {
+                                match self
+                                    .operations
+                                    .record_engine_turn_receipt(
+                                        &operation_scope,
+                                        &operation_id,
+                                        receipt,
+                                    )
+                                    .await
+                                {
+                                    Ok(record) => {
+                                        ServerFrame::ok(id, operation_status_view(&record))
+                                    }
+                                    Err(error) => Self::operation_error(id, error),
+                                }
+                            }
+                            Ok(DurablePromptObservation::Unknown) => ServerFrame::ok(
+                                id,
+                                json!({
+                                    "accepted": true,
+                                    "operationId": operation_id,
+                                    "requestId": acceptance.request_id,
+                                    "status": "running",
+                                }),
+                            ),
+                            Err(error) => ServerFrame::ok(
+                                id,
+                                json!({
+                                    "accepted": true,
+                                    "operationId": operation_id,
+                                    "requestId": acceptance.request_id,
+                                    "status": "running",
+                                    "observationError": error.code(),
+                                }),
+                            ),
+                        }
+                    }
+                    Err(error) if Self::prompt_delivery_is_ambiguous(&error) => ServerFrame::ok(
+                        id,
+                        json!({
+                            "operationId": operation_id,
+                            "requestId": operation_id,
+                            "status": "unknown",
+                            "retryable": false,
+                        }),
+                    ),
+                    Err(error) => {
+                        if let Err(ledger_error) = self
+                            .operations
+                            .fail(&operation_scope, &operation_id, error.code())
+                            .await
+                        {
+                            return Self::operation_error(id, ledger_error);
+                        }
+                        ServerFrame::error(
+                            Some(id),
+                            ErrorCode::from_engine(error.code()),
+                            error.to_string(),
+                        )
+                    }
                 }
             }
 
@@ -2889,6 +4484,287 @@ impl MizarServer {
                 }
             }
 
+            "session.settings.get" => {
+                let Some(key) = self.scoped_session_of(device, scope, frame) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.settings.get needs a sessionId",
+                    );
+                };
+                let operation_scope = match self.operation_scope(device, scope, Some(&key)) {
+                    Ok(scope) => scope,
+                    Err(()) => {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::MalformedFrame,
+                            "session.settings.get needs an exact session scope",
+                        )
+                    }
+                };
+                let _guard = self.sessions.lock_session(&key).await;
+                match self
+                    .sessions
+                    .read_settings(&self.core, &key, &operation_scope)
+                    .await
+                {
+                    Ok(settings) => {
+                        ServerFrame::ok(id, serde_json::to_value(settings).unwrap_or(Value::Null))
+                    }
+                    Err(error) => Self::settings_error(id, error),
+                }
+            }
+
+            "session.settings.apply" => {
+                let Some(key) = self.scoped_session_of(device, scope, frame) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.settings.apply needs a sessionId",
+                    );
+                };
+                let Some(operation_id) = frame
+                    .payload
+                    .get("operationId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.settings.apply needs operationId",
+                    );
+                };
+                let Some(expected_revision) = frame
+                    .payload
+                    .get("expectedRevision")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.settings.apply needs expectedRevision as a string",
+                    );
+                };
+                let Some(configuration) =
+                    frame
+                        .payload
+                        .get("configuration")
+                        .cloned()
+                        .and_then(|value| {
+                            serde_json::from_value::<SessionSettingsConfiguration>(value).ok()
+                        })
+                else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.settings.apply needs a valid configuration",
+                    );
+                };
+                let operation_scope = match self.operation_scope(device, scope, Some(&key)) {
+                    Ok(scope) => scope,
+                    Err(()) => {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::MalformedFrame,
+                            "session.settings.apply needs an exact session scope",
+                        )
+                    }
+                };
+                let fingerprint = request_fingerprint(
+                    &serde_json::to_vec(&json!({
+                        "kind": "session.settings.apply",
+                        "expectedRevision": expected_revision,
+                        "configuration": configuration,
+                    }))
+                    .expect("the settings fingerprint is JSON"),
+                );
+                let _guard = self.sessions.lock_session(&key).await;
+                let existing = match self
+                    .operations
+                    .status(&operation_scope, &operation_id)
+                    .await
+                {
+                    Ok(existing) => existing,
+                    Err(error) => return Self::operation_error(id, error),
+                };
+                if let Some(record) = &existing {
+                    if record.kind != OperationKind::SessionSettings
+                        || record.request_fingerprint != fingerprint
+                    {
+                        return Self::operation_error(id, OperationServiceError::Conflict);
+                    }
+                    match record.status {
+                        OperationStatus::Completed => {
+                            return ServerFrame::ok(id, operation_status_view(record));
+                        }
+                        OperationStatus::Failed => {
+                            let code = record
+                                .failure_code
+                                .as_deref()
+                                .unwrap_or("SETTINGS_UNAVAILABLE");
+                            let error = match code {
+                                "SETTINGS_CONFLICT" => SettingsError::Conflict,
+                                "SETTINGS_UNSUPPORTED" => SettingsError::Unsupported,
+                                _ => SettingsError::Unavailable,
+                            };
+                            return Self::settings_error(id, error);
+                        }
+                        OperationStatus::Running | OperationStatus::Enqueued => {
+                            return ServerFrame::ok(
+                                id,
+                                json!({
+                                    "accepted": true,
+                                    "operationId": operation_id,
+                                    "sessionId": key.to_string(),
+                                    "status": "running",
+                                }),
+                            );
+                        }
+                        OperationStatus::Reserved | OperationStatus::Accepted => {}
+                    }
+                }
+                let current = match self
+                    .sessions
+                    .read_settings(&self.core, &key, &operation_scope)
+                    .await
+                {
+                    Ok(settings) => settings,
+                    Err(error) => return Self::settings_error(id, error),
+                };
+                if current.revision != expected_revision {
+                    return Self::settings_error(id, SettingsError::Conflict);
+                }
+                let begun = match self
+                    .operations
+                    .begin(
+                        operation_scope.clone(),
+                        OperationKind::SessionSettings,
+                        operation_id.clone(),
+                        fingerprint,
+                        0,
+                    )
+                    .await
+                {
+                    Ok(begun) => begun,
+                    Err(error) => return Self::operation_error(id, error),
+                };
+                match begun.record.status {
+                    OperationStatus::Completed => {
+                        let revision = begun.record.result_id.unwrap_or_default();
+                        return ServerFrame::ok(
+                            id,
+                            json!({
+                                "operationId": operation_id,
+                                "sessionId": key.to_string(),
+                                "status": "completed",
+                                "revision": revision,
+                            }),
+                        );
+                    }
+                    OperationStatus::Failed => {
+                        let code = begun
+                            .record
+                            .failure_code
+                            .as_deref()
+                            .unwrap_or("SETTINGS_UNAVAILABLE");
+                        let error = match code {
+                            "SETTINGS_CONFLICT" => SettingsError::Conflict,
+                            "SETTINGS_UNSUPPORTED" => SettingsError::Unsupported,
+                            _ => SettingsError::Unavailable,
+                        };
+                        return Self::settings_error(id, error);
+                    }
+                    OperationStatus::Running
+                    | OperationStatus::Enqueued
+                    | OperationStatus::Accepted
+                    | OperationStatus::Reserved
+                        if !begun.execute =>
+                    {
+                        return ServerFrame::ok(
+                            id,
+                            json!({
+                                "accepted": true,
+                                "operationId": operation_id,
+                                "sessionId": key.to_string(),
+                                "status": "running",
+                            }),
+                        );
+                    }
+                    OperationStatus::Running => {}
+                    OperationStatus::Enqueued
+                    | OperationStatus::Reserved
+                    | OperationStatus::Accepted => {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::RemoteError,
+                            "the settings operation could not advance safely",
+                        )
+                    }
+                }
+
+                let core = Arc::clone(&self.core);
+                let sessions = Arc::clone(&self.sessions);
+                let operations = Arc::clone(&self.operations);
+                let background_scope = operation_scope.clone();
+                let background_id = operation_id.clone();
+                let background_key = key.clone();
+                tokio::spawn(async move {
+                    let _guard = _guard;
+                    let result = async {
+                        sessions.wait_until_idle(&core, &background_key).await?;
+                        sessions
+                            .apply(
+                                &core,
+                                &background_key,
+                                &background_scope,
+                                &expected_revision,
+                                configuration,
+                            )
+                            .await
+                    }
+                    .await;
+                    match result {
+                        Ok(settings) => {
+                            if let Err(error) = operations
+                                .complete(&background_scope, &background_id, settings.revision)
+                                .await
+                            {
+                                tracing::warn!(
+                                    "mizar: could not persist applied settings {background_id}: {error:?}"
+                                );
+                            }
+                        }
+                        Err(SettingsError::Ambiguous) => {
+                            tracing::warn!(
+                                "mizar: settings operation {background_id} has an unknown outcome; it remains query-only"
+                            );
+                        }
+                        Err(error) => {
+                            let code = MizarServer::settings_failure_code(error);
+                            if let Err(ledger_error) = operations
+                                .fail(&background_scope, &background_id, code)
+                                .await
+                            {
+                                tracing::warn!(
+                                    "mizar: could not persist failed settings {background_id}: {ledger_error:?}"
+                                );
+                            }
+                        }
+                    }
+                });
+                ServerFrame::ok(
+                    id,
+                    json!({
+                        "accepted": true,
+                        "operationId": operation_id,
+                        "sessionId": key.to_string(),
+                        "status": "running",
+                    }),
+                )
+            }
+
             "session.model.set" => {
                 let Some(key) = self.scoped_session_of(device, scope, frame) else {
                     return ServerFrame::error(
@@ -2910,6 +4786,7 @@ impl MizarServer {
                 let Some(engine) = self.core.engine(key.engine) else {
                     return ServerFrame::error(Some(id), ErrorCode::RemoteError, "no such engine");
                 };
+                let _guard = self.sessions.lock_session(&key).await;
                 // DSH selects by provider *and* model; Codex and Claude Code
                 // take the model alone. The phone always sends both, so the
                 // join happens here rather than in three adapters.
@@ -2957,6 +4834,7 @@ impl MizarServer {
                 let Some(engine) = self.core.engine(key.engine) else {
                     return ServerFrame::error(Some(id), ErrorCode::RemoteError, "no such engine");
                 };
+                let _guard = self.sessions.lock_session(&key).await;
                 match engine.set_permission(&key, preset).await {
                     Ok(()) => {
                         ServerFrame::ok(id, json!({ "commandResult": { "kind": "success" } }))
@@ -4395,10 +6273,14 @@ async fn serve_signal(server: Arc<MizarServer>, peer: SocketAddr, mut socket: We
         tracing::debug!("p2p: a signal channel from {peer} carried no device token");
         return;
     };
-    if server.store.authenticate(token).is_none() {
+    let Some(device) = server.store.authenticate(token) else {
         tracing::warn!(
             "p2p: a signal channel from {peer} presented a token this host does not know"
         );
+        return;
+    };
+    if device.access != DeviceAccess::Full {
+        tracing::warn!("p2p: a read-only token attempted to open the signal channel");
         return;
     }
     let phone_endpoint = value
@@ -4652,6 +6534,81 @@ async fn serve_peer(server: Arc<MizarServer>, peer: String, connection: Peer) {
         .await;
         return;
     };
+
+    if device.access == DeviceAccess::BootstrapRead {
+        if let Some(reason) = server.account_mismatch(hello.account_id.as_deref()) {
+            let _ = send(
+                &out,
+                ServerFrame::error(None, ErrorCode::Unauthenticated, reason),
+            )
+            .await;
+            return;
+        }
+        let _bootstrap_read = BootstrapReadSocket {
+            store: Arc::clone(&server.store),
+            device: device.id.clone(),
+        };
+        let _ = send(
+            &out,
+            ServerFrame::welcome(WelcomeInput {
+                host_id: server.store.host_id(),
+                host_name: server.store.host_name(),
+                home: server.home.clone(),
+                device_id: device.id.clone(),
+            }),
+        )
+        .await;
+        let scope = MizarServer::connection_scope(&device, Some(&hello));
+        while let Some(text) = inbound.recv().await {
+            let Some(current) = server.store.lookup(&hello.token) else {
+                let _ = send(
+                    &out,
+                    ServerFrame::error(
+                        None,
+                        ErrorCode::DeviceRevoked,
+                        "the read-only bootstrap token expired",
+                    ),
+                )
+                .await;
+                return;
+            };
+            if current.access != DeviceAccess::BootstrapRead || current.expires_at.is_none() {
+                let _ = send(
+                    &out,
+                    ServerFrame::error(
+                        None,
+                        ErrorCode::Unauthenticated,
+                        "the read-only bootstrap token is no longer valid",
+                    ),
+                )
+                .await;
+                return;
+            }
+            let Some(frame) = ClientFrame::parse(&text) else {
+                continue;
+            };
+            if frame.kind == "hello" {
+                continue;
+            }
+            if !bootstrap_read_method_allowed(&device, &frame.kind) {
+                let _ = send(
+                    &out,
+                    ServerFrame::error(
+                        frame.id.clone(),
+                        ErrorCode::Unauthenticated,
+                        "this token is limited to read-only onboarding methods",
+                    ),
+                )
+                .await;
+                return;
+            }
+            let answer = server.call(&device, scope, &frame).await;
+            if send(&out, answer).await.is_err() {
+                return;
+            }
+        }
+        return;
+    }
 
     // The offline mailbox is opt-in from the phone's side. A phone that names
     // `stash.v1` gets a pull credential derived from the token it just proved;
@@ -5377,6 +7334,134 @@ fn resolved_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_read_allowlist_is_exactly_host_info_and_five_scoped_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DeviceStore::open(dir.path().join("devices.json"), "host").unwrap();
+        let full = store
+            .issue_bootstrap_read(
+                "Phone",
+                Some("bootstrap-read:u1:phone:dsh".to_string()),
+                crate::pairing::now_ms() + 60_000,
+            )
+            .unwrap();
+        let device = store.lookup(&full.token).unwrap();
+        for method in [
+            "host.info",
+            "session.list",
+            "workspace.list",
+            "usage.overview",
+            "model.catalog",
+            "permissions.catalog",
+        ] {
+            assert!(bootstrap_read_method_allowed(&device, method));
+        }
+        for method in [
+            "session.prompt",
+            "session.cancel",
+            "workspace.create",
+            "model.catalog.set",
+            "push.register",
+        ] {
+            assert!(!bootstrap_read_method_allowed(&device, method));
+        }
+    }
+
+    #[test]
+    fn bootstrap_discovery_can_read_only_host_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DeviceStore::open(dir.path().join("devices.json"), "host").unwrap();
+        let discovery = store
+            .issue_bootstrap_read(
+                "Phone",
+                Some("bootstrap-read:u1:phone:discovery".to_string()),
+                crate::pairing::now_ms() + 60_000,
+            )
+            .unwrap();
+        let device = store.lookup(&discovery.token).unwrap();
+
+        assert!(bootstrap_read_method_allowed(&device, "host.info"));
+        for method in [
+            "session.list",
+            "workspace.list",
+            "usage.overview",
+            "model.catalog",
+            "permissions.catalog",
+            "session.prompt",
+        ] {
+            assert!(!bootstrap_read_method_allowed(&device, method));
+        }
+    }
+
+    #[test]
+    fn bootstrap_read_guard_revokes_the_token_when_the_socket_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DeviceStore::open(dir.path().join("devices.json"), "host").unwrap();
+        let issued = store
+            .issue_bootstrap_read(
+                "Phone",
+                Some("bootstrap-read:u1:phone:dsh".to_string()),
+                crate::pairing::now_ms() + 60_000,
+            )
+            .unwrap();
+        {
+            let _guard = BootstrapReadSocket {
+                store: Arc::clone(&store),
+                device: issued.device.id.clone(),
+            };
+            assert!(store.lookup(&issued.token).is_some());
+        }
+        assert!(store.lookup(&issued.token).is_none());
+    }
+
+    #[test]
+    fn read_capabilities_keep_refusal_separate_from_transient_failure() {
+        assert_eq!(
+            read_capability::<()>(Ok(())),
+            Some(ReadCapability { supported: true })
+        );
+        assert_eq!(
+            read_capability::<()>(Err(EngineError::Unsupported {
+                engine: EngineId::Claude,
+                feature: "models",
+            })),
+            Some(ReadCapability { supported: false })
+        );
+        assert_eq!(
+            read_capability::<()>(Err(EngineError::NotConnected {
+                engine: EngineId::Dsh,
+            })),
+            None
+        );
+        assert_eq!(
+            read_capability::<()>(Err(EngineError::upstream("read failed"))),
+            None
+        );
+    }
+
+    #[test]
+    fn read_capability_wire_omits_unknown_fields() {
+        let capabilities = ReadCapabilities {
+            workspaces: Some(ReadCapability { supported: true }),
+            sessions: None,
+            stats: Some(ReadCapability { supported: false }),
+            models: Some(ReadCapability { supported: true }),
+            reasoning_effort: Some(ReadCapability { supported: false }),
+            permissions: None,
+            settings: None,
+            queue: None,
+        };
+        assert_eq!(
+            serde_json::to_value(capabilities).unwrap(),
+            json!({
+                "workspaces": { "supported": true },
+                "stats": { "supported": false },
+                "models": { "supported": true },
+                "reasoningEffort": { "supported": false },
+            })
+        );
+    }
 
     fn wallet(currency: &str, amount: &str) -> Wallet {
         Wallet {

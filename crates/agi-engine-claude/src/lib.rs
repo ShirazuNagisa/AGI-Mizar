@@ -20,6 +20,7 @@
 
 pub mod desktop;
 pub mod engine;
+mod frozen;
 pub mod installer;
 pub mod paths;
 pub mod transcript;

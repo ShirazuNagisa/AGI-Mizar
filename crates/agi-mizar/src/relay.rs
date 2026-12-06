@@ -367,6 +367,12 @@ impl RelayClient {
                 .parse()
                 .map_err(|_| anyhow::anyhow!("the frame capability is not a header value"))?,
         );
+        request.headers_mut().insert(
+            "x-mizar-tunnel-features",
+            "bootstrap-read.v1"
+                .parse()
+                .map_err(|_| anyhow::anyhow!("the tunnel feature header is invalid"))?,
+        );
 
         let (socket, _) = tokio_tungstenite::connect_async(request).await?;
         tracing::info!("relay: tunnel established with {}", self.base);
@@ -488,6 +494,7 @@ impl RelayClient {
                 Some("ws-msg") => self.forward_stream_message(&frame, &out).await,
                 Some("ws-close") => self.close_stream(&frame),
                 Some("provision") => self.provision_phone(frame, out.clone()),
+                Some("provision-read") => self.provision_bootstrap_read(frame, out.clone()),
                 Some("device-revoked") => self.device_revoked(&frame),
                 Some("error") => {
                     let message = frame
@@ -595,6 +602,64 @@ impl RelayClient {
                 None => json!({
                     "t": "error", "id": id,
                     "message": "this computer cannot mint a token right now"
+                }),
+            };
+            let _ = out.send(frame.into()).await;
+        });
+    }
+
+    /// Mint one short-lived read-only token through the dedicated opcode.
+    fn provision_bootstrap_read(&self, frame: Value, out: mpsc::Sender<Outgoing>) {
+        let id = frame.get("id").cloned().unwrap_or(Value::Null);
+        let account = frame
+            .get("accountId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let phone = frame
+            .get("phoneDeviceId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let name = frame
+            .get("phoneName")
+            .and_then(Value::as_str)
+            .unwrap_or("Phone")
+            .to_string();
+        let engine = frame
+            .get("engine")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let ttl_ms = frame
+            .get("ttlMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(120_000)
+            .clamp(30_000, 300_000);
+        let engine_is_supported = bootstrap_read_engine_is_supported(&engine);
+        let store = self
+            .store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        tokio::spawn(async move {
+            let token = match store {
+                Some(store)
+                    if !account.is_empty()
+                        && !phone.is_empty()
+                        && !engine.is_empty()
+                        && engine_is_supported =>
+                {
+                    provision_for_bootstrap_read(&store, &account, &phone, &name, &engine, ttl_ms)
+                        .ok()
+                }
+                _ => None,
+            };
+            let frame = match token {
+                Some(token) => json!({ "t": "provision-result", "id": id, "token": token }),
+                None => json!({
+                    "t": "error", "id": id,
+                    "message": "this computer cannot mint a read-only bootstrap token right now"
                 }),
             };
             let _ = out.send(frame.into()).await;
@@ -1077,6 +1142,16 @@ pub(crate) fn unbase64(text: &str) -> Option<Vec<u8>> {
     agi_protocol::b64::decode(text)
 }
 
+/// A non-engine bootstrap scope that may read only `host.info`.
+///
+/// An unfamiliar desktop uses this to report which engines it serves before the
+/// phone asks for a credential scoped to one of them.
+pub(crate) const BOOTSTRAP_DISCOVERY_ENGINE: &str = "discovery";
+
+fn bootstrap_read_engine_is_supported(engine: &str) -> bool {
+    engine == BOOTSTRAP_DISCOVERY_ENGINE || agi_protocol::engine::EngineId::parse(engine).is_some()
+}
+
 /// The marker a provisioned token carries, so logout can find it again.
 ///
 /// The engine rides at the end: a phone that chose "DSH" gets a token that can
@@ -1099,6 +1174,10 @@ fn peer_marker(account: &str, peer: &str, engine: &str) -> String {
     }
 }
 
+fn bootstrap_read_marker(account: &str, phone: &str, engine: &str) -> String {
+    format!("bootstrap-read:{account}:{phone}:{engine}")
+}
+
 /// The stable peer identity embedded in a peer token marker.
 ///
 /// `peer:<account>:<device>` — deliberately without the engine, so switching
@@ -1117,13 +1196,42 @@ pub fn peer_identity_of_marker(marker: &str) -> Option<String> {
 pub fn engine_of_marker(marker: &str) -> Option<&str> {
     let mut parts = marker.split(':');
     let kind = parts.next()?;
-    if kind != "account" && kind != "peer" {
+    if kind != "account" && kind != "peer" && kind != "bootstrap-read" {
         return None;
     }
     parts.next()?; // account id
     parts.next()?; // device id
     let engine = parts.next()?;
     (!engine.is_empty()).then_some(engine)
+}
+
+/// Mint one read-only bootstrap token in a dedicated slot.
+fn provision_for_bootstrap_read(
+    store: &DeviceStore,
+    account: &str,
+    phone: &str,
+    name: &str,
+    engine: &str,
+    ttl_ms: u64,
+) -> std::io::Result<String> {
+    let marker = bootstrap_read_marker(account, phone, engine);
+    let stale = format!("bootstrap-read:{account}:{phone}");
+    for device in store.devices() {
+        let is_this_slot = device
+            .model
+            .as_deref()
+            .is_some_and(|model| model == stale || model.starts_with(&format!("{stale}:")));
+        if device.is_live() && is_this_slot {
+            let _ = store.revoke(&device.id);
+        }
+    }
+    store
+        .issue_bootstrap_read(
+            name,
+            Some(marker),
+            crate::pairing::now_ms().saturating_add(i64::try_from(ttl_ms).unwrap_or(120_000)),
+        )
+        .map(|issued| issued.token)
 }
 
 /// Mint one peer's token, replacing the one it had before.
@@ -1190,6 +1298,7 @@ pub fn revoke_device_tokens(store: &DeviceStore, account: &str, device: &str) ->
     for prefix in [
         format!("account:{account}:{device}"),
         format!("peer:{account}:{device}"),
+        format!("bootstrap-read:{account}:{device}"),
     ] {
         for entry in store.devices() {
             if !entry.is_live() {
@@ -1209,7 +1318,11 @@ pub fn revoke_device_tokens(store: &DeviceStore, account: &str, device: &str) ->
 
 /// Revoke every token this account was provisioned, without touching the tunnel.
 pub fn revoke_account_tokens(store: &DeviceStore, account: &str) {
-    for prefix in [format!("account:{account}:"), format!("peer:{account}:")] {
+    for prefix in [
+        format!("account:{account}:"),
+        format!("peer:{account}:"),
+        format!("bootstrap-read:{account}:"),
+    ] {
         for device in store.devices() {
             if device.is_live()
                 && device
@@ -1366,6 +1479,16 @@ mod tests {
         assert_eq!(engine_of_marker("account:acct-1:phone-1:dsh"), Some("dsh"));
     }
 
+    #[test]
+    fn bootstrap_read_accepts_known_engines_and_discovery_only() {
+        for engine in ["dsh", "claude", "codex", BOOTSTRAP_DISCOVERY_ENGINE] {
+            assert!(bootstrap_read_engine_is_supported(engine));
+        }
+        for engine in ["", "unknown", "DSH"] {
+            assert!(!bootstrap_read_engine_is_supported(engine));
+        }
+    }
+
     /// A peer re-provision touches peers of the same caller, not phones.
     #[test]
     fn a_provisioned_peer_replaces_only_that_peer() {
@@ -1400,5 +1523,31 @@ mod tests {
         revoke_account_tokens(&store, "u1");
         assert!(store.lookup(&mine).is_none());
         assert!(store.lookup(&theirs).is_some());
+    }
+
+    #[test]
+    fn bootstrap_read_uses_a_separate_short_lived_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DeviceStore::open(dir.path().join("devices.json"), "host").unwrap();
+        let normal = provision_for_phone(&store, "u1", "phone", "Phone", "dsh").unwrap();
+        let first =
+            provision_for_bootstrap_read(&store, "u1", "phone", "Phone", "dsh", 120_000).unwrap();
+        let first_device = store.lookup(&first).unwrap();
+        assert_eq!(
+            first_device.access,
+            crate::store::DeviceAccess::BootstrapRead
+        );
+        assert!(first_device.expires_at.is_some());
+        assert_eq!(
+            engine_of_marker(first_device.model.as_deref().unwrap()),
+            Some("dsh")
+        );
+        assert!(store.lookup(&normal).is_some(), "normal slot is untouched");
+
+        let second =
+            provision_for_bootstrap_read(&store, "u1", "phone", "Phone", "dsh", 120_000).unwrap();
+        assert!(store.lookup(&first).is_none());
+        assert!(store.lookup(&second).is_some());
+        assert!(store.lookup(&normal).is_some());
     }
 }

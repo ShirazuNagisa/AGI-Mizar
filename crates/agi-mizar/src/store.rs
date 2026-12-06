@@ -34,6 +34,15 @@ use sha2::{Digest, Sha256};
 pub const PUSH_REGISTRATION_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// One paired phone.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DeviceAccess {
+    #[default]
+    Full,
+    BootstrapRead,
+}
+
+/// One paired phone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
@@ -88,12 +97,21 @@ pub struct Device {
     /// Set when the operator removed this device.
     #[serde(rename = "revokedAt", default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<i64>,
+    /// The transport powers one token is allowed to exercise.
+    #[serde(default)]
+    pub access: DeviceAccess,
+    /// Absolute expiry for a short-lived bootstrap-read token.
+    #[serde(rename = "expiresAt", default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 impl Device {
     /// Whether this device may still connect.
     pub fn is_live(&self) -> bool {
         self.revoked_at.is_none()
+            && self
+                .expires_at
+                .is_none_or(|expires_at| crate::pairing::now_ms() < expires_at)
     }
 }
 
@@ -183,6 +201,14 @@ impl DeviceStore {
         self.state().host_name.clone()
     }
 
+    /// The roster file this store owns.
+    ///
+    /// Servers keep peer durable state beside it so a test or alternate state
+    /// directory moves all related files together.
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     /// Replace the display name, when the machine was renamed.
     pub fn set_host_name(&self, name: &str) -> io::Result<()> {
         {
@@ -197,6 +223,26 @@ impl DeviceStore {
 
     /// Pair one device, returning its token exactly once.
     pub fn issue(&self, name: &str, model: Option<String>) -> io::Result<Issued> {
+        self.issue_with_access(name, model, DeviceAccess::Full, None)
+    }
+
+    /// Mint one short-lived, read-only bootstrap token.
+    pub(crate) fn issue_bootstrap_read(
+        &self,
+        name: &str,
+        model: Option<String>,
+        expires_at: i64,
+    ) -> io::Result<Issued> {
+        self.issue_with_access(name, model, DeviceAccess::BootstrapRead, Some(expires_at))
+    }
+
+    fn issue_with_access(
+        &self,
+        name: &str,
+        model: Option<String>,
+        access: DeviceAccess,
+        expires_at: Option<i64>,
+    ) -> io::Result<Issued> {
         let token = format!("mz_{}", uuid::Uuid::new_v4().simple());
         let device = Device {
             id: uuid::Uuid::new_v4().to_string(),
@@ -210,6 +256,8 @@ impl DeviceStore {
             created_at: crate::pairing::now_ms(),
             last_seen_at: 0,
             revoked_at: None,
+            access,
+            expires_at,
         };
         {
             self.state().devices.push(device.clone());
@@ -895,5 +943,32 @@ mod tests {
         // The registration exists, but the device has never proved it is still
         // in the room; the first hello is what makes replay meaningful.
         assert!(store.push_registrations().is_empty());
+    }
+
+    #[test]
+    fn bootstrap_read_tokens_expire_without_affecting_full_tokens() {
+        let (store, _dir) = store();
+        let full = store.issue("Phone", None).unwrap();
+        let expired = store
+            .issue_bootstrap_read(
+                "Phone",
+                Some("bootstrap-read:u1:phone:dsh".to_string()),
+                crate::pairing::now_ms() - 1,
+            )
+            .unwrap();
+        assert!(store.lookup(&expired.token).is_none());
+        assert!(store.lookup(&full.token).is_some());
+
+        let live = store
+            .issue_bootstrap_read(
+                "Phone",
+                Some("bootstrap-read:u1:phone:dsh".to_string()),
+                crate::pairing::now_ms() + 60_000,
+            )
+            .unwrap();
+        assert_eq!(
+            store.lookup(&live.token).unwrap().access,
+            DeviceAccess::BootstrapRead
+        );
     }
 }

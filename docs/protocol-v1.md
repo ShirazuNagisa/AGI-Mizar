@@ -144,7 +144,7 @@ mizar://pair?h=100.64.0.1:19390&c=K7QP-3M2X&n=Mac-mini&v=1
 
 ## 方法表
 
-35 个方法（自建中继时没有 `relay.set`，为 34 个）。`payload` 里的键：
+39 个方法（自建中继时没有 `relay.set`，为 38 个）。`payload` 里的键：
 
 ### 主机与会话
 
@@ -161,7 +161,11 @@ mizar://pair?h=100.64.0.1:19390&c=K7QP-3M2X&n=Mac-mini&v=1
 | `session.goalPlan` | `sessionId` | `{sessionId, goal, plan}` —— 该会话的目标与计划。`goal` 是 `{id, revision, objective, phase, blockedReason, roundsStarted, maxGoalRounds, createdAt, updatedAt}`（后三个是毫秒时间戳，`blockedReason` 缺省为 `null`），`plan` 是 `{steps: [{content, status}]}`（`status` 为 `pending` / `in_progress` / `completed`）。没有目标 / 待办时两者都是 `null`；非 DSH 引擎或没有 projections 的老宿主也回两个 `null`，不报错（客户端据此不画卡片）。只读。 |
 | `session.workspaceGit` | `sessionId` | `{sessionId, git}` —— 会话工作目录所在仓库的未提交统计；`git` 是 `{files, additions, deletions}`，不在仓库里（或目录不可信）时是 `null`。只读、按需，见下「工作区 Git 统计」。 |
 | `session.enhancePrompt` | `sessionId`, `provider`, `model`, `system`, `draft`, `maxTokens` | `{text}` —— 用这台电脑的模型服务把输入框里的草稿改写一遍。一次性补全：不开轮次、不写会话日志；`system` 是改写指令，`draft` 是用户原文。空字段回 `MALFORMED_FRAME`，`maxTokens` 被夹在 64–2048（缺省 1024）。见下「输入框改写」。 |
-| `session.create` | `cwd?`, `sessionId?`, `agentPreset?` | `{sessionId, agentPreset}` —— 传 `cwd` 时适配器先在工作区注册表里找**根目录相同**的工作区；找到就只把 `workspaceId` 交给 DSH，找不到才退回 `cwd`。不自动创建工作区。原因见下。 |
+| `session.create` | `cwd?`, `sessionId?`, `agentPreset?`, `operationId?`, `engineId?` | `{sessionId, agentPreset}` —— 传 `cwd` 时适配器先在工作区注册表里找**根目录相同**的工作区；找到就只把 `workspaceId` 交给 DSH，找不到才退回 `cwd`。不自动创建工作区。带 `operationId` 时还返回 `operationId` 与 `status`；`status:"completed"` 才带持久化后的 `sessionId`。这里的请求字段 `sessionId?` 是调用方持有的**原始引擎身份**（不带 `dsh:`/`claude:`/`codex:` 前缀），只在同时带 `operationId` 时有效；缺省时仍由引擎铸造身份。返回的 `sessionId` 仍是通常的 `engine:raw` 形式。自建无 scope 的普通 token 必须用稳定 `engineId`。 |
+| `session.operation.status` | `operationId`, `sessionId?`, `engineId?` | `{operationId, status, sessionId?, failureCode?, acceptedRevision?}` —— 在当前认证连接的精确 account/device/server/engine/session scope 查询持久操作。创建尚未产生 session 时，自建无 scope 连接用 `engineId` 提供目标 Agent。`status` 为 `reserved` / `accepted` / `enqueued` / `running` / `completed` / `failed` / `unknown`。跨 scope 和本地无记录都回答 `unknown`；ledger 读取失败回 `REMOTE_ERROR`。 |
+| `session.settings.get` | `sessionId` | `{configuration:{model?:ModelSelection,permissionPreset?:String},revision:String,permissionGeneration?:String}` —— 读取 DSH、Codex headless CLI，或**冻结边界适用的 Claude Code CLI** 会话的权威下一轮配置；`revision` 是持久单调十进制字符串。Claude Desktop 会话没有可写的 CLI 冻结边界，回 `SETTINGS_UNSUPPORTED`。不可读回 `SETTINGS_UNAVAILABLE`。 |
+| `session.settings.apply` | `operationId`, `sessionId`, `expectedRevision:String`, `configuration` | `{accepted:true,operationId,sessionId,status:"running"}`；最终结果由 `session.operation.status` 查询。先解析既有 operation，再在首次执行时核对 revision。DSH 使用 catalog 预检和串行 setter；Codex CLI 使用单一 typed `apply_frozen_settings`/`thread/settings/update` 边界；Claude Code CLI 使用 typed `apply_frozen_settings` 写入下一轮的 model/effort/permission-mode，并读回同一边界确认。 |
+| `session.queue.dispatch` | `operationId`, `sessionId`, `expectedRevision:String`, `configuration`, `text?`, `attachmentIds?`, `mode?` | Codex headless CLI 将 model、effort、命名 permission、approval policy 与稳定 `clientUserMessageId` 放入同一原生 `turn/start`，busy 时先等待 idle。冻结边界适用的 Claude Code CLI 用稳定 `operationId` 派生的 UUID v5 作为 stream-json 帧/request ID，以原生 assistant `message.id` 作为 turn/status 身份，busy 时先等待 idle，`mode` 仅支持 `queue`。DSH、Claude Desktop、Claude steer、Codex Desktop/steer 及其他未证明 Agent 返回 `QUEUE_UNAVAILABLE`。 |
 | `session.rename` | `sessionId`, `title` | `{renamed: true}` |
 | `session.prompt` | `sessionId`, `text?`, `attachmentIds?`, `requestId?`, `clientTimeZone?`, `mode?` | `{accepted, requestId}` —— `text` **在有附件时可省**;两者不能同时缺。`attachmentIds` 是 `upload.finish` 返回的 id,顺序就是 content 的顺序(文本在最前);附件怎么来见「附件上传」。 |
 | `session.cancel` | `sessionId` | `{accepted}` |
@@ -174,6 +178,107 @@ mizar://pair?h=100.64.0.1:19390&c=K7QP-3M2X&n=Mac-mini&v=1
 - 作用域生效时，主机侧统一过滤：`session.list`、`workspace.list`（**行里带 `engine` 字段**，`workspaceId` 前缀也是它）、`model.catalog`、`permissions.catalog`、`session.create`、`interactions.pending`、状态通道与 `approval.request` 事件；**按 sessionId 直呼**的每个方法（`session.messages`/`stats`/`stream`/`activity`/`archive`/`fork`/`prompt`/`cancel`/`model.set`/`permission.set`/`workspaceGit`/`file.*`）也会拒绝别的 agent 的 id，而且**与「没有这个会话」回答得一模一样**，否则手机可以靠试探枚举出机器上还跑着哪些 agent。`approval.answer`/`question.answer` 同理：不在作用域里的 requestId 回 `REMOTE_ERROR`。
 - `host.info` 因此多了两个字段：`engines`（这台电脑托管的 agent，`[{id,label,connected,detail}]`，**不随作用域收窄**——手机要能据此提供切换）和 `engine`（**这条连接实际绑定的 agent**，`null` 表示没有作用域）。免鉴权的 `GET /mizar/v1/hello` 也带 `engines`，供配对后立刻选择。
 - 全是**新增可选字段**，老宿主不答、老客户端忽略，**不需要升 `PROTOCOL_VERSION`**。
+
+`host.info` 的 `engines[].capabilities` 是逐 Agent 的只读能力声明。对象可包含
+`workspaces`、`sessions`、`stats`、`models`、`reasoningEffort`、`permissions`、
+`settings`、`queue`，每项形如
+`{"supported": true|false}`。`supported: true` 表示宿主在本次发现中对已连接的该 Agent
+真实完成对应读取，空列表仍是成功结果；`supported: false` 只表示该 Agent 明确返回不支持。
+断线、超时和其他读取失败不产生条目，手机必须保留未知或上次确认值。`reasoningEffort`
+只在模型目录成功且至少一个模型给出思考强度时才是 `true`。
+
+对应读取依次是 `workspace.list`、`session.list`、`usage.overview`、`model.catalog` 和
+`permissions.catalog`。目录按该引擎单独验证，当前连接授权的 Agent 不会借用另一个 Agent
+的成功答案。`plugin.capabilities` 中的 `ios.bootstrap.v1` 与 `agent.capabilities.v1` 分别
+声明宿主实现了首屏只读流程和这份逐 Agent 能力对象；它们不声明首屏已经同步，也不把
+`session.settings` 或队列变成新能力。会话创建使用独立的 `session.create.v1`，见下。
+手机仍须逐项真实读取并在本地原子完成首屏。
+本版没有权威的 `owner`/`defaultAgent` 字段，客户端不得从 Agent 顺序或名称猜一个。
+
+首屏五个读取方法 `session.list`、`workspace.list`、`usage.overview`、
+`model.catalog`、`permissions.catalog` 接受可选 `bootstrapEngine`。自建普通 token 没有
+engine scope 时可用它指定一个已存在 Agent；携带认证 Agent scope 的连接只能发送相同值，
+否则回 `MALFORMED_FRAME`。服务器直接以派生出的 effective engine 读取，不先合并再标记。
+
+**`session.create.v1` 的持久创建。** 能力在至少一个对应引擎存在且操作 ledger 可读时宣告。
+`session.create` 带 `operationId` 时，主机先从已认证 token marker
+（官方 `account:<account>:<phone>[:engine]`）或本地配对设备身份、精确自托管 origin、
+已验证 engine 和可选会话派生复合 scope。客户端提交的 account、device、origin 或任意
+engine 字符串不进入 scope。自建无 scope token 用 `engineId` 指定同一套已校验目标 engine；
+已带认证 scope 时必须相同，否则 `MALFORMED_FRAME`。同一官方手机 token 轮换后仍使用
+marker 里的 phone 身份。
+
+主机在调用引擎创建前，依次持久 `reserved`、`accepted`、`running`；只有成功跨过外部
+create 边界后才调用引擎。引擎返回 SessionId 后，先把 `status:"completed"` 与 SessionId
+原子写入 ledger，再返回成功。相同 scope 与相同 `operationId`、相同规范化请求的重试直接
+返回已有结果，不再调用引擎；同一 ID 搭配不同 `cwd` 回 `MALFORMED_FRAME`。若记录停在
+`running` 或查询无记录，结果保持未知，客户端只能重查，不能据此盲目重发。查询或持久化
+I/O 失败回 `REMOTE_ERROR`，保留“结果未知”的语义。
+
+没有 `operationId` 的旧 `session.create` 请求继续走原来的 first-engine-wins 路径。
+
+**计划 `sessionId` 的持久创建。** `session.create` 的可选 `sessionId` 是调用方拥有的
+**引擎会话身份**，与 `operationId`（ledger 键和状态身份）是两件事。它必须是引擎自己的
+原始 SessionId：非空、不含控制字符，且**不带引擎前缀**——`dsh:`、`claude:`、`codex:`
+这类前缀只用于读路径上的 `SessionKey` 展示与路由，主机不会把它剥掉再交给引擎，而是直接
+拒绝，以免让引擎创建出一个名字里带冒号的会话。类型不是字符串、空白、带前缀，或带了
+`sessionId` 却没有 `operationId`，都回 `MALFORMED_FRAME`。缺省 `sessionId` 时保持旧的
+“引擎铸造身份”路径。
+
+计划 ID 进入该操作指纹（与 `kind`、`cwd` 一起规范化）。因此：同一认证 scope、同一
+`operationId`、同一 `sessionId` 与 `cwd` 的重试，无论换 token 还是重开服务器，都会直接
+返回 ledger 里已完成的同一个 `sessionId`，不再调用引擎；同一 `operationId` 改动
+`sessionId` 或 `cwd` 都按既有的指纹冲突回 `MALFORMED_FRAME`。没有计划 ID 的请求保留
+旧指纹，升级后仍可重放。
+
+带计划 ID 的首次执行只调用适配器的
+`create_with_session_id(cwd, sessionId)`，**绝不退回** `create`。适配器返回的
+`SessionKey` 必须恰好是请求的 engine 与 SessionId；不匹配时操作进入 `failed`
+（`SESSION_IDENTITY_MISMATCH`，线上是 `REMOTE_ERROR`），绝不会被记为
+`completed`，也不会把引擎另铸的 ID 写进 ledger。适配器若没有实现
+`create_with_session_id`（Claude、Codex，以及 trait 的默认实现），返回明确的
+unsupported（线上 `REMOTE_ERROR`，消息带 `create_with_session_id`），同样没有铸造身份
+的兜底。ledger 重启后若记录仍停在 `running`，下一次执行继续使用请求里的同一计划 ID，
+不会重新生成一个。
+
+### `session.settings.v1` 与 `session.queue.v1` 的证据边界
+
+settings 对 DSH、Codex
+headless CLI 和冻结边界适用的 Claude Code CLI 宣告。DSH 的模型/权限 projection 是当前权威，
+写后还会重新读回；Codex 用原生 thread settings 请求一次提交 model/effort/permissions/approval
+并再次读取 thread；Claude Code CLI 没有 live 设置端点，apply 只把下一轮的 model、effort 和
+permission-mode 写进适配器的 typed 冻结边界，再从同一 transcript/override 边界读回，因此它
+只承诺“下一轮会冻结成这样”，不声称正在运行的回合已经改变。
+
+queue 只在至少一个 Agent 的真实 frozen-settings probe 成功时宣告：
+
+- **DSH 暂无冻结队列能力。** DeepSeek Harness 0.2.2-rc.5 的
+  `dsh-api-session-controller/src/types.ts` 定义的 `SessionPromptRequest` 包含
+  `requestId`、`sessionId`、`mode`、`content` 和可选的 `clientTimeZone`。
+  `session/prompt` 缺少按轮固定设置的字段。请求 ID 和持久回执只能证明输入被接纳，
+  因此 DSH 不宣告 `session.queue.v1`。上游的 `dsh-v0.2.3-alpha.3` 仍使用相同的提交字段，
+  并在每步开始时重新读取模型选择。
+  [上游提交类型](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.3/packages/api/session-controller/src/types.ts)
+  [上游回合执行](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.3-alpha.3/packages/core/agent-loop/src/agent.ts)
+- **Codex headless CLI** 在 `turn/start` 中原子提交 model、effort、命名 permissions、
+  approvalPolicy 和稳定 `clientUserMessageId`；busy/Desktop/steer 明确拒绝。
+- **Claude Code CLI（仅 CLI transcript 会话）** 的本地 ABI 已按 Claude 2.1.312 验证：
+  `-p --input-format stream-json --output-format stream-json --verbose
+  --replay-user-messages` 接受一行带确定性 client UUID 的 user frame；stdout 的 assistant
+  frame 回显 `user_message_uuid`，transcript 行同时带该 UUID 和原生 `message.id`。适配器用
+  operation id 的 UUID v5 作帧/request ID、原生 assistant `message.id` 作 turn/status 身份，
+  等 idle 后精确投递到请求的会话，并在重试时先查同一 transcript 行，绝不因歧义起重第二个
+  child。`mode:"steer"` 与附件不被该冻结边界支持。
+
+**Claude Desktop 会话不在其中。** Desktop 的 Code 页由桌面进程拥有同一批 transcript，
+`claude -p` 会和它抢写；这些会话的 settings/queue 都回 unsupported/unavailable，绝不宣告
+Claude Desktop 支持冻结 prompt。**DSH 也没有 per-turn contract**：不要根据普通
+`session/prompt` 的 `requestId` 推断配置已冻结，也不要把它投影成 `session.queue.v1`。
+
+DSH 设置 apply 先预检模型与权限 catalog，再在主机侧每会话锁内等待当前轮结束。桌面 GUI
+绕过该锁直接写设置时，apply 的第二次 revision 读取和写后权威读回仍会检测可观察的变化；
+DSH 没有引擎级 compare-and-set，恰好在最后一次检查与 setter 之间发生的 GUI 写入无法被
+原子排序，发生部分写入时 operation 失败并保留实际 observation。
 
 **`host.info` 的 `addresses` 是可选字段，老宿主不答。** 它是插件监听器**实际绑定**的每个 `host:port`（如 `192.168.1.10:19390`、`127.0.0.1:19390`），回答的是「这台电脑现在能从哪些地址拨到」。手机在中继连接上拿不到局域网地址，正是靠它才知道该往哪直连。**缺省不等于空数组**：缺省是「这台电脑的插件太旧，答不上来」，手机必须退回配对时已知的那个地址；`[]` 才是「现在没有任何可拨地址」。这是新增的可选字段，老客户端解码时忽略不认识的键，**不需要升 `PROTOCOL_VERSION`**。
 
@@ -756,6 +861,8 @@ MIZAR_WRITE_FIXTURES=1 scripts/dev.sh smoke   # 重新捕获
 ## DeepSeek 官方账户余额（可选增量能力）
 
 `host.info` 可附带 `plugin: {id: "dsh-mizar", capabilities: [...]}`。当前列表包括
+`ios.bootstrap.v1`、`agent.capabilities.v1`、`session.create.v1`、
+`session.settings.v1`、`session.queue.v1`、
 `deepseek.balance.v1`、`agent.skills.v1`、`workspace.git.v1`、`file.read.v1`、`file.deliverables.v1`、`session.activity.v1`、
 `session.archive.v1`、`session.fork.v1`、`live-activity.start.v1`、`relay.tier.v1`、
 `session.promptEnhance.v1`。

@@ -85,6 +85,45 @@ pub struct Capabilities {
     pub permissions: bool,
 }
 
+/// Whether one phone-facing read has been proven for an engine.
+///
+/// The field is deliberately tiny: the enclosing option distinguishes "not
+/// known right now" from this explicit answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadCapability {
+    pub supported: bool,
+}
+
+/// The read-only capabilities a phone may use for one agent.
+///
+/// `None` means the host could not prove an answer during discovery, such as a
+/// disconnected engine or a timed-out read. A present `supported: false` is an
+/// explicit refusal from a connected adapter. The host omits unknown fields so
+/// clients do not turn a transient failure into "this agent does not support
+/// it".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspaces: Option<ReadCapability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sessions: Option<ReadCapability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats: Option<ReadCapability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<ReadCapability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReadCapability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<ReadCapability>,
+    /// Authoritative settings snapshots and compare-and-apply are available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<ReadCapability>,
+    /// A stable request id can be accepted and observed in the engine journal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<ReadCapability>,
+}
+
 impl Capabilities {
     /// Everything the protocol can express. Adapters narrow this.
     pub const ALL: Self = Self {
