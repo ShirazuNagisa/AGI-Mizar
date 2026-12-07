@@ -14,7 +14,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use sysinfo::{ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const REFRESH: Duration = Duration::from_secs(3);
 
@@ -73,7 +73,13 @@ fn entries() -> Arc<Vec<Entry>> {
 
 fn scan() -> Vec<Entry> {
     let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All, true);
+    // The default refresh does not fetch argv. Without it a Codex app-server
+    // looks like an unidentified `codex` process and lights the lamp.
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
     system
         .processes()
         .values()
