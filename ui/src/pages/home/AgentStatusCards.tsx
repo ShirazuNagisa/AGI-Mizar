@@ -24,10 +24,10 @@ function localSessions(sessions: Session[], engine: EngineId): Session[] {
 /**
  * The third line under the count.
  *
- * Wording follows `engaged` (the lamp), not `connected` (the send gate):
- * Claude/Codex are send-ready whenever installed, so「已连接」would claim they
- * are live while idle. Only DSH is「已连接」while its plugin is attached;
- * Claude/Codex read「运行中」during a turn and「空闲」in between.
+ * Wording follows `engaged` (the bridge lamp), not `connected` (the send
+ * gate): bridged is「已连接」for every agent, and a turn running does not change
+ * it. DSH looks at its plugin, Codex at its app-server, Claude at its hooks and
+ * hook endpoint.
  *
  * Missing from the snapshot is "not connected yet", not "not installed": the
  * sidebar makes the same default (`available ?? true`) so the first paint
@@ -44,8 +44,8 @@ function lamp(
   status: EngineStatus | undefined,
   engine: EngineId,
 ): { state: DotState; label: string; pulse: boolean } {
-  // The dot and the line under it must say the same thing: only DSH is
-  //「已连接」while idle; Claude/Codex are「运行中」only during a turn.
+  // The dot and the line under it must say the same thing: bridged is
+  //「已连接」regardless of whether a turn is running.
   const phase = enginePhase(status)
   return { state: enginePhaseDot(phase), label: enginePhaseLabel(phase, engine), pulse: phase === 'live' }
 }

@@ -347,13 +347,14 @@ pub struct EngineStatus {
     /// Whether the operator picked this agent in the guide (or configured it
     /// later) and its dependencies are in place.
     pub configured: bool,
-    /// The lamp's answer: enabled here *and* live now.
+    /// The lamp's answer: enabled here *and* bridged.
     ///
     /// `connected` is the send-gate ("can a prompt go through"); this is the
-    /// narrower claim the window draws. DSH is live while its plugin is
-    /// attached; Claude Code and Codex have no standing socket of their own, so
-    /// they are live only while a turn is running. Keeping the two apart means
-    /// the lamp can go out without turning off prompting.
+    /// bridge-health claim the window and the phone draw. DSH is bridged while
+    /// its plugin is attached, Codex while its app-server is alive, and Claude
+    /// while its hooks, shim and hook endpoint are all in place. A turn running
+    /// is **not** part of this answer: the operator should see that an idle
+    /// agent can be started.
     pub engaged: bool,
     pub capabilities: Capabilities,
     /// A short human-readable fact: the plugin version, the app-server version,

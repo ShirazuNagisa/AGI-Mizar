@@ -40,7 +40,7 @@ function runningCount(sessions: Session[], engine: EngineId): number {
   ).length
 }
 
-/** Lamp label follows `engaged`; only DSH calls its idle state「未连接」. */
+/** Lamp label follows `engaged`: bridged is「已连接」, otherwise「未连接」. */
 function engineLamp(
   status: EngineStatus | undefined,
   engine: EngineId,

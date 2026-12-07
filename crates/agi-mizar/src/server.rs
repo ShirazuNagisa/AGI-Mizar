@@ -1164,9 +1164,28 @@ impl MizarServer {
         self.publish_card(card).await
     }
 
+    /// Publish the same card as a heartbeat, for the stale-date test.
+    #[doc(hidden)]
+    pub async fn publish_card_heartbeat_for_tests(&self, card: &crate::activity::Card) -> bool {
+        self.publish_card_with(card, true).await
+    }
+
     /// Publish a turn-end notification, for the same reason.
     #[doc(hidden)]
     pub async fn publish_turn_end_for_tests(&self, session: &SessionKey, title: &str, end: bool) {
+        self.core.mark_bridged_finish_for_tests(session);
+        self.publish_turn_end(session, title, end, "completed")
+            .await;
+    }
+
+    /// Exercise the gate without marking a bridge.
+    #[doc(hidden)]
+    pub async fn publish_turn_end_unbridged_for_tests(
+        &self,
+        session: &SessionKey,
+        title: &str,
+        end: bool,
+    ) {
         self.publish_turn_end(session, title, end, "completed")
             .await;
     }
@@ -1388,6 +1407,17 @@ impl MizarServer {
                                     }
                                 }
                             }
+                            // The card has no other periodic writer. A 60-second
+                            // republish is what refreshes iOS's `stale-date`;
+                            // the relay skips it for Android.
+                            let card = tracker.card();
+                            if !card.is_empty() {
+                                retry = !server.publish_card_with(&card, true).await;
+                            }
+                            // The lamp is allowed to go out while the computer
+                            // is idle: a hook install removed with no turn
+                            // running has no engine event of its own.
+                            server.core.publish_engine_statuses();
                         }
                         _ = reconcile.tick() => {
                             let mut audience: Vec<_> = server.store.devices().into_iter().filter(|device| device.is_live()).map(|device| (device.id, device.model)).collect();
@@ -1806,29 +1836,42 @@ impl MizarServer {
                 let (probes, operations_ready, settings_state_ready) = tokio::join!(
                     join_all(available.into_iter().map(
                         |(engine_id, engine, session)| async move {
-                            let (connected, detail) = engine.status();
+                            let status = self.core.status_of(engine_id);
                             let capabilities =
                                 probe_read_capabilities(engine.as_ref(), session.as_ref()).await;
-                            (engine_id, connected, detail, capabilities)
+                            (engine_id, status, capabilities)
                         }
                     )),
                     self.operations.ready(),
                     self.sessions.ready(),
                 );
-                let settings_supported = probes.iter().any(|(_, _, _, capabilities)| {
+                let settings_supported = probes.iter().any(|(_, _, capabilities)| {
                     capabilities.settings == Some(ReadCapability { supported: true })
                 });
-                let queue_supported = probes.iter().any(|(_, _, _, capabilities)| {
+                let queue_supported = probes.iter().any(|(_, _, capabilities)| {
                     capabilities.queue == Some(ReadCapability { supported: true })
                 });
                 let engines: Vec<Value> = probes
                     .into_iter()
-                    .map(|(engine_id, connected, detail, read_capabilities)| {
+                    .map(|(engine_id, status, read_capabilities)| {
+                        let status = status.unwrap_or_else(|| agi_protocol::api::EngineStatus {
+                            engine: engine_id,
+                            connected: false,
+                            available: false,
+                            configured: false,
+                            engaged: false,
+                            capabilities: agi_protocol::engine::Capabilities::default(),
+                            detail: Some("this agent is not hosted".to_string()),
+                            sessions: 0,
+                        });
                         json!({
                         "id": engine_id.as_str(),
                         "label": engine_id.label(),
-                        "connected": connected,
-                        "detail": detail,
+                        "connected": status.connected,
+                        "engaged": status.engaged,
+                        "available": status.available,
+                        "configured": status.configured,
+                        "detail": status.detail,
                         "capabilities": read_capabilities,
                         })
                     })
@@ -5305,8 +5348,20 @@ impl MizarServer {
                 )
             }
         };
-        let session_key = interaction.session.as_ref();
-        let session = session_key.map(|key| key.to_string());
+        // A notification is about an agent this app is driving. A global
+        // Claude Code `PreToolUse` from an unrelated process has no AGI Mizar
+        // lifecycle marker and must not wake the phone.
+        let Some(session_key) = interaction.session.as_ref() else {
+            return;
+        };
+        if !self.core.session_bridged(session_key) {
+            tracing::debug!(
+                "mizar: no notification for {} — its session is not bridged",
+                interaction.id
+            );
+            return;
+        }
+        let session = Some(session_key.to_string());
         // Which computer, and which conversation on it. The phone may be paired
         // with several hosts and this banner has to answer "who is blocked?"
         // before it is opened: without the host name every approval from every
@@ -5340,7 +5395,8 @@ impl MizarServer {
             "eventId": format!("alert:{host_id}:{}", interaction.id),
             "sentAt": activity_now(),
             "revision": revision,
-            "allowedDeviceIds": self.android_recipient_audience(session_key),
+            "allowedDeviceIds": self.android_recipient_audience(Some(session_key)),
+            "iosAllowedDeviceIds": self.ios_recipient_audience(Some(session_key)),
             // The same approval may be announced more than once (a retry, a
             // replay after a relay restart). APNs replaces a notification with
             // the same collapse id instead of stacking a second banner for a
@@ -5436,6 +5492,17 @@ impl MizarServer {
             .collect()
     }
 
+    /// The iOS audience for one session.
+    ///
+    /// The host's roster does not carry a platform, so this is the same
+    /// engine-scope/peer filter as Android; the relay applies it only to iOS
+    /// devices and keeps Android on the old field. Keeping the two fields
+    /// separate is what lets Android stay untouched while iOS gets the scoped
+    /// audience.
+    fn ios_recipient_audience(&self, session: Option<&SessionKey>) -> Vec<String> {
+        self.android_recipient_audience(session)
+    }
+
     /// Publish what the island should say.
     ///
     /// Always `phase: "start"`, which the relay turns into an update on a phone
@@ -5443,6 +5510,16 @@ impl MizarServer {
     /// which phones are showing one -- the relay already knows, because a card
     /// reports its own token.
     async fn publish_card(&self, card: &crate::activity::Card) -> bool {
+        self.publish_card_with(card, false).await
+    }
+
+    /// Publish one snapshot, optionally as a heartbeat.
+    ///
+    /// A heartbeat is the same authoritative card with `heartbeat: true`: the
+    /// relay uses it to refresh iOS's `stale-date`, while Android's Live Update
+    /// skips it so the existing Android mechanism does not gain a 60-second
+    /// update stream.
+    async fn publish_card_with(&self, card: &crate::activity::Card, heartbeat: bool) -> bool {
         // Empty is an authoritative snapshot of this host. The relay ends
         // the unified activity only after all registered hosts are empty.
         // Do not exclude a device just because presence says it is on screen.
@@ -5468,6 +5545,14 @@ impl MizarServer {
             "activity:{}:{sent_at}:{revision}",
             self.store.host_id()
         ));
+        // A capability marker for the relay: only a host that sends this is
+        // promising the 60-second heartbeat that keeps the stale date fresh.
+        // Without it an older desktop's card must keep its old no-stale
+        // behaviour rather than turning offline after three minutes.
+        body["staleAfter"] = json!(180);
+        if heartbeat {
+            body["heartbeat"] = json!(true);
+        }
         let devices = self.store.devices();
         for field in ["rows", "approvals"] {
             if let Some(items) = body.get_mut(field).and_then(Value::as_array_mut) {
@@ -5543,6 +5628,26 @@ impl MizarServer {
 
     /// One turn-end notification, and the end of the card when nothing is left.
     async fn publish_turn_end(&self, session: &SessionKey, title: &str, end: bool, reason: &str) {
+        // The completion is a fact about the turn, not about the moment it
+        // ended: Claude's lifecycle marker may already be gone. `take` is once,
+        // so a repeated finish cannot ring twice.
+        if !self.core.take_bridged_finish(session) {
+            tracing::debug!(
+                "mizar: no turn_end notification for {session} — the turn was not bridged"
+            );
+            return;
+        }
+        self.publish_turn_end_body(session, title, end, reason)
+            .await;
+    }
+
+    async fn publish_turn_end_body(
+        &self,
+        session: &SessionKey,
+        title: &str,
+        end: bool,
+        reason: &str,
+    ) {
         // A foreground phone draws its own card, but the presence report can be
         // stale: iOS suspends the process between the scene change and the
         // `push.presence` call. Excluding such a phone from the **end** push is
@@ -5572,6 +5677,7 @@ impl MizarServer {
         body["reason"] = json!(reason);
         body["eventId"] = json!(format!("turn:{}:{session}:{sent_at}:{revision}", host_id));
         body["allowedDeviceIds"] = json!(self.android_recipient_audience(Some(session)));
+        body["iosAllowedDeviceIds"] = json!(self.ios_recipient_audience(Some(session)));
         if let Err(error) = self.relay_post("/push/v1/notify", body).await {
             tracing::debug!("mizar: no turn-end notification — {error}");
         }
@@ -5928,13 +6034,16 @@ async fn hello(
     let engines: Vec<Value> = EngineId::all()
         .into_iter()
         .filter_map(|engine_id| {
-            let engine = server.core.engine(engine_id)?;
-            let (connected, detail) = engine.status();
+            server.core.engine(engine_id)?;
+            let status = server.core.status_of(engine_id)?;
             Some(json!({
                 "id": engine_id.as_str(),
                 "label": engine_id.label(),
-                "connected": connected,
-                "detail": detail,
+                "connected": status.connected,
+                "engaged": status.engaged,
+                "available": status.available,
+                "configured": status.configured,
+                "detail": status.detail,
             }))
         })
         .collect();
@@ -7071,6 +7180,13 @@ fn interaction_event(event: &agi_protocol::api::ApiEvent) -> Option<ServerFrame>
             "approval.resolved",
             json!({ "requestId": id, "outcome": "answered" }),
         )),
+        // The phone's Agent picker needs the bridge lamp to move without
+        // waiting for a session list. The desktop already publishes this event
+        // on every connect/disconnect/turn edge.
+        ApiEvent::EngineStatus { status } => Some(ServerFrame::event(
+            "engine_status",
+            json!({ "status": status }),
+        )),
         _ => None,
     }
 }
@@ -7205,6 +7321,7 @@ fn push_registration_body(device_id: &str, payload: &Value, token: &str) -> Valu
     for field in [
         "environment",
         "locale",
+        "deviceClass",
         "liveActivityToken",
         "liveActivityStartToken",
         "liveActivityVersion",

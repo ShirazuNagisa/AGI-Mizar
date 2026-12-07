@@ -211,6 +211,26 @@ pub trait Engine: Send + Sync {
     /// Whether a prompt can be sent right now, and a one-line reason.
     fn status(&self) -> (bool, Option<String>);
 
+    /// Whether this agent currently has a standing bridge to AGI Mizar.
+    ///
+    /// This is the lamp's answer, not the send gate: an agent whose bridge is
+    /// healthy is one the operator can start a conversation with, even while no
+    /// turn is running. DSH and Codex reuse [`Engine::status`]; Claude overrides
+    /// it with the hook installation's health because its transcripts alone do
+    /// not prove that AGI Mizar can observe or answer a turn.
+    fn bridge_attached(&self) -> (bool, Option<String>) {
+        self.status()
+    }
+
+    /// Whether one session is driven by this engine's AGI Mizar bridge.
+    ///
+    /// The default is the engine-level answer. Claude overrides it with the
+    /// lifecycle marker its hooks write, so a global `PreToolUse` from an
+    /// unrelated agent does not become a phone notification.
+    fn session_bridged(&self, _session: &SessionKey) -> bool {
+        self.bridge_attached().0
+    }
+
     /// Every session this engine currently lists.
     async fn sessions(&self) -> Result<Vec<Session>, EngineError>;
 

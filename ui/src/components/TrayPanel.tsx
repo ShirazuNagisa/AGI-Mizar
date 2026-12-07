@@ -21,7 +21,7 @@ import { applyPlatform } from '@/platform'
  * It is the same React bundle, served from the kernel with `?panel=tray`, so it
  * reads state the way the window does. The row copy comes from
  * `lib/engine-status` for the same reason: the panel and the home cards must
- * not disagree about what「运行中」means.
+ * not disagree about what「已连接」means.
  */
 export function TrayPanel({ kernel }: { kernel: Kernel }) {
   const [snapshot, setSnapshot] = useState<StateSnapshot | null>(null)

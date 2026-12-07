@@ -684,6 +684,11 @@ async fn host_info_names_the_agents_the_computer_serves() {
         .map(|engine| engine["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, vec!["dsh", "claude", "codex"]);
+    for engine in engines {
+        assert!(engine.get("engaged").is_some(), "{engine}");
+        assert!(engine.get("available").is_some(), "{engine}");
+        assert!(engine.get("configured").is_some(), "{engine}");
+    }
     // A phone that did not choose is told so, rather than being handed a filter
     // it never asked for.
     assert_eq!(value["result"]["engine"], Value::Null);

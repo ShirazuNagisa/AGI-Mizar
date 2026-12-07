@@ -35,8 +35,9 @@ export interface EngineStatus {
   /** Whether the operator picked it and its dependencies are in place. */
   configured: boolean
   /**
-   * The lamp: enabled here and live now. DSH is live while its plugin is
-   * attached; Claude/Codex only while a turn is running.
+   * The lamp: enabled here and bridged. DSH is bridged while its plugin is
+   * attached, Codex while its app-server is alive, Claude while its hooks and
+   * hook endpoint are present. A turn running is irrelevant.
    */
   engaged: boolean
   capabilities: Capabilities

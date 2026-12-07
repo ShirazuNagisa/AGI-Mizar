@@ -571,6 +571,16 @@ pub struct Core {
     manifest: RwLock<Option<ModelManifest>>,
     /// What each session is doing, and the interval it is on.
     states: Arc<Mutex<HashMap<SessionKey, StateMachine>>>,
+    /// Sessions whose current turn began on a healthy bridge.
+    ///
+    /// A completion notification is a fact about the turn, not about the moment
+    /// it ended: Claude's lifecycle marker may already be gone by the time the
+    /// session update says `running = false`. This set records the answer at
+    /// the start.
+    bridged_turns: Mutex<HashSet<SessionKey>>,
+    /// Turns that finished while their bridge was healthy, waiting for the
+    /// phone server to take the notification decision.
+    bridged_finishes: Mutex<HashSet<SessionKey>>,
     /// The state channel: encoded frames, one per state change or heartbeat.
     frames: broadcast::Sender<(SessionKey, Vec<u8>)>,
     /// Engines this installation knows about but could not host, and why.
@@ -703,6 +713,8 @@ impl Core {
             model_service: Arc::clone(&model_service),
             manifest: RwLock::new(manifest),
             states: Arc::new(Mutex::new(HashMap::new())),
+            bridged_turns: Mutex::new(HashSet::new()),
+            bridged_finishes: Mutex::new(HashSet::new()),
             frames: frame_tx.clone(),
             unavailable: RwLock::new(HashMap::new()),
             late: RwLock::new(HashMap::new()),
@@ -1695,6 +1707,70 @@ impl Core {
             .cloned()
     }
 
+    /// Whether this engine currently has a standing bridge to AGI Mizar.
+    ///
+    /// An engine that is not hosted answers `true`: it cannot produce an
+    /// interaction in the first place, and old hosts/tests without an engine
+    /// still need the notification path to behave as it did.
+    pub fn engine_bridged(&self, id: EngineId) -> bool {
+        self.engine(id)
+            .map(|engine| engine.bridge_attached().0)
+            .unwrap_or(true)
+    }
+
+    /// Whether one session belongs to a bridge this app is driving.
+    pub fn session_bridged(&self, session: &SessionKey) -> bool {
+        self.engine(session.engine)
+            .map(|engine| engine.session_bridged(session))
+            .unwrap_or(true)
+    }
+
+    /// Take the "this finished turn was bridged" fact, once.
+    ///
+    /// The phone server calls this before publishing a completion notification.
+    /// A terminal state frame can arrive before the session update, so the
+    /// start-time set is also a valid source.
+    pub fn take_bridged_finish(&self, session: &SessionKey) -> bool {
+        if self
+            .bridged_finishes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session)
+        {
+            return true;
+        }
+        self.bridged_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session)
+    }
+
+    /// Mark a completion as bridged for tests that exercise the notification body.
+    pub fn mark_bridged_finish_for_tests(&self, session: &SessionKey) {
+        self.bridged_finishes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session.clone());
+    }
+
+    /// The engine status as the lamp and `host.info` read it.
+    pub fn status_of(&self, id: EngineId) -> Option<EngineStatus> {
+        self.status_of_impl(id)
+    }
+
+    /// Re-announce every hosted engine's bridge state.
+    ///
+    /// Used by the phone server's 60-second maintenance tick: a hook install
+    /// removed while the computer is idle has no engine event to announce it,
+    /// and the lamp must not stay lit forever.
+    pub fn publish_engine_statuses(&self) {
+        for id in EngineId::all() {
+            if let Some(status) = self.status_of(id) {
+                self.publish(ApiEvent::EngineStatus { status });
+            }
+        }
+    }
+
     /// Re-read one engine's session list into the store.
     ///
     /// The store a client reads is updated by engine events, and an archive
@@ -2499,13 +2575,34 @@ impl Core {
                 let finished = was_running && !session.running;
                 let now_running = session.running;
                 let key = session.key.clone();
+                let started_bridged =
+                    !was_running && now_running && self.session_bridged(&session.key);
                 {
                     let mut store = self.store_write();
                     store.sessions.insert(session.key.clone(), session.clone());
                 }
+                if started_bridged {
+                    self.bridged_turns
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(key.clone());
+                }
+                if finished
+                    && self
+                        .bridged_turns
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&key)
+                {
+                    self.bridged_finishes
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(key.clone());
+                }
                 self.publish(ApiEvent::SessionUpdated { session });
-                // The lamp is derived from "is a turn running", so a start or a
-                // stop has to move it before the next snapshot poll would.
+                // The lamp is the persistent bridge, but a session edge is still
+                // a cheap moment to re-announce it (and a Claude child starting
+                // or stopping can mean the bridge's own health moved).
                 if was_running != now_running {
                     if let Some(status) = self.status_of(engine) {
                         self.publish(ApiEvent::EngineStatus { status });
@@ -2523,6 +2620,14 @@ impl Core {
                     store.sessions.remove(&key);
                     store.records.remove(&key);
                 }
+                self.bridged_turns
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&key);
+                self.bridged_finishes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&key);
                 self.publish(ApiEvent::SessionRemoved { session: key });
                 // An archived session may have been the only running one.
                 if let Some(status) = self.status_of(engine) {
@@ -2580,6 +2685,14 @@ impl Core {
                 // The status is read from the engine itself rather than carried
                 // in the event, so a reconnect cannot publish a stale detail.
                 if let Some(status) = self.status_of(engine) {
+                    if !status.engaged {
+                        // A turn that was running when its bridge died is not a
+                        // turn the phone should get a completion for.
+                        self.bridged_turns
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .retain(|key| key.engine != engine);
+                    }
                     self.publish(ApiEvent::EngineStatus { status });
                 }
             }
@@ -2590,7 +2703,7 @@ impl Core {
     }
 
     /// One engine's status, as the engine switch draws it.
-    fn status_of(&self, id: EngineId) -> Option<EngineStatus> {
+    fn status_of_impl(&self, id: EngineId) -> Option<EngineStatus> {
         let configured = self.engine_configured(id);
         let missing = self
             .unavailable
@@ -2598,22 +2711,15 @@ impl Core {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&id)
             .cloned();
-        let (sessions, running) = {
+        let sessions = {
             let store = self.store_read();
-            let mut sessions = 0usize;
-            let mut running = false;
-            for (key, session) in &store.sessions {
-                if key.engine == id {
-                    sessions += 1;
-                    running |= session.running;
-                }
-            }
-            (sessions, running)
+            store.sessions.keys().filter(|key| key.engine == id).count()
         };
 
         match self.engine(id) {
             Some(engine) => {
                 let (connected, detail) = engine.status();
+                let (bridged, bridge_detail) = engine.bridge_attached();
                 Some(EngineStatus {
                     engine: id,
                     connected,
@@ -2621,13 +2727,17 @@ impl Core {
                     // against transcripts even when its CLI is nowhere.
                     available: missing.is_none(),
                     configured,
-                    // Claude and Codex have no standing socket: their engine
-                    // status is "the adapter can take a prompt", not "something
-                    // is attached". A lamp that stayed on for a machine that was
-                    // never opened is why the running turn is the evidence.
-                    engaged: configured && connected && (id == EngineId::Dsh || running),
+                    // The lamp answers "is this agent bridged and ready to be
+                    // started?", not "is a turn running right now". DSH answers
+                    // with its plugin socket, Codex with its app-server, Claude
+                    // with the hook installation and endpoint.
+                    engaged: configured && bridged,
                     capabilities: engine.capabilities(),
-                    detail,
+                    detail: if bridged {
+                        detail
+                    } else {
+                        bridge_detail.or(detail)
+                    },
                     sessions,
                 })
             }
@@ -4213,6 +4323,7 @@ mod tests {
         /// product installed does.
         usage: Option<Vec<UsageDay>>,
         events: broadcast::Sender<EngineEvent>,
+        bridge: std::sync::atomic::AtomicBool,
     }
 
     impl Fake {
@@ -4223,7 +4334,13 @@ mod tests {
                 sessions,
                 usage,
                 events,
+                bridge: std::sync::atomic::AtomicBool::new(true),
             })
+        }
+
+        fn set_bridged(&self, bridged: bool) {
+            self.bridge
+                .store(bridged, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -4349,11 +4466,11 @@ mod tests {
     }
 
     #[test]
-    fn the_lamp_needs_enabled_plus_a_live_turn_without_a_standing_socket() {
+    fn the_lamp_is_bridged_even_with_no_turn_running() {
         let core = Core::new(vec![
             Fake::new(EngineId::Codex, Vec::new(), None) as Arc<dyn Engine>
         ]);
-        // Not enabled here: even a connected adapter must not light up.
+        // Not enabled here: even a bridged adapter must not light up.
         let idle = core.status_of(EngineId::Codex).unwrap();
         assert!(idle.connected, "the fake adapter can take a prompt");
         assert!(!idle.engaged, "but the operator never switched it on");
@@ -4361,22 +4478,12 @@ mod tests {
         core.set_engine_configured(EngineId::Codex, true);
         let idle = core.status_of(EngineId::Codex).unwrap();
         assert!(idle.connected);
-        assert!(!idle.engaged, "connected is not the same as a live turn");
-
-        {
-            let mut store = core.store_write();
-            let mut session = Session::bare(SessionKey::new(EngineId::Codex, "c-1"), 0);
-            session.running = true;
-            store.sessions.insert(session.key.clone(), session);
-        }
-        let live = core.status_of(EngineId::Codex).unwrap();
         assert!(
-            live.engaged,
-            "a running turn is the evidence the lamp wants"
+            idle.engaged,
+            "a standing bridge is the lamp's evidence, not a running turn"
         );
 
-        // DSH is the exception: its plugin is the standing link, so the lamp is
-        // on while attached even when no turn is running.
+        // DSH answers the same way: its plugin is the standing link.
         let dsh = Core::new(vec![
             Fake::new(EngineId::Dsh, Vec::new(), None) as Arc<dyn Engine>
         ]);
@@ -4384,6 +4491,32 @@ mod tests {
         let attached = dsh.status_of(EngineId::Dsh).unwrap();
         assert!(attached.connected);
         assert!(attached.engaged);
+    }
+
+    #[test]
+    fn a_completion_is_bridged_only_when_the_turn_started_bridged() {
+        let fake = Fake::new(EngineId::Dsh, Vec::new(), None);
+        let core = Core::new(vec![fake.clone() as Arc<dyn Engine>]);
+        core.set_engine_configured(EngineId::Dsh, true);
+        let key = SessionKey::new(EngineId::Dsh, "s-bridge");
+
+        let mut start = Session::bare(key.clone(), 0);
+        start.running = true;
+        let mut finish = Session::bare(key.clone(), 0);
+        finish.running = false;
+
+        // A turn that began before the bridge existed is not a bridged turn.
+        fake.set_bridged(false);
+        core.on_engine_event(EngineId::Dsh, EngineEvent::SessionUpdated(start.clone()));
+        core.on_engine_event(EngineId::Dsh, EngineEvent::SessionUpdated(finish.clone()));
+        assert!(!core.take_bridged_finish(&key));
+
+        // The same turn, now started while the bridge is attached, counts once.
+        fake.set_bridged(true);
+        core.on_engine_event(EngineId::Dsh, EngineEvent::SessionUpdated(start));
+        core.on_engine_event(EngineId::Dsh, EngineEvent::SessionUpdated(finish));
+        assert!(core.take_bridged_finish(&key));
+        assert!(!core.take_bridged_finish(&key), "the fact is consumed once");
     }
 
     #[tokio::test]
@@ -4650,6 +4783,10 @@ mod tests {
 
         fn status(&self) -> (bool, Option<String>) {
             (true, None)
+        }
+
+        fn bridge_attached(&self) -> (bool, Option<String>) {
+            (self.bridge.load(std::sync::atomic::Ordering::Relaxed), None)
         }
 
         async fn sessions(&self) -> Result<Vec<Session>, EngineError> {

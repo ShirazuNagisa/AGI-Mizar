@@ -46,6 +46,15 @@ pub fn settings_path() -> PathBuf {
     claude_home().join("settings.json")
 }
 
+/// The endpoint AGI Mizar publishes for its hook shim.
+///
+/// The same file `agi-core` writes while the app is running. Kept here as a
+/// path helper so this crate can answer "is the bridge healthy?" without
+/// depending on the kernel that owns the HTTP server.
+pub fn hook_endpoint_path() -> PathBuf {
+    agi_platform::data_dir().join("hook.json")
+}
+
 /// Whether a file name looks like a session transcript.
 ///
 /// Subagent transcripts live in a `subagents/` subdirectory and are excluded by

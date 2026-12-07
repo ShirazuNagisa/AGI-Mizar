@@ -161,6 +161,7 @@ async fn a_running_session_becomes_a_card_the_relay_can_start() {
     assert!(body["eventId"]
         .as_str()
         .is_some_and(|id| id.starts_with("activity:")));
+    assert_eq!(body["staleAfter"], 180);
     assert!(body["sentAt"].as_i64().is_some_and(|sent_at| sent_at > 0));
     assert!(body["rows"][0]["allowedDeviceIds"]
         .as_array()
@@ -245,6 +246,10 @@ async fn a_finished_turn_ends_the_card_and_says_which_session() {
         .is_some_and(|id| id.starts_with("turn:")));
     assert_eq!(
         body["allowedDeviceIds"],
+        json!([store.devices()[0].id.clone()])
+    );
+    assert_eq!(
+        body["iosAllowedDeviceIds"],
         json!([store.devices()[0].id.clone()])
     );
     assert_eq!(body["body"], "Refactor the parser is done");
@@ -358,6 +363,10 @@ async fn a_question_push_names_the_session_and_the_text_to_draw() {
     assert!(body["sentAt"].as_i64().is_some_and(|sent_at| sent_at > 0));
     assert_eq!(
         body["allowedDeviceIds"],
+        json!([store.devices()[0].id.clone()])
+    );
+    assert_eq!(
+        body["iosAllowedDeviceIds"],
         json!([store.devices()[0].id.clone()])
     );
     // A repeated wake-up for the same interaction replaces its banner instead
@@ -708,4 +717,39 @@ async fn android_push_capability_is_forwarded_only_for_the_supported_version() {
         .expect("the second registration reached the relay")
         .body;
     assert!(body.get("androidPushVersion").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn an_unbridged_turn_end_is_silent() {
+    let (server, _store, _dir) = start().await;
+    let (base, seen) = fake_relay().await;
+    server.attach_relay(RelayClient::new(base, "a-tunnel-token", 1));
+
+    let key = SessionKey::new(EngineId::Dsh, "s-unbridged");
+    server
+        .publish_turn_end_unbridged_for_tests(&key, "Never announced", true)
+        .await;
+
+    assert!(
+        requests_to(&seen, "/push/v1/notify").is_empty(),
+        "a completion for a turn that never had a bridge must not reach the relay"
+    );
+}
+
+#[tokio::test]
+async fn a_heartbeat_republishes_the_card_with_a_marker() {
+    let (server, _store, _dir) = start().await;
+    let (base, seen) = fake_relay().await;
+    server.attach_relay(RelayClient::new(base, "a-tunnel-token", 1));
+
+    server.publish_card_heartbeat_for_tests(&card()).await;
+
+    let requests = requests_to(&seen, "/push/v1/activity");
+    let body = requests
+        .iter()
+        .find(|request| request.body["heartbeat"] == true)
+        .map(|request| &request.body)
+        .expect("the heartbeat reached the relay");
+    assert!(!body["rows"].as_array().unwrap().is_empty());
+    assert!(body["revision"].as_u64().is_some());
 }

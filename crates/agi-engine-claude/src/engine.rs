@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agi_engine::{
     Answer, Engine, EngineError, EngineEvent, FrozenPromptSettings, PromptEngineTurnReceipt,
@@ -211,6 +211,12 @@ struct State {
     /// terminal: the transcript cannot say "still running", it only stops being
     /// appended to. `UserPromptSubmit` opens this and `Stop` closes it.
     active: HashSet<String>,
+    /// Sessions whose lifecycle hooks prove AGI Mizar is driving them.
+    ///
+    /// Distinct from `active`: a global `PreToolUse` can arrive for a session
+    /// this app never saw start, and that must not become a phone notification.
+    /// `SessionStart` / `UserPromptSubmit` add; `Stop` / `SessionEnd` remove.
+    bridged: HashSet<String>,
     overrides: HashMap<String, Overrides>,
     /// One writer per session: a plain or frozen child owns it until exit.
     writers: HashSet<String>,
@@ -224,12 +230,16 @@ impl State {
             sessions: HashMap::new(),
             children: HashMap::new(),
             active: HashSet::new(),
+            bridged: HashSet::new(),
             overrides: HashMap::new(),
             writers: HashSet::new(),
             frozen: HashMap::new(),
         }
     }
 }
+
+/// The bridge's health and the sentence explaining it.
+type BridgeHealth = (bool, Option<String>);
 
 /// The Claude Code engine.
 pub struct ClaudeEngine {
@@ -241,8 +251,20 @@ pub struct ClaudeEngine {
     attended: AtomicBool,
     projects: PathBuf,
     binary: String,
+    /// Whether the CLI behind `binary` was actually found at boot.
+    ///
+    /// Transcripts alone keep the list readable on a machine that never
+    /// installed Claude Code, but they cannot start a session. The bridge lamp
+    /// must not claim otherwise.
+    binary_available: AtomicBool,
     /// Parsed transcripts, per file, so a fold reads only what changed.
     usage_cache: Mutex<agi_engine::usage::ScanCache>,
+    /// Last answer to "are the hooks and their endpoint still there?".
+    ///
+    /// `status_of` is read by every snapshot and every engine event, and the
+    /// answer only changes when the operator edits settings or installs the
+    /// app. Five seconds keeps the lamp responsive without a file read per poll.
+    bridge_cache: Mutex<Option<(Instant, BridgeHealth)>>,
     /// A weak handle to self, so a method taking `&self` can start a task that
     /// owns the engine. `Arc::new_cyclic` fills it in after construction.
     me: Weak<ClaudeEngine>,
@@ -260,7 +282,9 @@ impl ClaudeEngine {
             attended: AtomicBool::new(false),
             projects: projects.into(),
             binary: binary.into(),
+            binary_available: AtomicBool::new(true),
             usage_cache: Mutex::new(agi_engine::usage::ScanCache::new()),
+            bridge_cache: Mutex::new(None),
             me: me.clone(),
         })
     }
@@ -268,12 +292,67 @@ impl ClaudeEngine {
     /// Build over the real `~/.claude/projects` and a `claude` found on `PATH`.
     pub fn from_environment() -> Arc<Self> {
         let binary = std::env::var("AGI_CLAUDE_BIN").unwrap_or_else(|_| "claude".to_string());
-        Self::new(paths::projects_dir(), binary)
+        let engine = Self::new(paths::projects_dir(), binary);
+        // This constructor is the boot path's "no executable was found" arm.
+        // Transcripts make the list readable; they do not make the bridge.
+        engine.binary_available.store(false, Ordering::Relaxed);
+        engine
     }
 
     /// Tell the engine whether a UI is watching.
     pub fn set_attended(&self, attended: bool) {
         self.attended.store(attended, Ordering::Relaxed);
+    }
+
+    /// Whether the hook bridge is installed and reachable right now.
+    ///
+    /// The facts a phone needs before it can say "this agent is ready": Claude
+    /// Code is told to call us, the CLI exists, and the endpoint the hook shim
+    /// reads is published by a running AGI Mizar. None of them depends on a
+    /// turn, which is what makes the lamp persistent.
+    fn bridge_health(&self) -> BridgeHealth {
+        let now = Instant::now();
+        if let Some((at, health)) = &*self
+            .bridge_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            if now.duration_since(*at) < Duration::from_secs(5) {
+                return health.clone();
+            }
+        }
+
+        let installed = crate::installer::installed_count(&paths::settings_path()).unwrap_or(0);
+        let endpoint = paths::hook_endpoint_path().is_file();
+        let binary = Path::new(&self.binary);
+        let binary_ok = self.binary_available.load(Ordering::Relaxed)
+            && (!binary.is_absolute() || binary.is_file());
+        let health = if installed < crate::installer::HOOK_EVENTS.len() {
+            (
+                false,
+                Some(format!(
+                    "Claude Code hooks: {installed}/{}",
+                    crate::installer::HOOK_EVENTS.len()
+                )),
+            )
+        } else if !endpoint {
+            (
+                false,
+                Some("the AGI Mizar hook endpoint is missing".to_string()),
+            )
+        } else if !binary_ok {
+            (
+                false,
+                Some(format!("claude was not found at {}", self.binary)),
+            )
+        } else {
+            (true, Some("Claude Code hooks are installed".to_string()))
+        };
+        *self
+            .bridge_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((now, health.clone()));
+        health
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -552,6 +631,7 @@ impl ClaudeEngine {
                             }
                         }
                         state.writers.remove(&session_id);
+                        state.bridged.remove(&session_id);
                         true
                     } else {
                         false
@@ -772,9 +852,11 @@ impl ClaudeEngine {
             command.current_dir(cwd);
         }
 
+        self.state().bridged.insert(session.id.clone());
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
+                self.state().bridged.remove(&session.id);
                 self.release_writer(&session.id);
                 return Err(EngineError::upstream(format!(
                     "could not start {}: {error}",
@@ -814,7 +896,11 @@ impl ClaudeEngine {
             });
         }
 
-        self.state().children.insert(session.id.clone(), child);
+        {
+            let mut state = self.state();
+            state.children.insert(session.id.clone(), child);
+            state.bridged.insert(session.id.clone());
+        }
         self.remember_frozen(&session.id, &frame_uuid);
         self.watch_child(
             session.id.clone(),
@@ -970,7 +1056,12 @@ impl ClaudeEngine {
             // Everything else is a hint that a row changed. The transcript is
             // the truth; this only decides when to look at it again — and, for
             // the two lifecycle hooks, whether the turn is still open.
-            "UserPromptSubmit" | "SessionStart" => {
+            // A session starting is not enough to prove AGI Mizar is driving
+            // it: a global `PreToolUse` from an unrelated process may share the
+            // same Claude install. A submitted prompt is the lifecycle event
+            // that says this session is ours. AGI's own `claude -p` children
+            // are marked by `run_prompt`/the frozen path instead.
+            "SessionStart" => {
                 if let Some(id) = &session {
                     self.state().active.insert(id.clone());
                 }
@@ -980,9 +1071,23 @@ impl ClaudeEngine {
                 }
                 None
             }
+            "UserPromptSubmit" => {
+                if let Some(id) = &session {
+                    let mut state = self.state();
+                    state.active.insert(id.clone());
+                    state.bridged.insert(id.clone());
+                }
+                if let Some(id) = session {
+                    self.refresh_sessions();
+                    self.touch(&id);
+                }
+                None
+            }
             "Stop" | "SessionEnd" => {
                 if let Some(id) = &session {
-                    self.state().active.remove(id);
+                    let mut state = self.state();
+                    state.active.remove(id);
+                    state.bridged.remove(id);
                 }
                 if let Some(id) = session {
                     self.refresh_sessions();
@@ -1127,7 +1232,9 @@ impl ClaudeEngine {
             command.current_dir(cwd);
         }
 
+        self.state().bridged.insert(session.id.clone());
         let mut child = command.spawn().map_err(|error| {
+            self.state().bridged.remove(&session.id);
             EngineError::upstream(format!("could not start {}: {error}", self.binary))
         })?;
 
@@ -1159,7 +1266,11 @@ impl ClaudeEngine {
             });
         }
 
-        self.state().children.insert(session.id.clone(), child);
+        {
+            let mut state = self.state();
+            state.children.insert(session.id.clone(), child);
+            state.bridged.insert(session.id.clone());
+        }
 
         // Watch for the end, then refresh: the transcript is what changed.
         let engine = Arc::clone(self);
@@ -1188,7 +1299,11 @@ impl ClaudeEngine {
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            engine.state().writers.remove(&id);
+            {
+                let mut state = engine.state();
+                state.writers.remove(&id);
+                state.bridged.remove(&id);
+            }
             engine.refresh_sessions();
             engine.touch(&id);
         });
@@ -1434,6 +1549,14 @@ impl Engine for ClaudeEngine {
                 format!("no transcripts yet at {}", self.projects.display())
             }),
         )
+    }
+
+    fn bridge_attached(&self) -> (bool, Option<String>) {
+        self.bridge_health()
+    }
+
+    fn session_bridged(&self, session: &SessionKey) -> bool {
+        self.state().bridged.contains(&session.id)
     }
 
     async fn sessions(&self) -> Result<Vec<Session>, EngineError> {
@@ -2098,6 +2221,26 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_hooks_mark_a_session_as_bridged() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ClaudeEngine::new(dir.path(), "claude");
+        let key = SessionKey::new(EngineId::Claude, "s-lifecycle");
+        let payload = json!({ "session_id": "s-lifecycle" });
+
+        assert!(!engine.session_bridged(&key));
+        engine.handle_hook("UserPromptSubmit", &payload).await;
+        assert!(
+            engine.session_bridged(&key),
+            "the prompt started a bridged turn"
+        );
+        engine.handle_hook("Stop", &payload).await;
+        assert!(
+            !engine.session_bridged(&key),
+            "the turn is no longer bridged"
+        );
     }
 
     #[tokio::test]

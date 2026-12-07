@@ -5,9 +5,9 @@ import type { EngineId, EngineStatus } from '@/api'
  *
  * `connected` is deliberately not used here: it is the send gate ("can a prompt
  * go through"), and Claude Code / Codex answer true whenever they are
- * installed, so it cannot tell a running turn from an idle one. `engaged` is
- * the live answer — DSH while its plugin is attached, the host engines only
- * while a turn runs.
+ * installed. `engaged` is the bridge answer — DSH while its plugin is attached,
+ * Codex while its app-server is alive, Claude while its hooks, shim and hook
+ * endpoint are in place. It does not depend on a turn running.
  */
 export type EnginePhase = 'unknown' | 'missing' | 'unconfigured' | 'live' | 'idle'
 
@@ -28,20 +28,19 @@ export function enginePhase(status: EngineStatus | undefined, assumeInstalled = 
 /**
  * The phase as a person reads it.
  *
- * Only DSH calls its idle state「未连接」: it is the one engine with a standing
- * connection to lose. Claude Code and Codex are「运行中」during a turn and
- *「空闲」between, because there is nothing to be disconnected from.
+ * All three agents answer the same question now: is the bridge there, so the
+ * operator can start a conversation? A turn running is not part of the label.
  */
-export function enginePhaseLabel(phase: EnginePhase, engine: EngineId): string {
+export function enginePhaseLabel(phase: EnginePhase, _engine: EngineId): string {
   switch (phase) {
     case 'missing':
       return '本机未安装'
     case 'unconfigured':
       return '尚未配置'
     case 'live':
-      return engine === 'dsh' ? '已连接' : '运行中'
+      return '已连接'
     case 'idle':
-      return engine === 'dsh' ? '未连接' : '空闲'
+      return '未连接'
     default:
       return '未连接'
   }
