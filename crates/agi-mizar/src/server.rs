@@ -1833,7 +1833,7 @@ impl MizarServer {
                         })
                     })
                     .collect();
-                let (probes, operations_ready, settings_state_ready) = tokio::join!(
+                let (probes, operations_ready) = tokio::join!(
                     join_all(available.into_iter().map(
                         |(engine_id, engine, session)| async move {
                             let status = self.core.status_of(engine_id);
@@ -1843,14 +1843,7 @@ impl MizarServer {
                         }
                     )),
                     self.operations.ready(),
-                    self.sessions.ready(),
                 );
-                let settings_supported = probes.iter().any(|(_, _, capabilities)| {
-                    capabilities.settings == Some(ReadCapability { supported: true })
-                });
-                let queue_supported = probes.iter().any(|(_, _, capabilities)| {
-                    capabilities.queue == Some(ReadCapability { supported: true })
-                });
                 let engines: Vec<Value> = probes
                     .into_iter()
                     .map(|(engine_id, status, read_capabilities)| {
@@ -1876,18 +1869,17 @@ impl MizarServer {
                         })
                     })
                     .collect();
-                // These two bits describe methods this host implements. The
+                // These bits describe methods this host implements. The
                 // per-engine fields above carry the actual current answers, so
-                // an offline agent is represented by an empty capability object
-                // plus `connected:false`, not by pretending this desktop is old.
+                // an agent whose session cannot answer settings today is
+                // represented by `capabilities.settings.supported: false`, not
+                // by withholding the host method and pretending this desktop is
+                // old. Withholding it made iOS show "update AGI Mizar" on a
+                // current build whenever no session happened to support it.
                 capabilities.push("ios.bootstrap.v1");
                 capabilities.push("agent.capabilities.v1");
-                if settings_supported && settings_state_ready {
-                    capabilities.push("session.settings.v1");
-                }
-                if queue_supported && settings_state_ready {
-                    capabilities.push("session.queue.v1");
-                }
+                capabilities.push("session.settings.v1");
+                capabilities.push("session.queue.v1");
                 if operations_ready
                     && EngineId::all()
                         .into_iter()

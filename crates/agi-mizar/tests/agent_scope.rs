@@ -763,6 +763,50 @@ async fn host_info_names_the_agents_the_computer_serves() {
     assert_eq!(codex["capabilities"]["queue"]["supported"], true);
 }
 
+/// A current desktop must not look old just because the one session a probe
+/// happened to read cannot answer settings today.
+///
+/// iOS maps a missing `session.settings.v1` to "Update AGI Mizar", so coupling
+/// that method bit to the current engine answer made a current build show the
+/// update page whenever its sessions were Claude Desktop / GUI threads without a
+/// frozen settings boundary. The per-engine `capabilities.settings.supported`
+/// already carries the honest answer for this agent.
+#[tokio::test]
+async fn host_info_declares_settings_methods_even_when_no_session_can_answer_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DeviceStore::open(dir.path().join("devices.json"), "test-host").unwrap();
+    let fake = Fake::new(EngineId::Claude);
+    fake.frozen_unavailable.store(true, Ordering::SeqCst);
+    let core = Core::new(vec![Arc::clone(&fake) as Arc<dyn Engine>]);
+    core.start().await;
+    let server = MizarServer::new(Arc::clone(&core), Arc::clone(&store), "/tmp/dsh-home");
+    server.bind(0).await.unwrap();
+
+    let issued = store
+        .issue("iPhone", Some("account:acct-1:phone-1:claude".to_string()))
+        .unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, None).await;
+    let info = call(&mut socket, "host.info", json!({})).await;
+
+    let advertised = info["result"]["plugin"]["capabilities"]
+        .as_array()
+        .expect("plugin.capabilities[]");
+    for capability in ["session.settings.v1", "session.queue.v1"] {
+        assert!(
+            advertised.iter().any(|item| item == capability),
+            "a current host must still declare {capability}: {info}"
+        );
+    }
+    let claude = info["result"]["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|engine| engine["id"] == "claude")
+        .expect("Claude engine");
+    assert_eq!(claude["capabilities"]["settings"]["supported"], false);
+    assert_eq!(claude["capabilities"]["queue"]["supported"], false);
+}
+
 #[tokio::test]
 async fn bootstrap_engine_scopes_all_five_reads_without_merging_agents() {
     let (server, store, _core, _fakes, _dir) = start().await;

@@ -64,10 +64,6 @@ impl SessionService {
         }
     }
 
-    pub(crate) async fn ready(&self) -> bool {
-        self.ensure_loaded().await.is_ok()
-    }
-
     pub(crate) async fn lock_session(&self, session: &SessionKey) -> OwnedMutexGuard<()> {
         let key = session.to_string();
         let lock = {

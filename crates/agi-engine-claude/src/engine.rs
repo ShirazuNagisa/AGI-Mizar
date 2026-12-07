@@ -30,6 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use agi_engine::{
+    process_presence::{running as agent_process_running, AgentProcess},
     Answer, Engine, EngineError, EngineEvent, FrozenPromptSettings, PromptEngineTurnReceipt,
     PromptMode, PromptTurnObservation, PromptTurnReceipt,
 };
@@ -304,12 +305,16 @@ impl ClaudeEngine {
         self.attended.store(attended, Ordering::Relaxed);
     }
 
-    /// Whether the hook bridge is installed and reachable right now.
+    /// Whether the hook bridge is installed, reachable, and backed by a running
+    /// Claude Code process.
     ///
     /// The facts a phone needs before it can say "this agent is ready": Claude
-    /// Code is told to call us, the CLI exists, and the endpoint the hook shim
-    /// reads is published by a running AGI Mizar. None of them depends on a
-    /// turn, which is what makes the lamp persistent.
+    /// Code is told to call us, the CLI exists, the endpoint the hook shim reads
+    /// is published by a running AGI Mizar, and a `claude` process is actually
+    /// running. The last one is the operator's "opened the agent" signal; the
+    /// first three alone would light the lamp for an installation nobody is
+    /// using. None of them depends on a turn, which is what makes the lamp
+    /// persistent while the agent sits idle.
     fn bridge_health(&self) -> BridgeHealth {
         let now = Instant::now();
         if let Some((at, health)) = &*self
@@ -345,6 +350,11 @@ impl ClaudeEngine {
                 false,
                 Some(format!("claude was not found at {}", self.binary)),
             )
+        } else if !agent_process_running(AgentProcess::Claude) {
+            // Hooks installed and the endpoint reachable is not the same as
+            // Claude Code being open. The operator asked the lamp to mean
+            // "the agent is running and bridged", not "the agent is installed".
+            (false, Some("Claude Code is not running".to_string()))
         } else {
             (true, Some("Claude Code hooks are installed".to_string()))
         };

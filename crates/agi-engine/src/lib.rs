@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 pub mod goal_plan;
+pub mod process_presence;
 pub mod usage;
 
 pub use goal_plan::{Goal, GoalPlan, Plan, PlanStep};

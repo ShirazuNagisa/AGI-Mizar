@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use agi_engine::{
+    process_presence::{running as agent_process_running, AgentProcess},
     Answer, Engine, EngineError, EngineEvent, FrozenPromptSettings, PromptAcceptance,
     PromptEngineTurnReceipt, PromptMode,
 };
@@ -1424,6 +1425,23 @@ impl Engine for CodexEngine {
     fn status(&self) -> (bool, Option<String>) {
         let state = self.state();
         (state.connected, state.detail.clone())
+    }
+
+    /// The lamp also asks whether Codex itself is open.
+    ///
+    /// The app-server is AGI Mizar's own child; it says the bridge works, not
+    /// that the operator opened Codex. A user who did has either the Codex /
+    /// ChatGPT window or the `codex` CLI, and [`agent_process_running`] looks
+    /// for that process while excluding our `app-server`.
+    fn bridge_attached(&self) -> (bool, Option<String>) {
+        let (connected, detail) = self.status();
+        if !connected {
+            return (false, detail);
+        }
+        if !agent_process_running(AgentProcess::Codex) {
+            return (false, Some("Codex is not running".to_string()));
+        }
+        (true, detail)
     }
 
     async fn sessions(&self) -> Result<Vec<Session>, EngineError> {
