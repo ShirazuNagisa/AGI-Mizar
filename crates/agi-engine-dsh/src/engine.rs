@@ -1725,12 +1725,13 @@ impl Engine for DshEngine {
     }
 
     fn capabilities(&self) -> Capabilities {
-        // What the 0.9.0 plugin can actually do today. Attachments, fork, archive
-        // and file preview are passthroughs that exist in DSH but are not wired
-        // here yet; a capability that is off hides a button instead of failing a
-        // click.
+        // What the 0.9.0 plugin can actually do today. Attachments are wired:
+        // `send_prompt` puts image bytes inline and file paths into the prompt.
+        // Fork, archive and file preview are passthroughs that exist in DSH but
+        // are not wired here yet; a capability that is off hides a button
+        // instead of failing a click.
         Capabilities {
-            attachments: false,
+            attachments: true,
             file_preview: false,
             fork: false,
             archive: false,

@@ -688,6 +688,7 @@ async fn host_info_names_the_agents_the_computer_serves() {
         assert!(engine.get("engaged").is_some(), "{engine}");
         assert!(engine.get("available").is_some(), "{engine}");
         assert!(engine.get("configured").is_some(), "{engine}");
+        assert!(engine.get("attachments").is_some(), "{engine}");
     }
     // A phone that did not choose is told so, rather than being handed a filter
     // it never asked for.

@@ -1864,6 +1864,7 @@ impl MizarServer {
                         "engaged": status.engaged,
                         "available": status.available,
                         "configured": status.configured,
+                        "attachments": status.capabilities.attachments,
                         "detail": status.detail,
                         "capabilities": read_capabilities,
                         })
