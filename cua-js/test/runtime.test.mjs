@@ -351,6 +351,66 @@ test("rewriteDocumentation is served locally without a bridge call", async (t) =
   assert.equal(bridge.calls("rewriteDocumentation").length, 0);
 });
 
+test("first getState delivers the full operating contract once", async (t) => {
+  const bridge = withBridge(t);
+  await bridge.run(
+    'await cua.getState({ appBundleId: "com.example.app", windowId: 1 });\n"first"'
+  );
+  const docs = bridge
+    .emits("text")
+    .filter((m) => typeof m.text === "string" && m.text.includes("The nine rules"));
+  assert.equal(docs.length, 1);
+  assert.ok(docs[0].text.length > 4000, `contract is unexpectedly short: ${docs[0].text.length}`);
+
+  await bridge.run(
+    'await cua.getState({ appBundleId: "com.example.app", windowId: 1 });\n"second"'
+  );
+  const after = bridge
+    .emits("text")
+    .filter((m) => typeof m.text === "string" && m.text.includes("The nine rules"));
+  assert.equal(after.length, 1, "later observations must not repeat the contract");
+});
+
+test("rewriteDocumentation returns the same contract that was injected", async (t) => {
+  const bridge = withBridge(t);
+  await bridge.run('await cua.getState({ appBundleId: "com.example.app", windowId: 1 })');
+  const injected = bridge
+    .emits("text")
+    .find((m) => typeof m.text === "string" && m.text.includes("The nine rules"));
+  const result = await bridge.run("await cua.rewriteDocumentation()");
+  assert.equal(result.ok, true);
+  assert.equal(result.value, injected.text);
+});
+
+test("app guidance is injected once per bundle id", async (t) => {
+  const bridge = withBridge(t);
+  const notes = () =>
+    bridge
+      .emits("text")
+      .filter((m) => typeof m.text === "string" && m.text.includes('<app_notes bundle="com.apple.Safari">'));
+  await bridge.run('await cua.getState({ appBundleId: "com.apple.Safari", windowId: 1 })');
+  assert.equal(notes().length, 1);
+  await bridge.run('await cua.getState({ appBundleId: "com.apple.Safari", windowId: 1 })');
+  assert.equal(notes().length, 1, "later observations must not repeat the guide");
+  await bridge.run('await cua.getState({ appBundleId: "com.apple.Notes", windowId: 2 })');
+  const all = bridge
+    .emits("text")
+    .filter((m) => typeof m.text === "string" && m.text.includes("<app_notes bundle="));
+  assert.equal(all.length, 2);
+});
+
+test("js_reset re-arms the one-time contract delivery", async (t) => {
+  const bridge = withBridge(t);
+  await bridge.run('await cua.getState({ appBundleId: "com.example.app", windowId: 1 })');
+  bridge.send({ id: "reset-contract", op: "reset" });
+  await bridge.waitFor((m) => m.type === "result" && m.id === "reset-contract");
+  await bridge.run('await cua.getState({ appBundleId: "com.example.app", windowId: 1 })');
+  const docs = bridge
+    .emits("text")
+    .filter((m) => typeof m.text === "string" && m.text.includes("The nine rules"));
+  assert.equal(docs.length, 2);
+});
+
 test("nodeRepl.write and console output are emitted as text", async (t) => {
   const bridge = withBridge(t);
   const result = await bridge.run('nodeRepl.write("n1"); console.log("c1"); "done"');
@@ -360,3 +420,4 @@ test("nodeRepl.write and console output are emitted as text", async (t) => {
     ["n1", "c1"]
   );
 });
+

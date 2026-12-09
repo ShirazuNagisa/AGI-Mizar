@@ -20,7 +20,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import { createSandbox, errorResult, BudgetError } from "./sandbox.mjs";
-import { numericCodeFor } from "./cua-proxy.mjs";
+import { CONTRACT_DOC, numericCodeFor } from "./cua-proxy.mjs";
 
 const DEFAULT_BUDGET_MS = 120000;
 const MAX_BUDGET_MS = 600000;
@@ -250,6 +250,16 @@ const inbox = [];
  */
 let lastShot = null;
 
+/** 首用契约只发一次；`js_reset` 后重新视为新会话。 */
+let documentationEmitted = false;
+
+/** 每个 bundleId 的指引只发一次；`js_reset` 后重新视为新会话。 */
+const guidedApps = new Set();
+
+const APP_GUIDES = JSON.parse(
+  fs.readFileSync(new URL("./app-guides.json", import.meta.url), "utf8")
+);
+
 function noteScreenshot(envelope) {
   try {
     const parsed = typeof envelope === "string" ? JSON.parse(envelope) : envelope;
@@ -261,6 +271,54 @@ function noteScreenshot(envelope) {
   } catch (_err) {
     // 解析失败不影响调用本身
   }
+}
+
+/**
+ * Codex 的做法是把操作全文随首次观察写进工具结果（`cua.core` 通道），
+ * 而不是常驻 system prompt。这里在第一次成功的 `getState` 时发一次，
+ * 失败不消耗这次机会。
+ */
+function noteDocumentation(envelope) {
+  if (documentationEmitted) return;
+  try {
+    const parsed = typeof envelope === "string" ? JSON.parse(envelope) : envelope;
+    if (!(parsed && parsed.ok === true)) return;
+  } catch (_err) {
+    return;
+  }
+  const run = activeRun;
+  if (!run || run.finished) return;
+  documentationEmitted = true;
+  write({ id: run.id, type: "emit", kind: "text", text: CONTRACT_DOC });
+}
+
+/**
+ * 首次观察某个应用时补一段该应用的操作要点（自有文本）。
+ *
+ * 机制对齐 Codex 的 per-app 指引：只在该 bundleId 第一次成功观察时注入一次，
+ * 不常驻 prompt，也不随每次快照重复。
+ */
+function noteAppGuide(envelope) {
+  let value;
+  try {
+    const parsed = typeof envelope === "string" ? JSON.parse(envelope) : envelope;
+    value = parsed && parsed.ok === true ? parsed.value : null;
+  } catch (_err) {
+    return;
+  }
+  const bundle = value && typeof value === "object" ? value.appBundleId : null;
+  if (typeof bundle !== "string" || bundle === "" || guidedApps.has(bundle)) return;
+  guidedApps.add(bundle);
+  const guide = APP_GUIDES[bundle];
+  if (typeof guide !== "string" || guide === "") return;
+  const run = activeRun;
+  if (!run || run.finished) return;
+  write({
+    id: run.id,
+    type: "emit",
+    kind: "text",
+    text: `<app_notes bundle="${bundle}">\n${guide}\n</app_notes>`,
+  });
 }
 
 const sandbox = createSandbox({
@@ -275,6 +333,8 @@ const sandbox = createSandbox({
     if (method === "getState" || method === "get_app_state") {
       return pending.then((envelope) => {
         noteScreenshot(envelope);
+        noteDocumentation(envelope);
+        noteAppGuide(envelope);
         return envelope;
       });
     }
@@ -437,6 +497,8 @@ async function handleMessage(message) {
     }
     case "reset": {
       sandbox.reset();
+      documentationEmitted = false;
+      guidedApps.clear();
       if (id !== undefined && id !== null) {
         sendResult(id, { ok: true, value: "Runtime reset." });
       }

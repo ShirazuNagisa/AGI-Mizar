@@ -8,50 +8,15 @@
 //
 // 约束来源：docs/desktop/cu-parity-2026-12-01/c-mode-contract.md §3、§7。
 
-/** rewriteDocumentation() 返回的契约文本（本地实现，不经过 bridge）。 */
-export const CONTRACT_DOC = `# C 模式（代码模式 CU）接口契约 v1
+import { readFileSync } from "node:fs";
 
-## 沙箱
-Node vm 上下文，只注入 cua、nodeRepl、console、setTimeout/clearTimeout。
-不提供 require / import / process / Buffer / fetch / fs。
-
-## cua（懒加载 Proxy）
-cua.listApps()
-cua.getState({ appBundleId, windowId, includeScreenshot?, includeText?, disableDiff? })
-cua.click({ appBundleId, windowId, elementIndex?|x?y?, mouseButton?, clickCount?, stateEpoch, snapshotId })
-cua.performSecondaryAction({ ... })
-cua.setValue / cua.selectText / cua.scroll / cua.drag / cua.pressKey / cua.typeText / cua.paste
-cua.rewriteDocumentation()   // 返回本契约全文
-cua.help()                   // 方法表
-
-规则：
-1. 动作类调用必须带 stateEpoch + snapshotId（来自最近一次 getState）。
-2. getState 返回体含 stateEpoch、snapshotId、appBundleId、windowId、axText、axMode、screenshot。
-3. listApps 不需要 epoch。
-4. 每个动作成功后会在返回文本末尾追加：
-   Action completed. Call get_app_state to fetch the updated UI state.
-
-## nodeRepl
-nodeRepl.write(value)
-nodeRepl.emitImage(dataURL | file:// | {bytes,mimeType} | Uint8Array)
-nodeRepl.emitAudio(dataUrl)
-nodeRepl.setResponseMeta(obj)
-nodeRepl.createElicitation({message, meta}) -> {action:"accept"|"decline"|"cancel", _meta?}
-nodeRepl.requestMeta  // 只读 {sessionId, turnId, callId}
-nodeRepl.cwd / nodeRepl.homeDir / nodeRepl.tmpDir
-
-## 音频
-cua.startAudioRecording({ maxDurationMs? })  // 默认 60000，上限 300000
-cua.stopAudioRecording()                     // {present,fileUrl,durationMs,sampleRate,channels,source}
-
-## 错误码
-PERMISSION_DENIED, APP_NOT_FOUND, WINDOW_NOT_FOUND, STATE_REQUIRED, STALE_ELEMENT,
-ELEMENT_NOT_FOUND, ACTION_UNSUPPORTED, INVALID_ARGUMENT, CAPTURE_FAILED,
-APPROVAL_REQUIRED, APP_DENIED, TIMEOUT, INTERNAL, SANDBOX_VIOLATION,
-JS_SYNTAX_ERROR, JS_RUNTIME_ERROR, BUDGET_EXCEEDED, APPROVAL_CANCELLED,
-APPROVAL_DENIED, SIDECAR_UNAVAILABLE
-每个错误同时带 code（字符串）与 numericCode（-10000…-10020）。
-`;
+/**
+ * rewriteDocumentation() 返回的契约文本（本地实现，不经过 bridge）。
+ *
+ * 操作全文与代码放在同一目录，由 `dev-app.sh` / `package.sh` 整体拷进 bundle，
+ * 因此 `new URL("./CONTRACT.md", import.meta.url)` 在开发树和 .app 里都能解析。
+ */
+export const CONTRACT_DOC = readFileSync(new URL("./CONTRACT.md", import.meta.url), "utf8");
 
 /** 契约 §3 的动作类方法：成功后在返回文本末尾追加固定提示。 */
 export const ACTION_HINT =
@@ -117,6 +82,7 @@ export const CUA_ERROR_CODES = Object.freeze({
   WINDOW_GONE: -10011,
   WINDOW_NOT_FRONT: -10011,
   PERMISSION_MISSING: -10009,
+  PERMISSIONS_PENDING: -10014,
   SIDECAR_UNAVAILABLE: -10019,
   PROTOCOL_MISMATCH: -10013,
   SANDBOX_VIOLATION: -10004,

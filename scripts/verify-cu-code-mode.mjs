@@ -175,13 +175,21 @@ const run = async () => {
   if (state.isError) {
     fail(`cua.getState failed → ${state.text}`);
   } else {
-    const value = JSON.parse(state.text);
+    // The first successful observation also carries the operating contract as a
+    // text item; the JSON summary is the last line of the joined result.
+    const lines = state.text.trim().split("\n");
+    const value = JSON.parse(lines[lines.length - 1]);
     if (value.snapshot && value.screenshot && value.axText > 0) {
       pass(
         `cua.getState → epoch=${value.epoch} snapshot=yes screenshot=present axText=${value.axText} chars`,
       );
     } else {
       fail(`cua.getState returned an incomplete state: ${state.text}`);
+    }
+    if (state.text.includes("Computer Use Code Mode") && state.text.includes("The nine rules")) {
+      pass(`first cua.getState delivered the operating contract (${state.text.length} chars)`);
+    } else {
+      fail("first cua.getState did not deliver the operating contract");
     }
   }
 
@@ -192,12 +200,34 @@ const run = async () => {
      "ok"`,
     "keyboard action",
   );
-  if (!action.isError) pass("cua.pressKey → approval + snapshot binding + foreground gate all passed");
-  else fail(`cua.pressKey failed → ${action.text}`);
+  if (!action.isError) {
+    pass("cua.pressKey → approval + snapshot binding + foreground gate all passed");
+    if (!action.text.includes("The nine rules")) {
+      pass("later observations do not repeat the operating contract");
+    } else {
+      fail("later observations repeated the operating contract");
+    }
+  } else {
+    fail(`cua.pressKey failed → ${action.text}`);
+  }
 
   info(`target=${target}; runtime never prompts (the switch is the consent, policy lives in the prompt)`);
 };
 
 run()
   .catch((error) => fail(error.message))
-  .finally(() => child.kill());
+  .finally(() => {
+    // The bridge can leave a long-lived Node child behind; waiting for its
+    // stdout to close would hang this check forever. Kill it, then make sure
+    // this process really exits with the verdict already recorded.
+    child.kill();
+    const force = setTimeout(() => {
+      child.kill("SIGKILL");
+      process.exit(process.exitCode ?? 0);
+    }, 2000);
+    force.unref();
+    child.once("exit", () => {
+      clearTimeout(force);
+      process.exit(process.exitCode ?? 0);
+    });
+  });

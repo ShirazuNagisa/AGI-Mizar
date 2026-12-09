@@ -2,7 +2,8 @@
 
 零依赖 Node sidecar：bridge 通过 stdio 把模型写的 JS 交给它在 `node:vm` 里执行，
 代码里的 `cua.*` / `nodeRepl.*` 通过换行分隔 JSON 协议回调 bridge。
-契约唯一来源：`docs/desktop/cu-parity-2026-12-01/c-mode-contract.md`（§2–§5、§7）。
+接口契约：`docs/desktop/cu-parity-2026-12-01/c-mode-contract.md`（§2–§5、§7）；
+模型侧操作全文：同目录 `CONTRACT.md`（首次 `cua.getState()` 注入，`rewriteDocumentation()` 重放）。
 
 ## 文件
 
@@ -10,9 +11,11 @@
 |---|---|
 | `runtime.mjs` | 主程序：stdin 分帧、op 分发（`run`/`reset`/`turnEnded`）、按 id 路由 `callResult`/`elicitResult`、预算竞速、输出 `call`/`emit`/`meta`/`elicit`/`result`。 |
 | `sandbox.mjs` | 建 `vm` context、注入白名单全局、执行代码、错误归一、`nodeRepl` 与 `console` 的沙箱侧实现、`emitImage` 归一化（含 base64/图片类型嗅探）。 |
-| `cua-proxy.mjs` | `cua` 懒加载 Proxy 的沙箱侧源码、方法/动作表、固定动作提示、错误码与 `numericCode` 映射、`rewriteDocumentation()` 本地契约文本。 |
+| `cua-proxy.mjs` | `cua` 懒加载 Proxy 的沙箱侧源码、方法/动作表、固定动作提示、错误码与 `numericCode` 映射、`rewriteDocumentation()` 本地契约全文（读同目录 `CONTRACT.md`）。 |
+| `CONTRACT.md` | 模型侧操作全文：九条硬规则、API、快照生命周期、输出/音频、确认政策、错误码、turn 生命周期。自撰，不抄 OpenAI 文本。 |
+| `app-guides.json` | 高频应用的自撰操作要点，按 bundleId 在首次成功 `getState()` 时注入一次。 |
 | `package.json` | `{"type":"module"}`，无依赖；`npm test` = `node --test test/*.test.mjs`。 |
-| `test/runtime.test.mjs` | 14 个 `node --test` 用例：spawn 真实 `runtime.mjs`，用假 bridge 驱动。 |
+| `test/runtime.test.mjs` | 22 个 `node --test` 用例：spawn 真实 `runtime.mjs`，用假 bridge 驱动。 |
 
 ## 协议（契约 §5）
 
@@ -83,8 +86,8 @@ const ctx = vm.createContext(Object.create(null), {
   无法抢占；只能丢弃 context（后续 run 用新 context）。
 - `nodeRepl.emitImage("file://…")` 会读取本地文件并转成 dataURL —— 这是契约 §4 明示的
   能力，也意味着模型有读取用户可读文件的通道；是否接受由上层策略决定。
-- `rewriteDocumentation()` 本地返回嵌入的契约摘要（bridge 未实现该 method），
-  完整契约仍以仓库里的 `c-mode-contract.md` 为准。
+- `rewriteDocumentation()` 本地返回 `CONTRACT.md` 全文（bridge 未实现该 method）。
+  第一次成功的 `getState()` 也会在结果前注入同一全文；`js_reset` 后重新注入。
 - `cua.help()` / `cua.rewriteDocumentation()` 都在**本地**返回（方法表 + 契约摘要）：
   WP1 的 bridge 只实现 11 个动作工具，`resolve_action_tool` 对这两个名字没有映射。
 - 契约 §3 写的是“第一次属性访问时向 bridge 要方法表”；本实现改为本地固定表，
@@ -103,8 +106,8 @@ const ctx = vm.createContext(Object.create(null), {
 ## 运行与测试
 
 ```sh
-cd "AGI Mizar/crates/agi-app/resources/cua-js"
-node --test test/*.test.mjs        # 14/14
+cd "AGI Mizar/cua-js"
+node --test test/*.test.mjs        # 22/22
 printf '%s\n' '{"id":"c1","op":"run","code":"1+1"}' | node runtime.mjs
 # {"id":"c1","type":"result","ok":true,"value":"2"}
 ```

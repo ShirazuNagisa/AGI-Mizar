@@ -1090,7 +1090,7 @@ impl BrokerActor {
         }
         if matches!(
             self.runtime.state(),
-            ControlState::Ready | ControlState::Running
+            ControlState::Ready | ControlState::Running | ControlState::NeedsPermissions
         ) {
             if let Err(error) = self.preflight_screenshot_policy(&owner, &tool, &arguments) {
                 let _ = responder.send(BridgeResponse::err(request_id, error));
@@ -1219,6 +1219,31 @@ impl BrokerActor {
                 self.audit_tool_response(&owner, app_bundle_id, window_id, &tool, None, &response);
                 let _ = responder.send(response);
             }
+            ControlState::NeedsPermissions => {
+                // Retry in place: do not short-circuit forever on a stale
+                // permission verdict. The sidecar is the authority; a call that
+                // succeeds proves the grant arrived and moves the state back to
+                // Ready. A call that fails with PERMISSION_MISSING keeps the
+                // state where it is.
+                if self.runtime.control_owner() != Some(&owner) {
+                    self.runtime.take_control(owner.clone());
+                }
+                let response = self.execute_tool(
+                    request_id.clone(),
+                    owner.clone(),
+                    &tool,
+                    &arguments,
+                    None,
+                    dsh_identity,
+                    None,
+                );
+                if response.error.is_none() {
+                    let _ = self.change_runtime_state(ControlState::Ready);
+                }
+                let (app_bundle_id, window_id) = activity_target_fields(&arguments);
+                self.audit_tool_response(&owner, app_bundle_id, window_id, &tool, None, &response);
+                let _ = responder.send(response);
+            }
             ControlState::AwaitingApproval => {
                 let _ = responder.send(BridgeResponse::err(
                     request_id,
@@ -1255,15 +1280,6 @@ impl BrokerActor {
                     CuaError::sidecar_unavailable("Computer Use sidecar is unavailable"),
                 ));
             }
-            ControlState::NeedsPermissions => {
-                let _ = responder.send(BridgeResponse::err(
-                    request_id,
-                    CuaError::new(
-                        CuaErrorCode::PermissionMissing,
-                        "Accessibility or Screen Recording permission is missing",
-                    ),
-                ));
-            }
             ControlState::Takeover => unreachable!("takeover was handled above"),
         }
     }
@@ -1292,7 +1308,16 @@ impl BrokerActor {
             Some(pending.action_digest.clone()),
             &response,
         );
-        if response.error.is_some() && self.runtime.state() == ControlState::Running {
+        if let Some(error) = response.error.as_ref() {
+            // A missing TCC grant is a state, not a one-off failure: remember it
+            // so the next call answers "permissions are pending, retry in place"
+            // instead of looking like an app-level refusal.
+            if error.code == CuaErrorCode::PermissionMissing {
+                let _ = self.change_runtime_state(ControlState::NeedsPermissions);
+            } else if self.runtime.state() == ControlState::Running {
+                let _ = self.change_runtime_state(ControlState::Ready);
+            }
+        } else if self.runtime.state() == ControlState::NeedsPermissions {
             let _ = self.change_runtime_state(ControlState::Ready);
         }
         let _ = pending.responder.send(response);

@@ -19,6 +19,7 @@ pub enum CuaErrorCode {
     WindowGone,
     WindowNotFront,
     PermissionMissing,
+    PermissionsPending,
     SidecarUnavailable,
     ProtocolMismatch,
     SandboxViolation,
@@ -31,7 +32,7 @@ pub enum CuaErrorCode {
 }
 
 impl CuaErrorCode {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::StateRequired,
         Self::StaleElement,
         Self::AppDenied,
@@ -40,6 +41,7 @@ impl CuaErrorCode {
         Self::WindowGone,
         Self::WindowNotFront,
         Self::PermissionMissing,
+        Self::PermissionsPending,
         Self::SidecarUnavailable,
         Self::ProtocolMismatch,
         Self::SandboxViolation,
@@ -61,6 +63,7 @@ impl CuaErrorCode {
             Self::WindowGone => "WINDOW_GONE",
             Self::WindowNotFront => "WINDOW_NOT_FRONT",
             Self::PermissionMissing => "PERMISSION_MISSING",
+            Self::PermissionsPending => "PERMISSIONS_PENDING",
             Self::SidecarUnavailable => "SIDECAR_UNAVAILABLE",
             Self::ProtocolMismatch => "PROTOCOL_MISMATCH",
             Self::SandboxViolation => "SANDBOX_VIOLATION",
@@ -84,6 +87,7 @@ impl CuaErrorCode {
     pub const fn numeric_code(self) -> i32 {
         match self {
             Self::PermissionMissing => -10009,
+            Self::PermissionsPending => -10014,
             Self::AppDenied => -10006,
             Self::WindowGone | Self::WindowNotFront | Self::StateRequired => -10011,
             Self::StaleElement => -10008,
@@ -222,7 +226,7 @@ mod tests {
 
     #[test]
     fn every_code_has_a_stable_string_and_numeric_form() {
-        assert_eq!(CuaErrorCode::ALL.len(), 17);
+        assert_eq!(CuaErrorCode::ALL.len(), 18);
         for code in CuaErrorCode::ALL {
             assert!(!code.as_str().is_empty());
             assert!(
@@ -240,6 +244,7 @@ mod tests {
     fn numeric_codes_follow_the_main_spec_table() {
         use CuaErrorCode::*;
         assert_eq!(PermissionMissing.numeric_code(), -10009);
+        assert_eq!(PermissionsPending.numeric_code(), -10014);
         assert_eq!(AppDenied.numeric_code(), -10006);
         assert_eq!(WindowGone.numeric_code(), -10011);
         assert_eq!(WindowNotFront.numeric_code(), -10011);
