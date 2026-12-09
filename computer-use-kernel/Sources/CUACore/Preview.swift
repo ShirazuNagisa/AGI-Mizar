@@ -201,6 +201,10 @@ public final class CUAPreviewSession {
     private weak var sampler: CUAPreviewSampling?
     private weak var sender: SidecarEventWriter?
     private var continuous: CUAContinuousPreview?
+    /// Stops a stream that no tool call has touched for a while. Without this
+    /// the display capture (and macOS's sharing capsule) would outlive the turn
+    /// because the sidecar is long-lived.
+    private var idleStop: DispatchWorkItem?
     public private(set) var skippedScans = 0
 
     public init() {}
@@ -230,6 +234,7 @@ public final class CUAPreviewSession {
         if sameWindow {
             let streamLive = continuous != nil
             lock.unlock()
+            armIdleStop()
             if installsTimer, !streamLive {
                 startContinuousCapture(windowId: windowId, sampler: sampler, sender: sender)
             }
@@ -242,6 +247,7 @@ public final class CUAPreviewSession {
         continuous = nil
         lock.unlock()
         previous?.stop()
+        armIdleStop()
         guard installsTimer else { return }
         startContinuousCapture(windowId: windowId, sampler: sampler, sender: sender)
     }
@@ -251,8 +257,21 @@ public final class CUAPreviewSession {
         running = false
         let stream = continuous
         continuous = nil
+        idleStop?.cancel()
+        idleStop = nil
         lock.unlock()
         stream?.stop()
+    }
+
+    /// Re-arm the inactivity stop. Every tool call that targets a window calls
+    /// `start`, so a live turn keeps the stream; a turn that ends stops it.
+    private func armIdleStop() {
+        let work = DispatchWorkItem { [weak self] in self?.stop() }
+        lock.lock()
+        idleStop?.cancel()
+        idleStop = work
+        lock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15, execute: work)
     }
 
     /// A stream reports a terminal failure or an unexpected stop. Only the
