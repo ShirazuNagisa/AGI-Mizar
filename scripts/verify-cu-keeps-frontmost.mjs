@@ -144,4 +144,15 @@ run()
     console.error(`✗ ${error.message}`);
     process.exitCode = 1;
   })
-  .finally(() => child.kill());
+  .finally(() => {
+    child.kill();
+    const force = setTimeout(() => {
+      child.kill("SIGKILL");
+      process.exit(process.exitCode ?? 0);
+    }, 2000);
+    force.unref();
+    child.once("exit", () => {
+      clearTimeout(force);
+      process.exit(process.exitCode ?? 0);
+    });
+  });

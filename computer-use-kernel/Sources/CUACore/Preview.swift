@@ -551,6 +551,31 @@ final class CUAContinuousPreview: NSObject, SCStreamOutput, SCStreamDelegate {
 
             let windowFrame = CUARect(window.frame)
             let scale = max(1, CUAScreen.scale(for: windowFrame))
+            // Codex captures the display and crops to the approved window
+            // (`initWithDisplay:excludingWindows:`). Display capture is what
+            // makes macOS show its own screen-sharing capsule; a window-only
+            // filter never does. `sourceRect` keeps the frame window-sized so
+            // the redaction/crop math below stays unchanged.
+            guard let display = content
+                .displays
+                .first(where: {
+                    $0.frame.contains(
+                        CGPoint(x: windowFrame.x + windowFrame.width / 2,
+                                y: windowFrame.y + windowFrame.height / 2)
+                    )
+                })
+                ?? content.displays.first
+            else {
+                session?.endPreview(from: self)
+                return
+            }
+            let displayFrame = display.frame
+            let sourceRect = CGRect(
+                x: windowFrame.x - displayFrame.minX,
+                y: windowFrame.y - displayFrame.minY,
+                width: windowFrame.width,
+                height: windowFrame.height
+            )
             let configuration = SCStreamConfiguration()
             let nativeWidth = (windowFrame.width * scale).rounded()
             let width = min(CUAPreviewSession.maxFrameEdge, max(1, Int(nativeWidth)))
@@ -558,6 +583,7 @@ final class CUAContinuousPreview: NSObject, SCStreamOutput, SCStreamDelegate {
             let height = max(1, Int((Double(width) * aspect).rounded()))
             configuration.width = width
             configuration.height = height
+            configuration.sourceRect = sourceRect
             configuration.showsCursor = false
             configuration.minimumFrameInterval = CMTime(
                 value: 1,
@@ -565,7 +591,13 @@ final class CUAContinuousPreview: NSObject, SCStreamOutput, SCStreamDelegate {
             )
             configuration.queueDepth = 3
 
-            let filter = SCContentFilter(desktopIndependentWindow: window)
+            // Keep the approved app (including its sheets/popovers) and exclude
+            // every other application's windows from the shared display frame.
+            let targetPid = window.owningApplication?.processID
+            let excluded = content.windows.filter {
+                $0.owningApplication?.processID != targetPid
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: excluded)
             let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
 
