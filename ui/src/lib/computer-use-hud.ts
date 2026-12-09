@@ -838,3 +838,13 @@ export function hudSnapshot(
         : { auditLimit: profileOrOptions.auditLimit }
   return call<HudSnapshot | null>('computer_use_hud_snapshot', args)
 }
+
+/** Stop the active session from the indicator. */
+export function hudStop(profile: string, reason?: string): Promise<unknown> {
+  return call('computer_use_hud_stop', { profile, reason })
+}
+
+/** Take local control from the indicator. */
+export function hudTakeover(profile: string, reason?: string): Promise<unknown> {
+  return call('computer_use_hud_takeover', { profile, reason })
+}

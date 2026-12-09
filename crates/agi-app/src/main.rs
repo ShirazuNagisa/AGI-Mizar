@@ -344,6 +344,9 @@ fn attach_kernel(
     let parsed: tauri::Url = main_url.parse().map_err(|error| format!("{error}"))?;
     #[cfg(target_os = "macos")]
     computer_use_dsh::attach_kernel(&parsed, core)?;
+    #[cfg(target_os = "macos")]
+    computer_use_hud::start(app, &parsed, core)
+        .map_err(|error| format!("Computer Use 指示器启动失败：{error}"))?;
     window.navigate(parsed).map_err(|error| error.to_string())?;
     startup::note("window: kernel page loaded");
 
@@ -530,6 +533,10 @@ fn main() {
             computer_use_dsh::computer_use_app_approval_clear,
             #[cfg(target_os = "macos")]
             computer_use_hud::computer_use_hud_snapshot,
+            #[cfg(target_os = "macos")]
+            computer_use_hud::computer_use_hud_stop,
+            #[cfg(target_os = "macos")]
+            computer_use_hud::computer_use_hud_takeover,
             app_icons::computer_use_app_icon,
         ])
         .setup(move |app| {

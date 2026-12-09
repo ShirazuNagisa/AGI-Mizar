@@ -4,6 +4,7 @@ import { MotionConfig } from 'motion/react'
 import { MainWindow } from './app/MainWindow'
 import { SettingsWindow } from './app/SettingsWindow'
 import { TrayPanel } from './components/TrayPanel'
+import { ComputerUseHud } from './components/computer-use/ComputerUseHud'
 import { Providers } from './components/shell/Providers'
 import { kernel } from './lib/kernel'
 import { applyPlatformFromLocation, isWindows } from './platform'
@@ -65,11 +66,18 @@ function MotionOnly({ children }: { children: ReactNode }) {
   return <MotionConfig reducedMotion="user">{children}</MotionConfig>
 }
 
-// One bundle, three windows. The query string picks the root so a window never
-// mounts another window's chrome. The Computer Use indicator used to be a
-// fourth window (`?hud=1`); that window is no longer created.
+// One bundle, four windows. The query string picks the root so a window never
+// mounts another window's chrome. The global Computer Use indicator is the
+// fourth (`?hud=1`); it is created by the host only when an agent is active.
 function WindowRoot() {
   const params = new URLSearchParams(window.location.search)
+  if (params.get('hud') === '1') {
+    return (
+      <MotionOnly>
+        <ComputerUseHud />
+      </MotionOnly>
+    )
+  }
   if (params.get('panel') === 'tray') {
     return (
       <MotionOnly>

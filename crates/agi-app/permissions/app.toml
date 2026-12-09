@@ -131,6 +131,16 @@ description = "Read the active DSH-owned Computer Use broker snapshot for the in
 commands.allow = ["computer_use_hud_snapshot"]
 
 [[permission]]
+identifier = "allow-computer-use-hud-stop"
+description = "Stop the active Computer Use session from the indicator window; the command delegates to the main-window control command after the indicator's own origin check."
+commands.allow = ["computer_use_hud_stop"]
+
+[[permission]]
+identifier = "allow-computer-use-hud-takeover"
+description = "Take local control from the indicator window; the command delegates to the main-window control command after the indicator's own origin check."
+commands.allow = ["computer_use_hud_takeover"]
+
+[[permission]]
 identifier = "allow-computer-use-pip-snapshot"
 description = "Read the broker view plus the redacted 4 fps preview frames for the in-page Computer Use picture-in-picture."
 commands.allow = ["computer_use_pip_snapshot"]

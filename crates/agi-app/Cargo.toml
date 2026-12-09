@@ -40,11 +40,13 @@ objc2-app-kit = { version = "0.3", features = [
     "NSAppearance",
     "NSButton",
     "NSControl",
+    "NSEvent",
     "NSImage",
     "NSResponder",
     "NSView",
     "NSWindow",
     "NSWorkspace",
+    "block2",
 ] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "std",

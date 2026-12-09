@@ -624,11 +624,10 @@ fn install_lifecycle_hooks(app: &AppHandle, core: &Arc<agi_core::Core>) {
                     return Err(error);
                 }
             };
-            // The transaction has already written `tools.computer_use = true`
-            // and the broker is running, so the indicator now has something to
-            // say. Showing it only here — never at the switch's first
-            // instruction — keeps a failed enable from leaving it on screen.
-            crate::computer_use_hud::show(&app);
+            // The switch prepares the broker; it does not control anything. The
+            // indicator is shown by the presence monitor only while the broker
+            // reports an active control phase, so enabling the tool leaves the
+            // screen quiet and the first real call brings the panel up.
             let mut message =
                 "Computer Use 已准备：broker 正在运行，DSH 托管条目已写入".to_string();
             if let Some(migration) = migration {

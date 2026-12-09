@@ -1,44 +1,39 @@
 #![cfg(target_os = "macos")]
-// The floating window is retired: `main.rs` no longer calls `attach`, the page
-// no longer has a `?hud=1` root, and the capability no longer names this
-// window. What remains in use is `computer_use_hud_snapshot`, which the Agent
-// page's activity card reads. The window-building helpers stay for now (they
-// are the rollback path) and are explicitly dead.
-#![allow(dead_code)]
-
-//! Computer Use broker frames for the in-app status surfaces.
+//! The global Computer Use indicator and the broker frames the in-app status
+//! surfaces read.
 //!
-//! This module used to open a second webview, a borderless always-on-top window
-//! titled “AGI Mizar — Computer Use”, parked at the top-right of the work area.
-//! That window is retired. `attach` does not create it, and nothing else in the
-//! launch path does either. Status stays inside the main window.
+//! Any agent that drives this Mac through the broker — the in-app agent, DSH, or
+//! a future host — has to be visible and interruptible on screen, not only in a
+//! conversation. The indicator is a borderless, non-focusing window parked at
+//! the top-right of the work area. It appears while the broker reports an active
+//! control state, offers Stop and Take over, disappears afterwards, and answers
+//! a global Escape press with a stop. The pixels are entirely our own.
 //!
-//! The React entry no longer has a `?hud=1` root, so a leftover navigation to
-//! that query cannot paint the indicator either. `computer_use_hud_snapshot`
-//! still refuses every caller except the retired window label. The toolbox
-//! reads the broker through `computer_use_control_snapshot`.
+//! Visibility is driven by the broker snapshot, never by the toolbox switch:
+//! switching Computer Use on prepares the broker but does not control anything,
+//! and an indicator that outlived the operation would be noise.
 //!
-//! ### Why `attach` still exists
-//!
-//! Launch calls [`attach`](crate::computer_use_hud::attach) after the main
-//! window has a kernel origin. The function returns immediately and does not
-//! build a window. [`show`] and [`hide`] stay for the toolbox switch; with no
-//! window they do nothing.
+//! `computer_use_hud_snapshot` still answers the indicator window; the HUD reads
+//! it through the same main-window proxy as before, so it cannot see a broker
+//! view the main window would not be allowed to see.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use agi_computer_use::{
-    ClientSessionKey, DshCallActivity, DshCallIdentity, DshCallPhase, ThumbnailView,
+    ClientSessionKey, ControlState, DshCallActivity, DshCallIdentity, DshCallPhase, ThumbnailView,
 };
-use objc2_app_kit::NSWindowCollectionBehavior;
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSWindowCollectionBehavior};
 use tauri::{
     AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 use crate::computer_use_control::{
-    computer_use_control_snapshot, project_activity_control_view, select_snapshot_activity,
-    ComputerUseActivityView,
+    computer_use_control_snapshot, computer_use_control_stop, computer_use_control_takeover,
+    project_activity_control_view, select_snapshot_activity, ComputerUseActivityView,
+    ComputerUseControlActionResponse,
 };
 use crate::computer_use_dsh::{
     main_active_computer_use_owner, verify_hud_snapshot_webview, verify_main_snapshot_webview,
@@ -50,21 +45,24 @@ const HUD_LABEL: &str = "computer-use-hud";
 /// The main window, whose URL is the only trustworthy source of the origin.
 const MAIN_LABEL: &str = "main";
 
-/// Wide enough for an application name and a window title, short enough that it
-/// never covers the window being described.
-const HUD_WIDTH: f64 = 320.0;
+/// Wide enough for a sentence and two buttons, short enough that it never
+/// covers the window being described.
+const HUD_WIDTH: f64 = 340.0;
 
-/// Four cards and the header, which is the stack the UI draws before folding.
-const HUD_HEIGHT: f64 = 360.0;
+/// One status line and one action row.
+const HUD_HEIGHT: f64 = 124.0;
+
+/// How long the indicator stays after the broker returns to idle, so a turn made
+/// of several quick calls does not make it blink between them.
+const HUD_LINGER: Duration = Duration::from_secs(4);
 
 /// Distance from the work area's top and right edges, in logical pixels.
 const HUD_MARGIN: f64 = 16.0;
 
-// A status panel, not a page: big enough to hold four cards and small enough to
-// sit over the window it describes. Checked at compile time so a later tweak
-// cannot quietly turn it into a second main window.
+// A status panel, not a page: checked at compile time so a later tweak cannot
+// quietly turn it into a second main window.
 const _: () = assert!(HUD_WIDTH >= 280.0 && HUD_WIDTH <= 400.0);
-const _: () = assert!(HUD_HEIGHT >= 300.0 && HUD_HEIGHT <= 480.0);
+const _: () = assert!(HUD_HEIGHT >= 96.0 && HUD_HEIGHT <= 240.0);
 const _: () = assert!(HUD_MARGIN > 0.0 && HUD_MARGIN < 64.0);
 
 /// Whether the indicator belongs on screen right now.
@@ -99,10 +97,8 @@ impl HudVisibility {
     }
 }
 
-/// The panel's current intent, shared by the switch hooks.
-///
-/// The floating window is no longer built, so this only records whether the
-/// toolbox switch last asked to show or hide it.
+/// The panel's current intent, shared by the presence monitor and the window
+/// builder.
 #[derive(Debug)]
 struct DesiredVisibility(AtomicBool);
 
@@ -126,9 +122,14 @@ impl DesiredVisibility {
     }
 }
 
-/// The one process-wide intent. `false` until the launch has read the switch,
-/// which is the safe answer: nothing is shown before the switch has spoken.
+/// The one process-wide intent. `false` until the broker reports activity.
 static DESIRED: DesiredVisibility = DesiredVisibility::new(false);
+
+/// The core the presence monitor polls. Set once by [`start`].
+static CORE: OnceLock<Arc<agi_core::Core>> = OnceLock::new();
+
+/// One global Escape monitor per process.
+static ESCAPE_MONITOR: AtomicBool = AtomicBool::new(false);
 
 /// The one thing the HUD needs from the launch URL.
 ///
@@ -146,7 +147,6 @@ impl KernelOrigin {
     ///
     /// Mirrors `computer_use_dsh::KernelOrigin`: the same strictness is what
     /// keeps a HUD from being pointed at a page that merely looks local.
-    #[cfg(test)]
     fn parse(url: &tauri::Url) -> Option<Self> {
         if url.scheme() != "http"
             || url.host_str() != Some("127.0.0.1")
@@ -207,26 +207,120 @@ fn resolved_profile() -> Option<String> {
         .map(str::to_string)
 }
 
-/// Do not create the Computer Use indicator window.
+/// Build the indicator and start watching the broker.
 ///
-/// `enabled` is the toolbox switch at launch. It used to decide whether the
-/// floating panel was presented. The panel is retired, so the flag is ignored
-/// and nothing is built. [`show`] and [`hide`] still record the switch for a
-/// window that is not there.
-pub fn attach(_app: &tauri::AppHandle, _enabled: bool) -> tauri::Result<()> {
+/// Called once the main window has a kernel origin, so the HUD can reuse the
+/// same local origin without copying the launch token. Building is best effort:
+/// a machine that cannot draw the panel still has a working broker, and the
+/// presence monitor simply never has a window to order front.
+pub fn start(
+    app: &tauri::AppHandle,
+    url: &tauri::Url,
+    core: &Arc<agi_core::Core>,
+) -> Result<(), String> {
+    let origin = KernelOrigin::parse(url).ok_or_else(|| {
+        "Computer Use 指示器需要主窗口的内核 origin，当前 URL 无法解析".to_string()
+    })?;
+    let _ = CORE.set(Arc::clone(core));
+    build(app, &origin).map_err(|error| error.to_string())?;
+    spawn_presence_monitor(app.clone(), Arc::clone(core));
+    install_escape_monitor(app.clone());
     Ok(())
+}
+
+/// Whether a broker phase means "an agent is controlling this Mac right now".
+fn phase_is_active(state: ControlState) -> bool {
+    matches!(
+        state,
+        ControlState::AwaitingApproval
+            | ControlState::Running
+            | ControlState::Paused
+            | ControlState::Takeover
+    )
+}
+
+/// Poll the broker and keep the panel on screen while control is active.
+fn spawn_presence_monitor(app: AppHandle, core: Arc<agi_core::Core>) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_active: Option<Instant> = None;
+        loop {
+            let state = core
+                .computer_use()
+                .snapshot()
+                .await
+                .ok()
+                .flatten()
+                .map(|snapshot| snapshot.state);
+            if state.is_some_and(phase_is_active) {
+                last_active = Some(Instant::now());
+            }
+            let linger = last_active.is_some_and(|at| at.elapsed() < HUD_LINGER);
+            if state.is_some_and(phase_is_active) || linger {
+                show(&app);
+            } else {
+                hide(&app);
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    });
+}
+
+/// Escape stops the active session wherever the user is.
+///
+/// A global monitor needs the Accessibility grant, which Computer Use already
+/// requires. The token is intentionally leaked: the monitor lives for the whole
+/// process and removing it would be the only reason to keep it.
+fn install_escape_monitor(app: AppHandle) {
+    if ESCAPE_MONITOR.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let block = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+        // SAFETY: AppKit hands a valid NSEvent for the lifetime of the call.
+        let event = unsafe { event.as_ref() };
+        if !is_escape_stop(event.keyCode(), event.modifierFlags()) {
+            return;
+        }
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(core) = CORE.get() {
+                let _ = core
+                    .computer_use()
+                    .stop(Some(
+                        "Escape pressed on the Computer Use indicator".to_string(),
+                    ))
+                    .await;
+            }
+            hide(&app);
+        });
+    });
+    // Global monitors are delivered on the main run loop; `start` runs from the
+    // launch setup, which is already the main thread.
+    let token =
+        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block);
+    if let Some(token) = token {
+        std::mem::forget(token);
+    }
+}
+
+/// A bare Escape (mac virtual key 53) is the stop gesture.
+///
+/// Modified Escape belongs to the focused application; intercepting every
+/// Escape would make menus and dialogs unusable.
+fn is_escape_stop(key_code: u16, modifiers: NSEventModifierFlags) -> bool {
+    if key_code != 53 {
+        return false;
+    }
+    let relevant = NSEventModifierFlags::Command
+        | NSEventModifierFlags::Control
+        | NSEventModifierFlags::Option
+        | NSEventModifierFlags::Shift;
+    modifiers.intersection(relevant).is_empty()
 }
 
 /// The window itself: borderless, transparent, always on top, never focused.
 ///
 /// Main thread only: the AppKit calls right after `build` read the window's
 /// `NSWindow`, which is not safe from anywhere else.
-///
-/// Not called. `attach` used to build this window on every launch; it no
-/// longer does. The function stays so the geometry and the “never steal focus”
-/// rules are still in the file, and so a show/hide command cannot grow a new
-/// window by calling something that was deleted.
-#[allow(dead_code)]
 fn build(app: &AppHandle, origin: &KernelOrigin) -> tauri::Result<WebviewWindow> {
     if let Some(existing) = app.get_webview_window(HUD_LABEL) {
         return Ok(existing);
@@ -384,22 +478,14 @@ fn follow_every_space_and_full_screen(window: &WebviewWindow) {
     }
 }
 
-/// The window this command family acts on, or the reason there is none.
-fn hud(app: &AppHandle) -> Result<WebviewWindow, String> {
-    app.get_webview_window(HUD_LABEL)
-        .ok_or_else(|| "悬浮指示器尚未创建：主窗口还没有到达内核 origin".to_string())
-}
-
-/// Show the panel because the switch is on.
+/// Show the panel because the broker is active.
 ///
-/// Best effort: the toolbox transaction that calls this must not fail because
-/// the launch never found the kernel origin. The intent is recorded first, so a
-/// window built after this call (the origin wait can still be running) comes up
-/// visible instead of quietly contradicting the switch.
+/// Best effort: a launch that never found the kernel origin must not fail the
+/// monitor. The intent is recorded first, so a window built after this call
+/// comes up visible instead of quietly contradicting the monitor.
 pub fn show(app: &AppHandle) {
     DESIRED.set_enabled(true);
     let Some(window) = app.get_webview_window(HUD_LABEL) else {
-        crate::startup::note("hud: Computer Use 已开启，但悬浮指示器窗口尚未创建");
         return;
     };
     let panel = window.clone();
@@ -413,7 +499,7 @@ pub fn show(app: &AppHandle) {
     });
 }
 
-/// Hide the panel because the switch is off.
+/// Hide the panel because the broker is idle.
 ///
 /// The intent is recorded before the window is touched, so a build still waiting
 /// for the kernel origin cannot bring the panel back. A missing window is not an
@@ -427,34 +513,6 @@ pub fn hide(app: &AppHandle) {
     let _ = window.run_on_main_thread(move || {
         let _ = panel.hide();
     });
-}
-
-#[tauri::command]
-pub fn computer_use_hud_show(app: AppHandle) -> Result<(), String> {
-    // Kept for the page: a request to show a panel that does not exist is still
-    // worth reporting, unlike the switch hook, which must not fail on it.
-    hud(&app)?;
-    show(&app);
-    Ok(())
-}
-
-#[tauri::command]
-pub fn computer_use_hud_hide(app: AppHandle) -> Result<(), String> {
-    hud(&app)?;
-    hide(&app);
-    Ok(())
-}
-
-#[tauri::command]
-pub fn computer_use_hud_toggle(app: AppHandle) -> Result<(), String> {
-    let window = hud(&app)?;
-    let visible = window.is_visible().map_err(|error| error.to_string())?;
-    if visible {
-        hide(&app);
-    } else {
-        show(&app);
-    }
-    Ok(())
 }
 
 /// What the HUD draws: the broker view the main window may read, plus the
@@ -699,6 +757,40 @@ pub async fn computer_use_hud_snapshot(
     }
 }
 
+/// Stop the active session from the indicator.
+///
+/// The indicator may not call the main-window control command directly, so this
+/// proxy performs the indicator's own page check and then asks the exact same
+/// command with the main window as the caller.
+#[tauri::command]
+pub async fn computer_use_hud_stop(
+    webview: WebviewWindow,
+    app: AppHandle,
+    profile: String,
+    reason: Option<String>,
+) -> Result<ComputerUseControlActionResponse, String> {
+    verify_hud_snapshot_webview(&webview)?;
+    let main = app
+        .get_webview_window(MAIN_LABEL)
+        .ok_or_else(|| "主窗口不存在，Computer Use 控制不可用".to_string())?;
+    computer_use_control_stop(main, profile, reason).await
+}
+
+/// Take local control from the indicator.
+#[tauri::command]
+pub async fn computer_use_hud_takeover(
+    webview: WebviewWindow,
+    app: AppHandle,
+    profile: String,
+    reason: Option<String>,
+) -> Result<ComputerUseControlActionResponse, String> {
+    verify_hud_snapshot_webview(&webview)?;
+    let main = app
+        .get_webview_window(MAIN_LABEL)
+        .ok_or_else(|| "主窗口不存在，Computer Use 控制不可用".to_string())?;
+    computer_use_control_takeover(main, profile, reason).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,40 +805,55 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_is_the_only_thing_that_shows_the_panel() {
-        assert_eq!(HudVisibility::from_enabled(false), HudVisibility::Hidden);
-        assert!(!HudVisibility::from_enabled(false).is_shown());
-        assert_eq!(HudVisibility::from_enabled(true), HudVisibility::Shown);
-        assert!(HudVisibility::from_enabled(true).is_shown());
+    fn only_control_states_show_the_indicator() {
+        for state in [
+            ControlState::AwaitingApproval,
+            ControlState::Running,
+            ControlState::Paused,
+            ControlState::Takeover,
+        ] {
+            assert!(phase_is_active(state), "{state:?} must show the indicator");
+        }
+        for state in [
+            ControlState::Unavailable,
+            ControlState::NeedsPermissions,
+            ControlState::Ready,
+            ControlState::Recovering,
+            ControlState::Stopped,
+            ControlState::Failed,
+        ] {
+            assert!(
+                !phase_is_active(state),
+                "{state:?} must not show the indicator"
+            );
+        }
     }
 
     #[test]
-    fn a_launch_with_the_switch_off_leaves_the_panel_hidden() {
-        // What `attach(app, false)` records, and what `build` then reads: the
-        // hidden branch, which never calls `orderFrontRegardless`.
+    fn a_launch_starts_hidden_until_the_broker_reports_activity() {
         let launch = DesiredVisibility::new(false);
         assert_eq!(launch.get(), HudVisibility::Hidden);
         assert!(!launch.get().is_shown());
-
-        // The same read with the switch on: the launch may present the window.
-        let launch = DesiredVisibility::new(true);
-        assert_eq!(launch.get(), HudVisibility::Shown);
     }
 
     #[test]
-    fn turning_the_switch_off_hides_the_panel_immediately() {
+    fn the_monitor_records_show_and_hide_in_one_write() {
         let desired = DesiredVisibility::new(false);
-
-        // Switch on: the setup hook's `show` records it before touching a window,
-        // so a build that finishes later already agrees.
         assert_eq!(desired.set_enabled(true), HudVisibility::Shown);
         assert!(desired.get().is_shown());
-
-        // Switch off: the teardown hook's `hide` records it in one write, and the
-        // next `build`/`show` decision sees the panel as hidden — no restart.
         assert_eq!(desired.set_enabled(false), HudVisibility::Hidden);
         assert_eq!(desired.get(), HudVisibility::Hidden);
-        assert!(!desired.get().is_shown());
+    }
+
+    #[test]
+    fn a_bare_escape_stops_but_modified_escape_does_not() {
+        assert!(is_escape_stop(53, NSEventModifierFlags::empty()));
+        assert!(is_escape_stop(53, NSEventModifierFlags::CapsLock));
+        assert!(!is_escape_stop(53, NSEventModifierFlags::Command));
+        assert!(!is_escape_stop(53, NSEventModifierFlags::Shift));
+        assert!(!is_escape_stop(53, NSEventModifierFlags::Option));
+        assert!(!is_escape_stop(53, NSEventModifierFlags::Control));
+        assert!(!is_escape_stop(36, NSEventModifierFlags::empty()));
     }
 
     #[test]
