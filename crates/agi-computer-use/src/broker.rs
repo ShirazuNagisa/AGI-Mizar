@@ -1107,6 +1107,7 @@ impl BrokerActor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call_tool(
         &mut self,
         request_id: String,

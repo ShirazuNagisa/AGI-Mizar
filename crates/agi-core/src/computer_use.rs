@@ -1505,6 +1505,7 @@ mod tests {
                     tool: "list_apps".to_string(),
                     arguments: json!({}),
                     dsh_call: None,
+                    via_js: false,
                 },
             ),
         )
