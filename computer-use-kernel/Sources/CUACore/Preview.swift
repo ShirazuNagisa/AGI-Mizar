@@ -175,6 +175,92 @@ struct CUASecureScanCache {
     }
 }
 
+/// Display-level share used only for the system screen-sharing indicator.
+///
+/// ScreenCaptureKit presents a menu-bar sharing control for every active
+/// `SCStream`. A window-only stream is still subject to that UI, but in practice
+/// macOS only presents the capsule for a display stream; keeping a tiny 1 fps
+/// display stream alongside the window preview gives the capsule without
+/// replacing the pixels the card shows.
+final class CUASharingIndicator: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let lock = NSLock()
+    private var stream: SCStream?
+    private var setup: Task<Void, Never>?
+    private let queue = DispatchQueue(label: "agi.cua.sharing-indicator")
+
+    func start() {
+        lock.lock()
+        guard stream == nil, setup == nil else {
+            lock.unlock()
+            return
+        }
+        let task = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await self.run()
+        }
+        setup = task
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        let task = setup
+        let current = stream
+        setup = nil
+        stream = nil
+        lock.unlock()
+        task?.cancel()
+        if let current {
+            Task.detached { try? await current.stopCapture() }
+        }
+    }
+
+    private func run() async {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: true
+            )
+            guard let display = content.displays.first else { return }
+            let configuration = SCStreamConfiguration()
+            configuration.width = 320
+            configuration.height = 180
+            configuration.showsCursor = false
+            configuration.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            lock.lock()
+            guard setup != nil else {
+                lock.unlock()
+                return
+            }
+            self.stream = stream
+            lock.unlock()
+            try await stream.startCapture()
+        } catch {
+            // No indicator stream is better than failing the preview itself.
+            lock.lock()
+            setup = nil
+            stream = nil
+            lock.unlock()
+        }
+    }
+
+    func stream(
+        _ stream: SCStream,
+        didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+        of outputType: SCStreamOutputType
+    ) {}
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        lock.lock()
+        setup = nil
+        self.stream = nil
+        lock.unlock()
+    }
+}
+
 /// 4 fps preview of one approved window.
 ///
 /// Production capture is a window-level `SCStream`: `start` still returns
@@ -201,6 +287,10 @@ public final class CUAPreviewSession {
     private weak var sampler: CUAPreviewSampling?
     private weak var sender: SidecarEventWriter?
     private var continuous: CUAContinuousPreview?
+    /// A display-level share whose only job is to make macOS show its own
+    /// screen-sharing capsule. The preview pixels come from the window stream
+    /// so another app covering the target cannot appear in the card.
+    private let sharingIndicator = CUASharingIndicator()
     /// Stops a stream that no tool call has touched for a while. Without this
     /// the display capture (and macOS's sharing capsule) would outlive the turn
     /// because the sidecar is long-lived.
@@ -234,6 +324,9 @@ public final class CUAPreviewSession {
         if sameWindow {
             let streamLive = continuous != nil
             lock.unlock()
+            if installsTimer {
+                sharingIndicator.start()
+            }
             armIdleStop()
             if installsTimer, !streamLive {
                 startContinuousCapture(windowId: windowId, sampler: sampler, sender: sender)
@@ -247,6 +340,9 @@ public final class CUAPreviewSession {
         continuous = nil
         lock.unlock()
         previous?.stop()
+        if installsTimer {
+            sharingIndicator.start()
+        }
         armIdleStop()
         guard installsTimer else { return }
         startContinuousCapture(windowId: windowId, sampler: sampler, sender: sender)
@@ -260,6 +356,7 @@ public final class CUAPreviewSession {
         idleStop?.cancel()
         idleStop = nil
         lock.unlock()
+        sharingIndicator.stop()
         stream?.stop()
     }
 
@@ -570,31 +667,8 @@ final class CUAContinuousPreview: NSObject, SCStreamOutput, SCStreamDelegate {
 
             let windowFrame = CUARect(window.frame)
             let scale = max(1, CUAScreen.scale(for: windowFrame))
-            // Codex captures the display and crops to the approved window
-            // (`initWithDisplay:excludingWindows:`). Display capture is what
-            // makes macOS show its own screen-sharing capsule; a window-only
-            // filter never does. `sourceRect` keeps the frame window-sized so
-            // the redaction/crop math below stays unchanged.
-            guard let display = content
-                .displays
-                .first(where: {
-                    $0.frame.contains(
-                        CGPoint(x: windowFrame.x + windowFrame.width / 2,
-                                y: windowFrame.y + windowFrame.height / 2)
-                    )
-                })
-                ?? content.displays.first
-            else {
-                session?.endPreview(from: self)
-                return
-            }
-            let displayFrame = display.frame
-            let sourceRect = CGRect(
-                x: windowFrame.x - displayFrame.minX,
-                y: windowFrame.y - displayFrame.minY,
-                width: windowFrame.width,
-                height: windowFrame.height
-            )
+            // Pixels come from the window itself: a display crop would show
+            // whatever covers the target (the agent UI is usually in front).
             let configuration = SCStreamConfiguration()
             let nativeWidth = (windowFrame.width * scale).rounded()
             let width = min(CUAPreviewSession.maxFrameEdge, max(1, Int(nativeWidth)))
@@ -602,7 +676,6 @@ final class CUAContinuousPreview: NSObject, SCStreamOutput, SCStreamDelegate {
             let height = max(1, Int((Double(width) * aspect).rounded()))
             configuration.width = width
             configuration.height = height
-            configuration.sourceRect = sourceRect
             configuration.showsCursor = false
             configuration.minimumFrameInterval = CMTime(
                 value: 1,
@@ -610,13 +683,7 @@ final class CUAContinuousPreview: NSObject, SCStreamOutput, SCStreamDelegate {
             )
             configuration.queueDepth = 3
 
-            // Keep the approved app (including its sheets/popovers) and exclude
-            // every other application's windows from the shared display frame.
-            let targetPid = window.owningApplication?.processID
-            let excluded = content.windows.filter {
-                $0.owningApplication?.processID != targetPid
-            }
-            let filter = SCContentFilter(display: display, excludingWindows: excluded)
+            let filter = SCContentFilter(desktopIndependentWindow: window)
             let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
 
