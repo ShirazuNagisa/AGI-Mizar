@@ -364,6 +364,7 @@ fn list_apps_request(request_id: &str) -> BridgeRequest {
             tool: "list_apps".to_string(),
             arguments: json!({}),
             dsh_call: None,
+            via_js: false,
         },
     )
 }
@@ -601,6 +602,7 @@ async fn broker_admits_default_screenshot_when_handshake_declares_capability() {
                 "windowId": 42
             }),
             dsh_call: None,
+            via_js: false,
         },
     );
     write_frame(&mut stream, &request)

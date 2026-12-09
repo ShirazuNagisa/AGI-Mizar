@@ -61,8 +61,7 @@ pub(crate) struct SidecarCallLease {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConnectionScope {
-    session_id: String,
-    turn: u64,
+    identity: DshCallIdentity,
 }
 
 #[derive(Debug, Clone)]
@@ -217,14 +216,12 @@ impl DshCallActivityRegistry {
         validate_scoped_proof(proof, now_unix_ms)?;
         let mut registry = self.lock();
         let next_scope = ConnectionScope {
-            session_id: proof.identity.session_id.clone(),
-            turn: proof.identity.turn,
+            identity: proof.identity.clone(),
         };
-        if registry
-            .connection_scopes
-            .get(owner)
-            .is_some_and(|scope| scope != &next_scope)
-        {
+        if registry.connection_scopes.get(owner).is_some_and(|scope| {
+            scope.identity.session_id != next_scope.identity.session_id
+                || scope.identity.turn != next_scope.identity.turn
+        }) {
             return Err(CuaError::protocol_mismatch(
                 "bridge connection is bound to a different DSH session/turn",
             ));
@@ -239,6 +236,18 @@ impl DshCallActivityRegistry {
 
     pub(crate) fn release_connection(&self, owner: &ClientSessionKey) {
         self.lock().connection_scopes.remove(owner);
+    }
+
+    /// The DSH identity the outer `js` call bound to this bridge connection.
+    ///
+    /// Nested `cua.*` calls have no proof of their own; this is what lets the
+    /// broker attribute them to the same session/turn for the in-conversation
+    /// preview without reusing a single-use MAC.
+    pub(crate) fn connection_identity(&self, owner: &ClientSessionKey) -> Option<DshCallIdentity> {
+        self.lock()
+            .connection_scopes
+            .get(owner)
+            .map(|scope| scope.identity.clone())
     }
 
     pub(crate) fn generation_for(&self, owner: &ClientSessionKey) -> u64 {
@@ -265,12 +274,31 @@ impl DshCallActivityRegistry {
         if registry.pending_takeover.is_some() {
             return Err(CuaError::busy("a scoped takeover is being applied"));
         }
-        if registry
+        if let Some(activity) = registry
             .activities
-            .iter()
-            .any(|activity| activity.identity == identity)
+            .iter_mut()
+            .find(|activity| activity.identity == identity)
         {
-            return Err(CuaError::busy("dsh call identity is already active"));
+            // One `js` turn makes several nested calls with the same turn
+            // identity. Each approval-required call moves that same activity
+            // back to AwaitingApproval instead of claiming a second one.
+            if activity.owner != owner {
+                return Err(CuaError::busy("dsh call belongs to another bridge owner"));
+            }
+            if activity.phase == DshCallPhase::Takeover {
+                return Err(CuaError::busy("dsh call was taken over"));
+            }
+            activity.request_id = request_id;
+            activity.tool = tool;
+            activity.phase = DshCallPhase::AwaitingApproval;
+            activity.message = None;
+            activity.percent = None;
+            activity.approval_id = Some(approval_id);
+            activity.generation = generation;
+            activity.app_bundle_id = app_bundle_id;
+            activity.window_id = window_id;
+            activity.pointer = None;
+            return Ok(());
         }
         let sequence = next_sequence(&mut registry);
         registry.activities.push(ScopedActivity {
@@ -329,7 +357,10 @@ impl DshCallActivityRegistry {
                     {
                         return Err(CuaError::busy("approval is no longer actionable"));
                     }
-                } else if activity.phase != DshCallPhase::Running {
+                } else if !matches!(
+                    activity.phase,
+                    DshCallPhase::Running | DshCallPhase::Completed | DshCallPhase::Failed
+                ) {
                     return Err(CuaError::busy("dsh call is not ready to run"));
                 }
                 activity.phase = DshCallPhase::Running;
@@ -873,6 +904,7 @@ fn trim_activities(registry: &mut RegistryState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::DshCallProof;
 
     fn owner() -> ClientSessionKey {
         ClientSessionKey::new("client", "session")
@@ -1115,5 +1147,63 @@ mod tests {
         registry.cancel_active_for_owner(&owner);
         registry.set_active_pointer(&lease, DshCallPointer::normalized(0.5, 0.5).unwrap());
         assert_eq!(activity_pointer(&registry.snapshot(), &identity), None);
+    }
+    #[test]
+    fn the_outer_turn_identity_is_reused_and_can_reopen_between_nested_calls() {
+        let registry = DshCallActivityRegistry::default();
+        let owner = owner();
+        let identity = identity("js");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let proof = DshCallProof {
+            identity: identity.clone(),
+            issued_at_unix_ms: now as i64,
+            nonce: "nonce-1".to_string(),
+            mac: "mac-1".to_string(),
+        };
+        registry
+            .admit_scoped_proof(&owner, &proof, now)
+            .expect("scope admits");
+        assert_eq!(registry.connection_identity(&owner), Some(identity.clone()));
+
+        let generation = registry.generation_for(&owner);
+        let first = registry
+            .begin_active_call(
+                &owner,
+                "req-1",
+                "get_app_state",
+                generation,
+                Some(identity.clone()),
+                None,
+                Some("com.apple.calculator".to_string()),
+                Some("42".to_string()),
+            )
+            .expect("first nested call");
+        registry.finish_active_call(&first, DshCallPhase::Completed, None);
+        assert_eq!(
+            registry
+                .snapshot()
+                .activities
+                .iter()
+                .find(|activity| activity.identity == identity)
+                .map(|activity| activity.phase),
+            Some(DshCallPhase::Completed)
+        );
+
+        let second = registry
+            .begin_active_call(
+                &owner,
+                "req-2",
+                "click",
+                generation,
+                Some(identity.clone()),
+                None,
+                Some("com.apple.calculator".to_string()),
+                Some("42".to_string()),
+            )
+            .expect("a later nested call reopens the same turn activity");
+        registry.finish_active_call(&second, DshCallPhase::Completed, None);
     }
 }

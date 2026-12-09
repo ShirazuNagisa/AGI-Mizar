@@ -924,6 +924,7 @@ mod unix_bridge {
                 tool: tool.name,
                 arguments,
                 dsh_call: None,
+                via_js: true,
             };
             match client
                 .request_with_timeout(request_id, command, remaining)
@@ -1132,6 +1133,37 @@ mod unix_bridge {
                 )
             }
         };
+        // Validate the outer `js` proof once and bind its identity to this
+        // bridge connection. Nested `cua.*` calls cannot carry the single-use
+        // proof, but they still need the turn scope for the in-conversation
+        // preview (session/turn/call identity).
+        if let (Some(proof), Some(client)) = (dsh_call.clone(), client.as_ref()) {
+            let request_id = client.next_request_id();
+            let command = BridgeCommand::AdmitTurnScope {
+                client_id: args.client_id.clone(),
+                session_id: args.session_id.clone(),
+                proof,
+            };
+            match client
+                .request_with_timeout(request_id, command, Duration::from_secs(10))
+                .await
+            {
+                Ok(response) if response.error.is_none() => {}
+                Ok(response) => {
+                    let error = response
+                        .error
+                        .unwrap_or_else(|| CuaError::protocol_mismatch("turn scope was refused"));
+                    return js_error_response(id, error, JsOutput::default());
+                }
+                Err(error) => {
+                    return js_error_response(
+                        id,
+                        CuaError::sidecar_unavailable(error),
+                        JsOutput::default(),
+                    )
+                }
+            }
+        }
         let context = CallContext {
             client: client.as_ref(),
             args,
@@ -1445,6 +1477,7 @@ mod unix_bridge {
                         tool: tool.to_string(),
                         arguments,
                         dsh_call,
+                        via_js: false,
                     },
                 )
                 .await

@@ -60,6 +60,22 @@ pub enum BridgeCommand {
         /// `params._meta["agi-mizar/dsh-call"]`; it never invents one.
         #[serde(rename = "dshCall", default, skip_serializing_if = "Option::is_none")]
         dsh_call: Option<DshCallProof>,
+        /// True only for a call made from inside the model's `js` code. Nested
+        /// calls have no proof of their own and inherit the turn scope the
+        /// bridge admitted for the outer `js` call.
+        #[serde(rename = "viaJs", default)]
+        via_js: bool,
+    },
+    /// Validate the outer `js` proof once and remember its identity for this
+    /// bridge connection. Nested `cua.*` calls cannot reuse the single-use
+    /// proof, but they still need the turn's session/call identity so the broker
+    /// can register a scoped activity (and therefore an in-conversation preview).
+    AdmitTurnScope {
+        #[serde(rename = "clientId")]
+        client_id: String,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        proof: DshCallProof,
     },
     CancelCall {
         #[serde(rename = "requestId")]
@@ -124,7 +140,9 @@ impl<'de> Deserialize<'de> for BridgeCommand {
                 "tool",
                 "arguments",
                 "dshCall",
+                "viaJs",
             ],
+            "admitTurnScope" => &["type", "clientId", "sessionId", "proof"],
             "cancelCall" => &["type", "requestId"],
             "getSnapshot" => &["type"],
             "resolveApproval" => &["type", "clientId", "sessionId", "approvalId", "decision"],
@@ -169,6 +187,15 @@ enum RawBridgeCommand {
         arguments: Value,
         #[serde(rename = "dshCall", default)]
         dsh_call: Option<DshCallProof>,
+        #[serde(rename = "viaJs", default)]
+        via_js: bool,
+    },
+    AdmitTurnScope {
+        #[serde(rename = "clientId")]
+        client_id: String,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        proof: DshCallProof,
     },
     CancelCall {
         #[serde(rename = "requestId")]
@@ -225,12 +252,23 @@ impl From<RawBridgeCommand> for BridgeCommand {
                 tool,
                 arguments,
                 dsh_call,
+                via_js,
             } => Self::CallTool {
                 client_id,
                 session_id,
                 tool,
                 arguments,
                 dsh_call,
+                via_js,
+            },
+            RawBridgeCommand::AdmitTurnScope {
+                client_id,
+                session_id,
+                proof,
+            } => Self::AdmitTurnScope {
+                client_id,
+                session_id,
+                proof,
             },
             RawBridgeCommand::CancelCall { request_id } => Self::CancelCall { request_id },
             RawBridgeCommand::GetSnapshot => Self::GetSnapshot,
@@ -291,6 +329,7 @@ impl BridgeCommand {
             Self::InitializeClient { .. }
                 | Self::ListTools
                 | Self::CallTool { .. }
+                | Self::AdmitTurnScope { .. }
                 | Self::CancelCall { .. }
         )
     }

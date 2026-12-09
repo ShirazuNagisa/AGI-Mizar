@@ -369,7 +369,7 @@ impl BrokerShared {
         app_bundle_id: Option<String>,
         window_id: Option<String>,
     ) -> Result<SidecarCallLease, CuaError> {
-        self.dsh.begin_active_call(
+        let lease = self.dsh.begin_active_call(
             owner,
             request_id,
             tool,
@@ -377,8 +377,22 @@ impl BrokerShared {
             dsh_call,
             approval_id,
             app_bundle_id,
-            window_id,
-        )
+            window_id.clone(),
+        )?;
+        // Every call that targets a window gets a preview grant, not only the
+        // ones that went through an explicit approval dialog. With the switch as
+        // consent there is no dialog, and gating frames on one dropped every
+        // frame with `no_grant`.
+        if let Some(window_id) = window_id.as_deref().filter(|id| !id.is_empty()) {
+            self.open_preview_grant(
+                owner,
+                request_id,
+                lease.cancel.event_correlation_id(),
+                window_id,
+                lease.generation,
+            );
+        }
+        Ok(lease)
     }
 
     fn abort_active_start(&self, lease: &SidecarCallLease, restore_approval: bool) {
@@ -521,6 +535,10 @@ impl BrokerShared {
                 lock_preview(&self.preview_frames).clear_session(&previous.owner);
             }
         }
+    }
+
+    fn connection_identity(&self, owner: &ClientSessionKey) -> Option<DshCallIdentity> {
+        self.dsh.connection_identity(owner)
     }
 
     fn clear_preview_owner(&self, owner: &ClientSessionKey) {
@@ -1002,12 +1020,55 @@ impl BrokerActor {
                     },
                 ));
             }
+            BridgeCommand::AdmitTurnScope {
+                client_id,
+                session_id,
+                proof,
+            } => {
+                let owner = ClientSessionKey::new(client_id, session_id);
+                if &owner != connection {
+                    let _ = responder.send(BridgeResponse::err(
+                        request_id,
+                        CuaError::protocol_mismatch(
+                            "admitTurnScope identity does not match this connection",
+                        ),
+                    ));
+                    return;
+                }
+                if !self.runtime.has_session(&owner) {
+                    let _ = responder.send(BridgeResponse::err(
+                        request_id,
+                        CuaError::state_required("client/session is not registered"),
+                    ));
+                    return;
+                }
+                match self.verify_dsh_call(&owner, crate::tools::TOOL_JS, Some(proof)) {
+                    Ok(Some(_)) => {
+                        let _ = responder.send(BridgeResponse::ok(
+                            request_id,
+                            BridgeResult::StateChanged {
+                                state: self.runtime.state(),
+                            },
+                        ));
+                    }
+                    Ok(None) => {
+                        let _ = responder.send(BridgeResponse::err(
+                            request_id,
+                            CuaError::protocol_mismatch("admitTurnScope requires a proof"),
+                        ));
+                    }
+                    Err(error) => {
+                        let _ = responder.send(BridgeResponse::err(request_id, error));
+                    }
+                }
+            }
             BridgeCommand::CallTool {
                 client_id,
                 session_id,
                 tool,
                 arguments,
                 dsh_call,
+                via_js,
             } => {
                 let owner = ClientSessionKey::new(client_id, session_id);
                 if &owner != connection {
@@ -1019,7 +1080,9 @@ impl BrokerActor {
                     ));
                     return;
                 }
-                self.call_tool(request_id, owner, tool, arguments, dsh_call, responder);
+                self.call_tool(
+                    request_id, owner, tool, arguments, dsh_call, via_js, responder,
+                );
             }
             BridgeCommand::CancelCall { request_id: target } => {
                 self.cancel_bridge_request(connection, &target);
@@ -1051,6 +1114,7 @@ impl BrokerActor {
         tool: String,
         arguments: Value,
         dsh_call: Option<DshCallProof>,
+        via_js: bool,
         responder: oneshot::Sender<BridgeResponse>,
     ) {
         if owner.client_id.trim().is_empty() || owner.session_id.trim().is_empty() {
@@ -1080,7 +1144,17 @@ impl BrokerActor {
                 let _ = responder.send(BridgeResponse::err(request_id, error));
                 return;
             }
-        };
+        }
+        .or_else(|| {
+            // Only code running inside `js` may inherit the turn scope. A
+            // direct tool call without a proof must not silently become a
+            // second activity for a turn that already has one.
+            if via_js {
+                self.shared.connection_identity(&owner)
+            } else {
+                None
+            }
+        });
         if self.runtime.state() == ControlState::Takeover {
             let _ = responder.send(BridgeResponse::err(
                 request_id,
@@ -1564,21 +1638,6 @@ impl BrokerActor {
         }
         self.runtime.take_control(approval.owner.clone());
         self.sync_lifecycle();
-        // The active call and its generation come from the DSH registry above;
-        // the preview grant is separate and only lets frames for this exact
-        // request/window/generation through while the call is live.
-        if let Some(window_id) = approval.window_id.as_deref().filter(|id| !id.is_empty()) {
-            // Frames arrive tagged with the sidecar event correlation id, not
-            // the bridge request id: the grant has to name the same thing the
-            // sidecar binds, or every frame is refused as a mismatch.
-            self.shared.open_preview_grant(
-                &approval.owner,
-                &pending.request_id,
-                lease.cancel.event_correlation_id(),
-                window_id,
-                lease.generation,
-            );
-        }
         let ack = HostAck {
             accepted: true,
             state: self.runtime.state(),
@@ -3337,6 +3396,7 @@ mod tests {
                         tool: tool.to_string(),
                         arguments,
                         dsh_call: None,
+                        via_js: false,
                     },
                 ),
                 responder,
@@ -5279,6 +5339,7 @@ mod tests {
                         tool: tool.to_string(),
                         arguments,
                         dsh_call: Some(proof),
+                        via_js: true,
                     },
                 ),
                 responder,
