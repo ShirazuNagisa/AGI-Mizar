@@ -11,8 +11,7 @@
   "windows": [
     "main",
     "settings",
-    "tray-panel",
-    "computer-use-hud"
+    "tray-panel"
   ],
   "permissions": [
     "allow-app-update-check",
@@ -42,8 +41,6 @@
     "core:window:allow-start-dragging",
     "core:window:allow-set-theme",
     "allow-computer-use-hud-snapshot",
-    "allow-computer-use-hud-stop",
-    "allow-computer-use-hud-takeover",
     "allow-computer-use-pip-snapshot",
     "allow-computer-use-app-icon"
   ]

@@ -62,7 +62,6 @@ use tauri::{AppHandle, WebviewWindow};
 use tokio::sync::{watch, Mutex, OwnedMutexGuard};
 
 const MAIN_WINDOW_LABEL: &str = "main";
-const HUD_WINDOW_LABEL: &str = "computer-use-hud";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -329,12 +328,6 @@ fn verify_webview(webview: &WebviewWindow) -> Result<&'static Attachment, String
     Ok(attachment)
 }
 
-pub(crate) fn verify_main_snapshot_webview(
-    webview: &WebviewWindow,
-) -> Result<Arc<agi_core::Core>, String> {
-    verify_webview(webview).map(|attachment| Arc::clone(&attachment.core))
-}
-
 /// The active DSH enrollment, while its owner lock is held.
 ///
 /// The profile switch and teardown paths mutate [`ActiveEnrollment`] under the
@@ -411,29 +404,17 @@ pub(crate) async fn main_active_computer_use_owner(
     }))
 }
 
+#[cfg(test)]
 fn has_hud_route(url: &tauri::Url) -> bool {
     let mut hud = url.query_pairs().filter(|(key, _)| key == "hud");
     matches!((hud.next(), hud.next()), (Some((_, value)), None) if value == "1")
 }
 
+#[cfg(test)]
 fn is_hud_snapshot_page(url: &tauri::Url, registered: &KernelOrigin) -> bool {
     url.path() == "/"
         && has_hud_route(url)
         && KernelOrigin::parse(url).is_ok_and(|current| registered.matches(&current))
-}
-
-pub(crate) fn verify_hud_snapshot_webview(webview: &WebviewWindow) -> Result<(), String> {
-    if webview.label() != HUD_WINDOW_LABEL {
-        return Err("只允许 Computer Use 悬浮指示器读取快照".to_string());
-    }
-    let current = webview
-        .url()
-        .map_err(|_| "无法读取 Computer Use 悬浮指示器当前页面".to_string())?;
-    let attachment = attachment()?;
-    if !is_hud_snapshot_page(&current, &attachment.origin) {
-        return Err("Computer Use 悬浮指示器已离开当前内核 HUD 页面".to_string());
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -617,17 +598,11 @@ fn install_lifecycle_hooks(app: &AppHandle, core: &Arc<agi_core::Core>) {
                 Err(error) => {
                     // `agi_core` writes the switch back to false when setup
                     // fails, including the startup reconciliation of a machine
-                    // whose grants were revoked since last time. An indicator
-                    // that stayed would be reporting a tool that is off — the
-                    // exact empty panel this module must not leave behind.
-                    crate::computer_use_hud::hide(&app);
+                    // whose grants were revoked since last time.
                     return Err(error);
                 }
             };
-            // The switch prepares the broker; it does not control anything. The
-            // indicator is shown by the presence monitor only while the broker
-            // reports an active control phase, so enabling the tool leaves the
-            // screen quiet and the first real call brings the panel up.
+            // The switch prepares the broker; it does not control anything.
             let mut message =
                 "Computer Use 已准备：broker 正在运行，DSH 托管条目已写入".to_string();
             if let Some(migration) = migration {
@@ -638,16 +613,11 @@ fn install_lifecycle_hooks(app: &AppHandle, core: &Arc<agi_core::Core>) {
         })
     });
 
-    let teardown_app = app.clone();
     let teardown_core = Arc::clone(core);
     let teardown: tools::ComputerUseTeardownHook = Arc::new(move || {
-        let app = teardown_app.clone();
         let core = Arc::clone(&teardown_core);
         Box::pin(async move {
-            // The preference is already false when this runs. Hide first, so the
-            // window disappears in the same breath as the switch instead of
-            // lingering over a broker that no longer exists.
-            crate::computer_use_hud::hide(&app);
+            // The preference is already false when this runs.
             teardown_computer_use(&core).await
         })
     });

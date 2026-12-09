@@ -273,18 +273,6 @@
           "markdownDescription": "Read the active DSH-owned Computer Use broker snapshot for the indicator window; the command delegates to the main-window snapshot after its own caller check."
         },
         {
-          "description": "Stop the active Computer Use session from the indicator window; the command delegates to the main-window control command after the indicator's own origin check.",
-          "type": "string",
-          "const": "allow-computer-use-hud-stop",
-          "markdownDescription": "Stop the active Computer Use session from the indicator window; the command delegates to the main-window control command after the indicator's own origin check."
-        },
-        {
-          "description": "Take local control from the indicator window; the command delegates to the main-window control command after the indicator's own origin check.",
-          "type": "string",
-          "const": "allow-computer-use-hud-takeover",
-          "markdownDescription": "Take local control from the indicator window; the command delegates to the main-window control command after the indicator's own origin check."
-        },
-        {
           "description": "Read the broker view plus the redacted 4 fps preview frames for the in-page Computer Use picture-in-picture.",
           "type": "string",
           "const": "allow-computer-use-pip-snapshot",
