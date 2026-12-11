@@ -32,6 +32,7 @@
 //! looks like it worked.
 
 pub mod activity;
+mod catalog;
 pub mod frames;
 pub mod git;
 pub mod net;

@@ -57,6 +57,8 @@ struct Fake {
     records: Vec<Record>,
     events: broadcast::Sender<EngineEvent>,
     create_calls: AtomicUsize,
+    workspace_calls: AtomicUsize,
+    workspace_fails: std::sync::atomic::AtomicBool,
     /// Every `create_with_session_id` entry, including adapters that refuse it.
     create_with_session_id_calls: AtomicUsize,
     /// Makes a planned create answer with a different engine identity.
@@ -118,6 +120,8 @@ impl Fake {
             records,
             events,
             create_calls: AtomicUsize::new(0),
+            workspace_calls: AtomicUsize::new(0),
+            workspace_fails: std::sync::atomic::AtomicBool::new(false),
             create_with_session_id_calls: AtomicUsize::new(0),
             create_identity_mismatch: std::sync::atomic::AtomicBool::new(false),
             prompt_calls: AtomicUsize::new(0),
@@ -170,6 +174,15 @@ impl Fake {
         let mut session = self.sessions[0].clone();
         session.running = running;
         self.events.send(EngineEvent::SessionUpdated(session)).ok();
+    }
+
+    fn remove_session(&self) {
+        self.events
+            .send(EngineEvent::SessionRemoved(SessionKey::new(
+                self.id,
+                "session-1",
+            )))
+            .ok();
     }
 }
 
@@ -312,6 +325,12 @@ impl Engine for Fake {
     }
 
     async fn workspaces(&self) -> Result<Vec<Workspace>, agi_engine::EngineError> {
+        self.workspace_calls.fetch_add(1, Ordering::SeqCst);
+        if self.workspace_fails.load(Ordering::SeqCst) {
+            return Err(agi_engine::EngineError::upstream(
+                "workspace registry unavailable",
+            ));
+        }
         Ok(vec![self.workspace.clone()])
     }
 
@@ -700,6 +719,7 @@ async fn host_info_names_the_agents_the_computer_serves() {
     for capability in [
         "ios.bootstrap.v1",
         "agent.capabilities.v1",
+        "session.catalog.v1",
         "session.settings.v1",
         "session.queue.v1",
     ] {
@@ -2128,6 +2148,316 @@ async fn a_session_row_carries_the_title_model_and_context_ring() {
 }
 
 #[tokio::test]
+async fn session_catalog_is_incremental_without_changing_the_legacy_full_list() {
+    let (server, store, core, fakes, _dir) = start().await;
+    let issued = store.issue("iPhone", None).unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, Some("codex")).await;
+
+    let first = call(&mut socket, "session.catalog", json!({})).await;
+    assert_eq!(first["type"], "ok", "{first}");
+    assert_eq!(first["result"]["complete"], true);
+    assert_eq!(first["result"]["reset"], true);
+    assert_eq!(first["result"]["items"][0]["sessionId"], "codex:session-1");
+    assert_eq!(
+        first["result"]["workspaceItems"][0]["workspaceId"],
+        "codex:ws-codex"
+    );
+    let cursor = first["result"]["cursor"].as_str().unwrap().to_string();
+
+    let unchanged = call(&mut socket, "session.catalog", json!({ "cursor": cursor })).await;
+    assert_eq!(unchanged["result"]["reset"], false);
+    assert!(unchanged["result"]["items"].as_array().unwrap().is_empty());
+    assert!(unchanged["result"]["workspaceItems"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        fakes[2].workspace_calls.load(Ordering::SeqCst),
+        1,
+        "an unchanged running poll should reuse the recent workspace baseline"
+    );
+
+    let full = call(&mut socket, "session.list", json!({})).await;
+    assert_eq!(full["result"]["items"][0]["sessionId"], "codex:session-1");
+
+    fakes[2].remove_session();
+    for _ in 0..50 {
+        if !core
+            .snapshot()
+            .sessions
+            .iter()
+            .any(|session| session.key.engine == EngineId::Codex)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let delta = call(
+        &mut socket,
+        "session.catalog",
+        json!({ "cursor": unchanged["result"]["cursor"] }),
+    )
+    .await;
+    assert_eq!(delta["result"]["complete"], true);
+    assert_eq!(delta["result"]["reset"], false);
+    assert_eq!(
+        delta["result"]["retiredSessionIds"],
+        json!(["codex:session-1"])
+    );
+}
+
+#[tokio::test]
+async fn a_cursor_cannot_cross_device_or_engine_scope() {
+    let (server, store, _core, _fakes, _dir) = start().await;
+    let first_device = store.issue("iPhone A", None).unwrap();
+    let second_device = store.issue("iPhone B", None).unwrap();
+    let (mut first, _) = connect(server.port(), &first_device.token, Some("codex")).await;
+    let (mut second, _) = connect(server.port(), &second_device.token, Some("codex")).await;
+    let (mut dsh, _) = connect(server.port(), &first_device.token, Some("dsh")).await;
+
+    let baseline = call(&mut first, "session.catalog", json!({})).await;
+    let cursor = baseline["result"]["cursor"].as_str().unwrap();
+
+    let other_device = call(&mut second, "session.catalog", json!({ "cursor": cursor })).await;
+    assert_eq!(other_device["result"]["reset"], true, "{other_device}");
+    assert_eq!(
+        other_device["result"]["items"][0]["sessionId"],
+        "codex:session-1"
+    );
+
+    let other_engine = call(&mut dsh, "session.catalog", json!({ "cursor": cursor })).await;
+    assert_eq!(other_engine["result"]["reset"], true, "{other_engine}");
+    assert_eq!(
+        other_engine["result"]["items"][0]["sessionId"],
+        "dsh:session-1"
+    );
+}
+
+#[tokio::test]
+async fn peer_authorization_changes_invalidate_the_cursor_namespace() {
+    use agi_core::RemotePrefs;
+
+    let (server, store, core, _fakes, _dir) = start().await;
+    core.set_remote_prefs(RemotePrefs {
+        enabled: true,
+        allow_lan: true,
+        allow_wan: true,
+        allow_all_workspaces: false,
+        auto_archive: true,
+        workspaces: vec!["/tmp/codex-project".to_string()],
+        blocked: Vec::new(),
+    });
+    let issued = store
+        .issue("Peer", Some("peer:acct-1:peer-1:codex".to_string()))
+        .unwrap();
+    let (mut first, _) = connect(server.port(), &issued.token, Some("codex")).await;
+    let baseline = call(&mut first, "session.catalog", json!({})).await;
+    let cursor = baseline["result"]["cursor"].as_str().unwrap().to_string();
+
+    core.set_remote_prefs(RemotePrefs {
+        enabled: true,
+        allow_lan: true,
+        allow_wan: true,
+        allow_all_workspaces: false,
+        auto_archive: true,
+        workspaces: vec!["/tmp/claude-project".to_string()],
+        blocked: Vec::new(),
+    });
+    let (mut second, _) = connect(server.port(), &issued.token, Some("codex")).await;
+    let after = call(&mut second, "session.catalog", json!({ "cursor": cursor })).await;
+    assert_eq!(after["result"]["reset"], true, "{after}");
+}
+
+#[tokio::test]
+async fn an_incomplete_workspace_read_does_not_create_an_empty_baseline() {
+    let (server, store, _core, fakes, _dir) = start().await;
+    fakes[2].workspace_fails.store(true, Ordering::SeqCst);
+    let issued = store.issue("iPhone", None).unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, Some("codex")).await;
+
+    let catalog = call(&mut socket, "session.catalog", json!({})).await;
+    assert_eq!(catalog["type"], "ok", "{catalog}");
+    assert_eq!(catalog["result"]["complete"], false);
+    assert_eq!(catalog["result"]["reset"], false);
+    assert!(catalog["result"].get("cursor").is_none());
+    assert!(catalog["result"]["items"].as_array().unwrap().is_empty());
+    assert!(catalog["result"]["retiredSessionIds"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // The legacy full method remains independent and still returns the row.
+    let full = call(&mut socket, "session.list", json!({})).await;
+    assert_eq!(full["result"]["items"][0]["sessionId"], "codex:session-1");
+}
+
+#[tokio::test]
+async fn an_omitted_catalog_payload_is_a_fresh_read_with_content_revision() {
+    let (server, store, core, fakes, _dir) = start().await;
+    let issued = store.issue("iPhone", None).unwrap();
+    let key = SessionKey::new(EngineId::Codex, "session-1");
+
+    // Two records at the same seq: the second is a retained body replacement,
+    // which is the only thing that mints a revision. Emit before connecting so
+    // the state channel's binary frames do not arrive in the middle of a call.
+    fakes[2].record(1, 1, RecordKind::AssistantMessage, Some("first"));
+    fakes[2].record(1, 1, RecordKind::AssistantMessage, Some("corrected"));
+    let revision = wait_for_revision(&core, &key).await;
+    let (mut socket, _) = connect(server.port(), &issued.token, Some("codex")).await;
+
+    // No `payload` key at all: the frame parser turns that into null, and the
+    // catalog must read it as an ordinary fresh read.
+    let catalog = call_without_payload(&mut socket, "session.catalog").await;
+    assert_eq!(catalog["type"], "ok", "{catalog}");
+    assert_eq!(catalog["result"]["complete"], true);
+    assert_eq!(catalog["result"]["reset"], true);
+    assert_eq!(
+        catalog["result"]["items"][0]["sessionId"],
+        "codex:session-1"
+    );
+    assert_eq!(catalog["result"]["items"][0]["contentRevision"], revision);
+
+    // An explicit null payload means the same thing.
+    let null = call(&mut socket, "session.catalog", json!(null)).await;
+    assert_eq!(null["result"]["reset"], true, "{null}");
+    assert_eq!(null["result"]["items"][0]["contentRevision"], revision);
+
+    // A non-object, non-null payload is still a malformed frame, not a fresh
+    // read: only omission and null are allowed to mean "no cursor".
+    let bad = call(
+        &mut socket,
+        "session.catalog",
+        json!(["not", "an", "object"]),
+    )
+    .await;
+    assert_eq!(bad["type"], "error", "{bad}");
+    assert_eq!(bad["code"], "MALFORMED_FRAME", "{bad}");
+}
+
+#[tokio::test]
+async fn a_same_seq_body_replacement_reemits_only_that_catalog_row() {
+    let (server, store, core, fakes, _dir) = start().await;
+    let issued = store.issue("iPhone", None).unwrap();
+    let key = SessionKey::new(EngineId::Codex, "session-1");
+
+    fakes[2].record(1, 1, RecordKind::AssistantMessage, Some("first"));
+    fakes[2].record(1, 1, RecordKind::AssistantMessage, Some("second"));
+    let first_revision = wait_for_revision(&core, &key).await;
+    let (mut socket, _) = connect(server.port(), &issued.token, Some("codex")).await;
+
+    let baseline = call(&mut socket, "session.catalog", json!({})).await;
+    assert_eq!(baseline["result"]["reset"], true, "{baseline}");
+    assert_eq!(
+        baseline["result"]["items"][0]["contentRevision"],
+        first_revision
+    );
+    let cursor = baseline["result"]["cursor"].as_str().unwrap().to_string();
+
+    let unchanged = call(&mut socket, "session.catalog", json!({ "cursor": cursor })).await;
+    assert_eq!(unchanged["result"]["reset"], false, "{unchanged}");
+    assert!(
+        unchanged["result"]["items"].as_array().unwrap().is_empty(),
+        "{unchanged}"
+    );
+
+    // The summary row does not move; only the retained body identity does.
+    fakes[2].record(1, 1, RecordKind::AssistantMessage, Some("third"));
+    let second_revision = wait_for_new_revision(&core, &key, &first_revision).await;
+
+    let delta = call(&mut socket, "session.catalog", json!({ "cursor": cursor })).await;
+    assert_eq!(delta["result"]["complete"], true, "{delta}");
+    assert_eq!(delta["result"]["reset"], false, "{delta}");
+    assert_eq!(
+        delta["result"]["items"].as_array().unwrap().len(),
+        1,
+        "only the affected session row should be re-emitted: {delta}"
+    );
+    assert_eq!(delta["result"]["items"][0]["sessionId"], "codex:session-1");
+    assert_eq!(
+        delta["result"]["items"][0]["contentRevision"],
+        second_revision
+    );
+    assert_ne!(second_revision, first_revision);
+    assert!(delta["result"]["retiredSessionIds"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn session_messages_publishes_a_stable_content_revision_and_keeps_after_seq() {
+    let (server, store, core, fakes, _dir) = start().await;
+    let issued = store.issue("iPhone", None).unwrap();
+    let key = SessionKey::new(EngineId::Codex, "session-1");
+
+    fakes[2].record(1, 1, RecordKind::AssistantMessage, Some("first"));
+    fakes[2].record(1, 1, RecordKind::AssistantMessage, Some("corrected"));
+    let revision = wait_for_revision(&core, &key).await;
+    let (mut socket, _) = connect(server.port(), &issued.token, Some("codex")).await;
+
+    let page = call(
+        &mut socket,
+        "session.messages",
+        json!({ "sessionId": "codex:session-1" }),
+    )
+    .await;
+    assert_eq!(page["type"], "ok", "{page}");
+    assert_eq!(page["result"]["contentRevision"], revision);
+    assert_eq!(page["result"]["records"].as_array().unwrap().len(), 3);
+
+    // AfterSeq semantics are untouched: a delta still contains only records
+    // newer than the named position, with no duplicate or rewind.
+    let delta = call(
+        &mut socket,
+        "session.messages",
+        json!({ "sessionId": "codex:session-1", "afterSeq": 1 }),
+    )
+    .await;
+    assert_eq!(delta["type"], "ok", "{delta}");
+    assert_eq!(delta["result"]["contentRevision"], revision);
+    let seqs: Vec<i64> = delta["result"]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|envelope| envelope["event"]["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs, [2, 3]);
+}
+
+#[tokio::test]
+async fn an_unknown_content_revision_is_never_claimed() {
+    let (server, store, _core, _fakes, _dir) = start().await;
+    let issued = store.issue("iPhone", None).unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, Some("codex")).await;
+
+    // No same-seq replacement happened, so Core has no retained identity.
+    let page = call(
+        &mut socket,
+        "session.messages",
+        json!({ "sessionId": "codex:session-1" }),
+    )
+    .await;
+    assert!(page["result"].get("contentRevision").is_none(), "{page}");
+
+    let catalog = call(&mut socket, "session.catalog", json!({})).await;
+    assert!(
+        catalog["result"]["items"][0]
+            .get("contentRevision")
+            .is_none(),
+        "{catalog}"
+    );
+
+    // The legacy full list stays exactly as it was: no additive token there.
+    let legacy = call(&mut socket, "session.list", json!({})).await;
+    assert!(
+        legacy["result"]["items"][0]
+            .get("contentRevision")
+            .is_none(),
+        "{legacy}"
+    );
+}
+
+#[tokio::test]
 async fn session_sync_answers_a_batch_and_names_what_it_left_out() {
     // The phone's history sync asks one frame for a window of sessions. What
     // has to hold: the row's `updatedAt` plus a numeric `afterSeq` is enough to
@@ -2864,6 +3194,53 @@ async fn next(
         .expect("the socket closed")
         .unwrap();
     serde_json::from_str(&message.into_text().unwrap()).unwrap()
+}
+
+/// One call whose frame has no `payload` key at all.
+///
+/// The catalog treats an omitted payload like `{}`; the only way to prove that
+/// is to omit the key rather than send `null`.
+async fn call_without_payload(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    method: &str,
+) -> Value {
+    let id = "m-no-payload";
+    socket
+        .send(Message::Text(
+            json!({ "v": 1, "type": method, "id": id }).to_string(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        let value = next(socket).await;
+        if value.get("id").and_then(Value::as_str) == Some(id) {
+            return value;
+        }
+    }
+}
+
+/// Wait until Core has retained a same-seq replacement for one session.
+async fn wait_for_revision(core: &Core, key: &SessionKey) -> String {
+    for _ in 0..200 {
+        if let Some(revision) = core.session_history_revision(key) {
+            return revision;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("core never retained a history revision for {key}");
+}
+
+/// Wait for a replacement token that differs from a previously observed one.
+async fn wait_for_new_revision(core: &Core, key: &SessionKey, previous: &str) -> String {
+    for _ in 0..200 {
+        if let Some(revision) = core.session_history_revision(key) {
+            if revision != previous {
+                return revision;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("core never retained a new history revision for {key}");
 }
 
 #[tokio::test]

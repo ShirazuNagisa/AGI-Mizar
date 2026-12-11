@@ -89,6 +89,11 @@ impl Harness {
     /// Answer the next `session/list`, tolerating the projection reads the
     /// background enrichment sends while we wait.
     async fn answer_next_list(&mut self, items: Value) {
+        self.answer_next_list_value(json!({ "items": items })).await;
+    }
+
+    /// Answer the next `session/list` with the exact result envelope supplied.
+    async fn answer_next_list_value(&mut self, value: Value) {
         loop {
             let frame = self.next().await;
             if frame["type"] != "invoke" {
@@ -100,7 +105,7 @@ impl Harness {
                 "session/list" => {
                     self.send(json!({
                         "v": 1, "type": "result", "id": id, "ok": true,
-                        "value": { "items": items }
+                        "value": value
                     }))
                     .await;
                     return;
@@ -468,6 +473,71 @@ async fn draws_the_session_list_the_moment_a_plugin_attaches() {
             }
             Ok(Ok(_)) => continue,
             _ => panic!("the attach-time session list was never folded in"),
+        }
+    }
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn missing_or_non_array_session_items_do_not_erase_the_good_list() {
+    let mut h = start();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([
+        { "sessionId": "s1", "updatedAt": 1_700_000_000_000i64, "running": false }
+    ]))
+    .await;
+
+    let engine = Arc::clone(&h.engine);
+    let missing = tokio::spawn(async move { engine.sessions().await });
+    h.answer_next_list_value(json!({})).await;
+    let error = missing.await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("no items array"), "{error}");
+
+    let engine = Arc::clone(&h.engine);
+    let non_array = tokio::spawn(async move { engine.sessions().await });
+    h.answer_next_list_value(json!({ "items": {} })).await;
+    let error = non_array.await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("no items array"), "{error}");
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn one_bad_required_row_rejects_the_whole_session_list() {
+    let mut h = start();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([
+        { "sessionId": "s1", "updatedAt": 1_700_000_000_000i64, "running": false }
+    ]))
+    .await;
+    let mut events = h.engine.subscribe();
+
+    let engine = Arc::clone(&h.engine);
+    let bad = tokio::spawn(async move { engine.sessions().await });
+    h.answer_next_list(json!([
+        { "sessionId": "s2", "updatedAt": 2i64, "running": false },
+        { "sessionId": "s3", "running": false }
+    ]))
+    .await;
+    let error = bad.await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("integer updatedAt"), "{error}");
+    while let Ok(event) = events.try_recv() {
+        match event {
+            EngineEvent::SessionUpdated(session) => {
+                assert_ne!(
+                    session.key.id, "s2",
+                    "a rejected list inserted a prefix row"
+                );
+                assert_ne!(
+                    session.key.id, "s3",
+                    "a rejected list inserted a suffix row"
+                );
+            }
+            EngineEvent::SessionRemoved(key) => {
+                panic!("a rejected list removed {}", key.id);
+            }
+            _ => {}
         }
     }
     h.handle.abort();

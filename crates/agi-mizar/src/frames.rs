@@ -506,6 +506,15 @@ pub struct SessionRow {
     /// `null` is "this host cannot say", not zero. Additive, and it is the
     /// third field that used to cost one `session.stats` request per row.
     pub context: Option<SessionRowContext>,
+    /// An opaque identity for the session body the host is publishing.
+    ///
+    /// Only the incremental `session.catalog` sets this, from Core's retained
+    /// history revision. It changes when a different body replaces an existing
+    /// sequence; ordinary appends leave it alone. It is not a transcript hash
+    /// and not a completeness claim: absent means the host does not know the
+    /// body identity, not that a phone's cached body is current.
+    #[serde(rename = "contentRevision", skip_serializing_if = "Option::is_none")]
+    pub content_revision: Option<String>,
 }
 
 /// The context reading on a `session.list` row, in the shape the phones decode.

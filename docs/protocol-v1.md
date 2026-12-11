@@ -144,7 +144,7 @@ mizar://pair?h=100.64.0.1:19390&c=K7QP-3M2X&n=Mac-mini&v=1
 
 ## 方法表
 
-39 个方法（自建中继时没有 `relay.set`，为 38 个）。`payload` 里的键：
+40 个方法（自建中继时没有 `relay.set`，为 39 个）。`payload` 里的键：
 
 ### 主机与会话
 
@@ -153,8 +153,9 @@ mizar://pair?h=100.64.0.1:19390&c=K7QP-3M2X&n=Mac-mini&v=1
 | `host.info` | — | 主机身份与绑定情况，含可选的 `addresses`、`relay`、`desktop`、`engines` 与 `engine`（见下「连接作用域」） |
 | `relay.set` | `url` | `{url, room, baseURL}` —— 把电脑的隧道移到免费或付费中继。`url` 只接受两个公共中继（见下），否则 `MALFORMED_FRAME`；**token 不变，room 不变**，已配对关系不受影响。老宿主回 `NOT_IMPLEMENTED`。 |
 | `session.list` | `{}` | `{items: [SessionRow]}` —— DSH 会列出的会话，**不含已归档的**：归档集在工作区注册表里，DSH 自己的 `session/list` 不知道它，所以插件在出口处过滤。 |
+| `session.catalog` | `cursor?`（省略或 `null` 等于一次全新读） | `{cursor?, complete, reset, items:[SessionRow], workspaceItems:[WorkspaceRow], retiredSessionIds[], removedWorkspaceIds[]}` —— 可续读的增量目录。游标属于当前认证连接；`reset: true` 表示这是一份完整快照，`reset: false` 时 `items` / `workspaceItems` 只含**有变化**的行。`contentRevision` 是目录行上的可选字段（见下）。`complete: false` 时没有游标、没有删除项，客户端不得据此清空本地缓存。 |
 | `workspace.list` | `{}` | `{items: [WorkspaceRow], complete}` —— DSH **当前**拥有的工作区（作用域生效时**只有一个 agent 的**，见「连接作用域」），按 DSH 自己的显示顺序（插件直接读 `ctx.workspaceRegistry.list()`，和电脑侧边栏同源），每个工作区带 `sessionIds`：DSH 认可的归属关系，只有主机知道，手机不该自己拿目录去猜；**已归档的会话不在其中**（DSH 的归档保留归属槽位，以便取消归档回到原位，所以过滤在插件出口做）。会话比工作区长命：删掉工作区只移除注册表条目，会话日志还在磁盘上，所以 `session.list` 仍会返回那些目录的会话，手机再按目录分组就会一直留着它们。<br>`sessionIds` **缺省**和 `[]` 是两回事：`[]` 是「DSH 说这里没有会话」，缺省是「主机没说」，只有后者才允许退回按目录匹配。<br>`complete` 说这份清单**是不是完整读到了**：只有 `true` 才允许丢弃已经不在清单里的工作区，因为「主机答不上来」和「主机一个都没有」都是空数组。任何一条读不出来的记录都按「没答」处理（返回 `{items: [], complete: false}`）——主机还可以用 `workspace/follow` 的 baseline 兜底；两条路都不行时手机退回按目录分组。 |
-| `session.messages` | `sessionId`, `parentSessionId?`, `maxMessages?`, `beforeSeq?`, `afterSeq?`（见下） | `{sessionId, asOfSeq, records[], hasMore, context}` —— **只发总结，不发过程**。一页里只保留：`turn/start`、`turn/end`、每个 `step/start`（只用来数步骤，约 100 字节）、人写的 `user/message`，以及**每一轮里模型最后那条有正文的 `assistant/message`**。逐步叙述、工具调用/结果、流式 attempt，以及**还没结束的那一轮的中间回复**，全部不发 —— 后两项正是最大的一块。原因：手机端只按「总结 + 状态」渲染，全量历史经中继太吃服务器带宽。`asOfSeq`（分页切点）取自 `session/follow` 首帧的 `cursor`，这是 DSH 自己对 `throughSeq` 的定义（"Inclusive log cut obtained from the corresponding follow opening frame"），原来用 `session/projections` 的 `asOfSeq` 会滞后于日志头，导致刚发出的那一轮不在页里、手机上就没有「AI 正在工作」那一行。<br>`parentSessionId` 只在读**子代理的页**时传（见下「子代理的页」）。<br>**`context` 是每次刷新都必须带的字段**：上下文窗口占用及其明细（`{window, pressureTokens, projectedTokens, percent, breakdown}`，与 `session.stats` 的 `context` 使用同一套推导），**全量页和增量页都带**，这样屏幕上方那一圈占用和展开页的明细随任何一次刷新一起更新，不再依赖一次增量刷新不会发的 `session.stats`。没有 `contextPressure` projection 的部署回 `null`（未知，不是 0）；老宿主不答这个键、老客户端忽略它。 |
+| `session.messages` | `sessionId`, `parentSessionId?`, `maxMessages?`, `beforeSeq?`, `afterSeq?`（见下） | `{sessionId, asOfSeq, records[], hasMore, context, contentRevision?}` —— **只发总结，不发过程**。一页里只保留：`turn/start`、`turn/end`、每个 `step/start`（只用来数步骤，约 100 字节）、人写的 `user/message`，以及**每一轮里模型最后那条有正文的 `assistant/message`**。逐步叙述、工具调用/结果、流式 attempt，以及**还没结束的那一轮的中间回复**，全部不发 —— 后两项正是最大的一块。原因：手机端只按「总结 + 状态」渲染，全量历史经中继太吃服务器带宽。`asOfSeq`（分页切点）取自 `session/follow` 首帧的 `cursor`，这是 DSH 自己对 `throughSeq` 的定义（"Inclusive log cut obtained from the corresponding follow opening frame"），原来用 `session/projections` 的 `asOfSeq` 会滞后于日志头，导致刚发出的那一轮不在页里、手机上就没有「AI 正在工作」那一行。<br>`parentSessionId` 只在读**子代理的页**时传（见下「子代理的页」）。<br>**`context` 是每次刷新都必须带的字段**：上下文窗口占用及其明细（`{window, pressureTokens, projectedTokens, percent, breakdown}`，与 `session.stats` 的 `context` 使用同一套推导），**全量页和增量页都带**，这样屏幕上方那一圈占用和展开页的明细随任何一次刷新一起更新，不再依赖一次增量刷新不会发的 `session.stats`。没有 `contextPressure` projection 的部署回 `null`（未知，不是 0）；老宿主不答这个键、老客户端忽略它。<br>**`contentRevision` 可选**：主机能在这次读取前后各拿到同一个 Core 历史版本时才会带上；在读取期间版本发生变化就省略。它不是完整对话摘要，也不是某个缓存已最新的证明，见下「`session.catalog` 与 `contentRevision`」。 |
 | `session.activity` | `sessionId`, `maxEntries?`（默认 200，最多 300）, `beforeSeq?`, `turn?`（见下） | `{sessionId, asOfSeq, turn, entries[], hasMore, oldestSeq}` —— **只返回正在跑的那一轮的紧凑过程**，付费账户的「全量细节」来源：`entries` 里每行是 `{id, seq, at, kind, title, text}`，`kind` 为 `thinking` / `command` / `output` / `tool`，`text` 一行、最多 240 字符；没有正在跑的轮次时 `turn: null, entries: [], hasMore: false`。详细语义见下。 |
 | `session.stream` | `sessionId` | `{sessionId, turn, state, interval, textSeq, truncated, entries[]}` —— 把**本轮已产出的状态区间**整轮重放给手机：`entries` 由旧到新，每项是 `{interval, state, text, final}`；`state`/`interval`/`textSeq` 是此刻线上的那一个区间，`turn` 可为 `null`。只读方法，不唤醒 agent。见下「`session.stream`：断线期间的状态区间」。 |
 | `session.stats` | `sessionId` | `{sessionId, asOfSeq, stats}` —— `stats` 里的每个字段来自主机各自的 projection，**谁有就答谁**：agent 还没跑过的会话没有 `context`（上下文占用）也没有 `title`（标题要等模型读完对话才有），只有 `tokenUsage` 一类。所以「这次的帧比上一帧少几个字段」是**正常回答**，不是失败——实测一台真主机上 12 个会话里有 4 个是这样（缺 `context, title`）。手机必须把新帧**合并**进旧帧（有新值用新值，没有的保留），直接替换会把屏幕上已经画出来的标题、模型、上下文用量抹掉。 |
@@ -190,8 +191,9 @@ mizar://pair?h=100.64.0.1:19390&c=K7QP-3M2X&n=Mac-mini&v=1
 对应读取依次是 `workspace.list`、`session.list`、`usage.overview`、`model.catalog` 和
 `permissions.catalog`。目录按该引擎单独验证，当前连接授权的 Agent 不会借用另一个 Agent
 的成功答案。`plugin.capabilities` 中的 `ios.bootstrap.v1` 与 `agent.capabilities.v1` 分别
-声明宿主实现了首屏只读流程和这份逐 Agent 能力对象；它们不声明首屏已经同步，也不把
-`session.settings` 或队列变成新能力。会话创建使用独立的 `session.create.v1`，见下。
+声明宿主实现了首屏只读流程和这份逐 Agent 能力对象，`session.catalog.v1` 声明实现了增量目录
+（见下）；它们不声明首屏已经同步，也不把 `session.settings` 或队列变成新能力。会话创建使用
+独立的 `session.create.v1`，见下。
 手机仍须逐项真实读取并在本地原子完成首屏。
 本版没有权威的 `owner`/`defaultAgent` 字段，客户端不得从 Agent 顺序或名称猜一个。
 
@@ -314,6 +316,14 @@ DSH 没有引擎级 compare-and-set，恰好在最后一次检查与 setter 之�
 过滤发生在**摘要之后、字节预算之前**：老记录不能占掉新记录要用的预算；没有 `seq` 的记录无法证明是旧的，照样发。`beforeSeq`（向上翻历史）与 `afterSeq` 同时出现时，`afterSeq` 不生效——往回翻的页不是「新记录」。
 
 **`context` 与增量页一起走（每次刷新都更新上下文占用）。** 增量刷新只回新记录，以前也不顺带 `session.stats`，所以手机上的上下文窗口占用和明细只在全量刷新时更新，跑动中的一轮越跑越旧。现在每一页（全量、增量、向上翻页都算）都带 `context`：插件在读完页之后读一次 `session/projections`，用与 `session.stats` 相同的 `buildContextPressure` 生成 `{window, pressureTokens, projectedTokens, percent, breakdown}`。`null` 表示这台主机没有 `contextPressure` projection（未知），不是 0。手机每次刷新都应把这一帧合并进缓存的 usage 帧并重画占用圈/明细；老插件没这个键时保持旧行为。
+
+**`session.catalog` 与 `contentRevision`（增量目录）。** `session.catalog` 是给能保存游标的客户端用的目录读取：它返回与 `session.list` + `workspace.list` 同一套行形状，但按游标只回变化的行。老宿主对它回 `NOT_IMPLEMENTED`，老客户端不会调用，所以整套是纯加法，**不需要升 `PROTOCOL_VERSION`**；宿主在 `plugin.capabilities` 里用 `session.catalog.v1` 声明实现了它。
+
+- **请求**：`payload` 为 `{}`、省略整个 `payload`、或 `payload: null` 都表示一次全新读（等价于不带游标）；带 `cursor` 时它必须是**非空字符串**。数组、数字、字符串等非对象且非 `null` 的 payload 仍回 `MALFORMED_FRAME` —— 只有「没给」和 `null` 被当成「从零开始」，不是所有坏形状都被宽容。
+- **响应**：`{cursor?, complete, reset, items[], workspaceItems[], retiredSessionIds[], removedWorkspaceIds[]}`。`complete: false` 表示这次读不完整：没有 `cursor`，`items` / `workspaceItems` 为空，也不产生任何 `retiredSessionIds` / `removedWorkspaceIds`，客户端**不得**据此清空缓存或退役本地行。`complete: true` 且 `reset: true` 时是完整快照，`items` / `workspaceItems` 是当前全部行。`reset: false` 时只带有变化的行；`retiredSessionIds` 是上一份完整投影里存在、这一份里不再存在的**活动行**，它只说明该行不再属于当前授权视图，**不是**「历史已删除」；`removedWorkspaceIds` 同理只描述工作区注册表。
+- **游标作用域**：游标绑定在**当前认证连接**上——设备身份、访问级别、peer 的工作区授权，以及连接（`hello` 顶层或令牌里）声明的 `engine` 作用域共同构成命名空间。别的设备、别的 engine 作用域、或已过期的游标一律得到 `reset: true` 的完整快照，绝不跨作用域拼接。作用域规则与其它方法一致：没有 scope 时返回三份合并目录，有 scope 时只返回该 agent 的会话与工作区；工作区行仍带 `engine` 字段，`workspaceId` 前缀也是它。**没有**目录级的 `engineId` 字段：稳定游标已经包含 scope，每行工作区也自带 `engine`，不需要再加一个重复的来源声明。
+- **`contentRevision`（可选，仅目录行）**：来自 Core 的会话历史版本，标识的是「Core 保留的同 seq 记录被换成了另一份正文」，不是完整对话摘要，也不是任何内容哈希。它只在发生同 seq 替换时变化，普通追加不变；因此变化的行会被现有游标 delta **单独重新发出**，手机只重读那一个会话即可。目录行在构造时只读一次 Core 保留的版本并直接带上；这一行不从转录正文来，所以**不做**读前/读后的双读一致性检查（需要自带正文的阶段由 `session.messages` 自己做）。读不到（`None`）就省略该字段。**缺省表示未知 / 这一次构造没拿到，绝不表示「缓存正文仍是最新」、也不表示「可以清掉本地正文」**；更不代表转录完整或权威。
+- **`session.messages` 的 `contentRevision`**：成功结果上可带同一个版本。主机在记录读取前拿一次、在成功读完记录后再拿一次，只有两次都是 `Some` 且相等才放进结果；读取期间版本发生变化就省略。它的缺失含义与目录行一致：未知（或这一页读不自洽），不是「没有变化」。
 
 **子代理的页（`parentSessionId`）。** DSH 的历史读取按**地址**寻址，而子代理不是一个会话地址：`session/follow` 和 `session/page` 拿到 `{kind:"session", sessionId}` 却读到 `origin: "subagent"` 的日志头时，会在读日志**之前**直接拒绝：
 

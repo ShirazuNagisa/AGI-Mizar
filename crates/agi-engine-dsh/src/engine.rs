@@ -81,6 +81,38 @@ const ENRICH_SPACING: Duration = Duration::from_millis(60);
 /// conversation view pages backwards from the engine when it needs them again.
 const MAX_CACHED_RECORDS: usize = 4_000;
 
+/// Retain one record in a session cache, replacing a same-seq body in place.
+///
+/// The common forward append is O(1). A duplicate or an engine that revised an
+/// existing sequence needs a backward search; writing the incoming record at
+/// that exact position is what keeps a later merge from serving the older body.
+/// A sequence that has already fallen out of the window is indistinguishable
+/// from a new record here, so it follows the append path.
+fn retain_cached_record(bucket: &mut VecDeque<Record>, incoming: Record) {
+    match bucket.back().map(|last| last.seq) {
+        Some(last) if incoming.seq > last => bucket.push_back(incoming),
+        Some(last) if incoming.seq == last => {
+            if let Some(last) = bucket.back_mut() {
+                *last = incoming;
+            }
+        }
+        _ => {
+            if let Some(cached) = bucket
+                .iter_mut()
+                .rev()
+                .find(|cached| cached.seq == incoming.seq)
+            {
+                *cached = incoming;
+            } else {
+                bucket.push_back(incoming);
+            }
+        }
+    }
+    while bucket.len() > MAX_CACHED_RECORDS {
+        bucket.pop_front();
+    }
+}
+
 /// How long a folded usage history is reused.
 ///
 /// Folding it means reading a page of records for every session, which on a host
@@ -197,6 +229,11 @@ pub struct DshEngine {
     /// One fold at a time. Two windows asking at once should cost one pass over
     /// the logs, not two.
     usage_fold_lock: tokio::sync::Mutex<()>,
+    /// One session-list replacement at a time.
+    ///
+    /// Two independent list answers can otherwise arrive out of order and let
+    /// the older one overwrite the newer projection.
+    session_list_lock: tokio::sync::Mutex<()>,
     /// The last fold that came back short, with when it was made.
     ///
     /// Incomplete folds are not cached for a minute — but they are worth reusing
@@ -230,6 +267,7 @@ impl DshEngine {
             usage_cache: Mutex::new(None),
             usage_cache_path: Mutex::new(None),
             usage_fold_lock: tokio::sync::Mutex::new(()),
+            session_list_lock: tokio::sync::Mutex::new(()),
             usage_attempt: Mutex::new(None),
             usage_refreshing: std::sync::atomic::AtomicBool::new(false),
             me: me.clone(),
@@ -726,10 +764,7 @@ impl DshEngine {
             let record = projected.record();
             if let Some(record) = record.clone() {
                 let bucket = inner.records.entry(session_id.to_string()).or_default();
-                bucket.push_back(record);
-                while bucket.len() > MAX_CACHED_RECORDS {
-                    bucket.pop_front();
-                }
+                retain_cached_record(bucket, record);
             }
             (session, record)
         };
@@ -885,6 +920,7 @@ impl DshEngine {
     /// Retried while the host is still composing: a plugin attaches as soon as
     /// it can dial, which can be before the services behind the endpoints exist.
     async fn refresh_sessions(&self) -> Result<Vec<Session>, EngineError> {
+        let _list_guard = self.session_list_lock.lock().await;
         let deadline = tokio::time::Instant::now() + COMPOSE_GRACE;
         let mut wait = Duration::from_millis(250);
         // Longer than the default: the first list of a few hundred sessions is
@@ -904,23 +940,38 @@ impl DshEngine {
                 Err(error) => return Err(error),
             }
         };
+        if value.get("complete").and_then(Value::as_bool) == Some(false) {
+            return Err(EngineError::upstream(
+                "session/list said the answer is incomplete",
+            ));
+        }
         let items = value
             .get("items")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .ok_or_else(|| EngineError::upstream("session/list returned no items array"))?;
 
-        let parsed: Vec<Session> = items.iter().filter_map(parse_session).collect();
+        let mut ids = std::collections::HashSet::new();
+        let parsed: Vec<Session> = items
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let session = parse_session(row).map_err(|error| {
+                    EngineError::upstream(format!("session/list row {index}: {error}"))
+                })?;
+                if !ids.insert(session.key.id.clone()) {
+                    return Err(EngineError::upstream(format!(
+                        "session/list row {index}: duplicate session id {:?}",
+                        session.key.id
+                    )));
+                }
+                Ok(session)
+            })
+            .collect::<Result<_, _>>()?;
         tracing::info!(
             "dsh: session/list answered {} rows, {} parsed",
             items.len(),
             parsed.len()
         );
-        if !items.is_empty() && parsed.is_empty() {
-            // The shape changed, or we are reading the wrong keys. One row is
-            // enough to say which.
-            tracing::warn!("dsh: first row looked like {}", items[0]);
-        }
         let mut removed: Vec<SessionKey> = Vec::new();
         // Only the rows that changed are announced. A repeated list used to
         // re-emit every session, and a client that refreshes on `session.changed`
@@ -1057,13 +1108,8 @@ impl DshEngine {
         {
             let mut inner = self.inner();
             let bucket = inner.records.entry(session.id.clone()).or_default();
-            for record in &records {
-                if !bucket.iter().any(|cached| cached.seq == record.seq) {
-                    bucket.push_back(record.clone());
-                }
-            }
-            while bucket.len() > MAX_CACHED_RECORDS {
-                bucket.pop_front();
+            for record in records.iter().cloned() {
+                retain_cached_record(bucket, record);
             }
         }
 
@@ -1670,17 +1716,29 @@ fn prompt_turn_receipt_from(records: &[Value], request_id: &str) -> Option<Promp
     receipt
 }
 
-fn parse_session(value: &Value) -> Option<Session> {
+fn parse_session(value: &Value) -> Result<Session, &'static str> {
+    value
+        .as_object()
+        .ok_or("row must be an object")
+        .and_then(|_| {
+            value
+                .get("sessionId")
+                .or_else(|| value.get("id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or("row has no non-empty sessionId")
+        })?;
     let id = value
         .get("sessionId")
         .or_else(|| value.get("id"))
-        .and_then(Value::as_str)?;
+        .and_then(Value::as_str)
+        .expect("validated above");
     let updated_at = value
         .get("updatedAt")
         .and_then(Value::as_i64)
-        .unwrap_or_else(now_ms);
+        .ok_or("row has no integer updatedAt")?;
 
-    Some(Session {
+    Ok(Session {
         key: SessionKey::new(EngineId::Dsh, id),
         cwd: value.get("cwd").and_then(Value::as_str).map(str::to_string),
         title: value
@@ -1823,9 +1881,23 @@ impl Engine for DshEngine {
         };
         cached.extend(fetched);
         cached.sort_by_key(|record| record.seq);
-        cached.dedup_by_key(|record| record.seq);
-        let start = cached.len().saturating_sub(limit);
-        Ok(cached.split_off(start))
+        // The fetched page is the current source. The sort is stable and the
+        // cached window was extended first, so for one seq the fetched record
+        // is the later entry; keeping the last one replaces an older cached
+        // body instead of letting it win the dedup.
+        let mut merged: Vec<Record> = Vec::with_capacity(cached.len());
+        for record in cached {
+            if merged
+                .last()
+                .is_some_and(|previous| previous.seq == record.seq)
+            {
+                *merged.last_mut().expect("checked above") = record;
+            } else {
+                merged.push(record);
+            }
+        }
+        let start = merged.len().saturating_sub(limit);
+        Ok(merged.split_off(start))
     }
 
     /// Every day of activity this host has recorded, folded from the sessions it
@@ -2676,41 +2748,76 @@ impl Engine for DshEngine {
         let value = self
             .call_service("workspaceRegistry", "list", Vec::new())
             .await?;
+        if value.get("complete").and_then(Value::as_bool) == Some(false) {
+            return Err(EngineError::upstream(
+                "workspaceRegistry/list said the answer is incomplete",
+            ));
+        }
         let list = value
             .as_array()
-            .cloned()
-            .or_else(|| value.get("items").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
+            .or_else(|| value.get("items").and_then(Value::as_array))
+            .ok_or_else(|| {
+                EngineError::upstream("workspaceRegistry/list returned no workspace array")
+            })?;
 
         Ok(list
             .iter()
-            .filter_map(|workspace| {
-                let id = workspace.get("id").and_then(Value::as_str)?;
+            .enumerate()
+            .map(|(index, workspace)| {
+                let id = workspace
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        EngineError::upstream(format!(
+                            "workspaceRegistry/list row {index} has no non-empty id"
+                        ))
+                    })?;
                 let record = workspace.get("record").unwrap_or(workspace);
-                Some(Workspace {
+                let path = record
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| {
+                        EngineError::upstream(format!(
+                            "workspaceRegistry/list row {index} has no non-empty path"
+                        ))
+                    })?;
+                let session_ids = match record.get("sessionIds") {
+                    None => None,
+                    Some(Value::Array(ids)) => ids
+                        .iter()
+                        .enumerate()
+                        .map(|(id_index, id)| {
+                            id.as_str()
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_string)
+                                .ok_or_else(|| {
+                                    EngineError::upstream(format!(
+                                        "workspaceRegistry/list row {index} sessionIds[{id_index}] must be a non-empty string"
+                                    ))
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(Some)?,
+                    Some(_) => {
+                        return Err(EngineError::upstream(format!(
+                            "workspaceRegistry/list row {index} sessionIds must be an array"
+                        )))
+                    }
+                };
+                Ok(Workspace {
                     id: id.to_string(),
-                    path: record
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
+                    path: path.to_string(),
                     name: record
                         .get("title")
                         .or_else(|| record.get("name"))
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                    session_ids: record
-                        .get("sessionIds")
-                        .and_then(Value::as_array)
-                        .map(|ids| {
-                            ids.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        }),
+                    session_ids,
                 })
             })
-            .collect())
+            .collect::<Result<_, _>>()?)
     }
 
     fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
@@ -2909,6 +3016,96 @@ mod workspace_id_tests {
         assert_eq!(
             DshEngine::approval_text(&json!({ "detail": "why" }), &["reason", "detail"]),
             Some("why")
+        );
+    }
+}
+
+#[cfg(test)]
+mod cache_record_tests {
+    use super::{retain_cached_record, MAX_CACHED_RECORDS};
+    use agi_protocol::domain::{Record, RecordKind};
+    use std::collections::VecDeque;
+
+    fn record(seq: i64, text: &str) -> Record {
+        Record {
+            seq,
+            time: seq * 1_000,
+            turn: Some(1),
+            step: None,
+            kind: RecordKind::AssistantMessage,
+            text: Some(text.to_string()),
+            tool: None,
+        }
+    }
+
+    fn texts(bucket: &VecDeque<Record>) -> Vec<(i64, String)> {
+        bucket
+            .iter()
+            .map(|record| (record.seq, record.text.clone().unwrap_or_default()))
+            .collect()
+    }
+
+    #[test]
+    fn forward_appends_keep_the_page_order() {
+        let mut bucket = VecDeque::new();
+        for seq in 1..=3 {
+            retain_cached_record(&mut bucket, record(seq, "answer"));
+        }
+        assert_eq!(
+            texts(&bucket)
+                .into_iter()
+                .map(|(seq, _)| seq)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn a_same_seq_body_replaces_the_older_cached_copy() {
+        let mut bucket = VecDeque::new();
+        for seq in 1..=3 {
+            retain_cached_record(&mut bucket, record(seq, "old"));
+        }
+
+        retain_cached_record(&mut bucket, record(2, "corrected"));
+
+        assert_eq!(bucket.len(), 3, "a replacement must not add a duplicate");
+        assert_eq!(
+            texts(&bucket),
+            [
+                (1, "old".to_string()),
+                (2, "corrected".to_string()),
+                (3, "old".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_newest_seq_replacement_replaces_in_place() {
+        let mut bucket = VecDeque::new();
+        retain_cached_record(&mut bucket, record(1, "one"));
+        retain_cached_record(&mut bucket, record(2, "old tail"));
+
+        retain_cached_record(&mut bucket, record(2, "new tail"));
+
+        assert_eq!(bucket.len(), 2);
+        assert_eq!(
+            texts(&bucket),
+            [(1, "one".to_string()), (2, "new tail".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_cache_stays_bounded_from_the_oldest_end() {
+        let mut bucket = VecDeque::new();
+        for seq in 1..=(MAX_CACHED_RECORDS as i64 + 1) {
+            retain_cached_record(&mut bucket, record(seq, "answer"));
+        }
+        assert_eq!(bucket.len(), MAX_CACHED_RECORDS);
+        assert_eq!(bucket.front().map(|record| record.seq), Some(2));
+        assert_eq!(
+            bucket.back().map(|record| record.seq),
+            Some(MAX_CACHED_RECORDS as i64 + 1)
         );
     }
 }

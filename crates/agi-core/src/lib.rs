@@ -97,6 +97,14 @@ fn epoch_ms() -> i64 {
 struct Store {
     sessions: BTreeMap<SessionKey, Session>,
     records: HashMap<SessionKey, VecDeque<Record>>,
+    /// Opaque per-session history identities for callers that need to notice
+    /// a same-seq record replacement without re-reading every message.
+    ///
+    /// A random value rather than a reset-prone counter keeps comparisons safe
+    /// across Core restarts. The value is minted when a different retained
+    /// record replaces a sequence already in `records`, and later ordinary
+    /// appends leave it in place.
+    history_revisions: HashMap<SessionKey, String>,
     interactions: BTreeMap<String, Interaction>,
     /// Which engine asked for each interaction, so an answer goes to the right
     /// adapter. An interaction carries its session only when the engine had one.
@@ -2218,6 +2226,17 @@ impl Core {
             .collect()
     }
 
+    /// The opaque history revision for one session.
+    ///
+    /// Catalog readers can include this value in a row or projection comparison
+    /// so a same-seq body replacement changes the published row even when the
+    /// session summary and highest sequence did not move. `None` means Core has
+    /// not seen a same-seq replacement for the session since this process
+    /// started.
+    pub fn session_history_revision(&self, session: &SessionKey) -> Option<String> {
+        self.store_read().history_revisions.get(session).cloned()
+    }
+
     /// The desktop-only Computer Use host. A caller may start it, read its
     /// snapshot, subscribe to events, and issue host controls locally.
     #[cfg(target_os = "macos")]
@@ -2619,6 +2638,7 @@ impl Core {
                     let mut store = self.store_write();
                     store.sessions.remove(&key);
                     store.records.remove(&key);
+                    store.history_revisions.remove(&key);
                 }
                 self.bridged_turns
                     .lock()
@@ -2635,31 +2655,60 @@ impl Core {
                 }
             }
             EngineEvent::RecordAppended { session, record } => {
-                let turn_slice = {
+                let (outcome, turn_slice, current_session) = {
                     let mut store = self.store_write();
-                    let bucket = store.records.entry(session.clone()).or_default();
-                    bucket.push_back(record.clone());
-                    while bucket.len() > MAX_RECORDS {
-                        bucket.pop_front();
-                    }
-                    if record.kind == RecordKind::TurnEnd {
-                        Some((turn_records(bucket, record.turn), record.turn))
+                    let (outcome, turn_slice) = {
+                        let bucket = store.records.entry(session.clone()).or_default();
+                        let outcome = retain_record(bucket, &record);
+                        let turn_slice = if matches!(
+                            outcome,
+                            RetainedRecord::NewBody | RetainedRecord::ForwardAppend
+                        ) && record.kind == RecordKind::TurnEnd
+                        {
+                            Some((turn_records(bucket, record.turn), record.turn))
+                        } else {
+                            None
+                        };
+                        (outcome, turn_slice)
+                    };
+                    let current_session = if outcome == RetainedRecord::ReplacedBody {
+                        let _ = store
+                            .history_revisions
+                            .insert(session.clone(), uuid::Uuid::new_v4().to_string());
+                        store.sessions.get(&session).cloned()
                     } else {
                         None
-                    }
+                    };
+                    (outcome, turn_slice, current_session)
                 };
-                self.advance(&session, &record);
-                if let Some((slice, turn)) = turn_slice {
-                    // Structure settles the turn immediately, so a session never
-                    // stays stuck in "thinking" when no model is configured. A
-                    // model verdict can correct it a moment later; an agreeing
-                    // verdict sends nothing.
-                    let facts = self.facts_for(&session, turn.unwrap_or(0), &slice);
-                    self.capture_dataset_turn(&session, &facts, &slice);
-                    self.settle(&session, &facts, None);
-                    self.judge_turn(session.clone(), turn, slice);
+                match outcome {
+                    RetainedRecord::Duplicate => {}
+                    RetainedRecord::ReplacedBody => {
+                        // The canonical body changed, but this is not a new
+                        // append. Re-running state, dataset and settlement work
+                        // here would make one engine record look like two turns.
+                        self.publish(ApiEvent::RecordAppended { session, record });
+                        if let Some(session) = current_session {
+                            // Existing clients already treat this event as the
+                            // signal to rediscover a session row.
+                            self.publish(ApiEvent::SessionUpdated { session });
+                        }
+                    }
+                    RetainedRecord::NewBody | RetainedRecord::ForwardAppend => {
+                        self.advance(&session, &record);
+                        if let Some((slice, turn)) = turn_slice {
+                            // Structure settles the turn immediately, so a session never
+                            // stays stuck in "thinking" when no model is configured. A
+                            // model verdict can correct it a moment later; an agreeing
+                            // verdict sends nothing.
+                            let facts = self.facts_for(&session, turn.unwrap_or(0), &slice);
+                            self.capture_dataset_turn(&session, &facts, &slice);
+                            self.settle(&session, &facts, None);
+                            self.judge_turn(session.clone(), turn, slice);
+                        }
+                        self.publish(ApiEvent::RecordAppended { session, record });
+                    }
                 }
-                self.publish(ApiEvent::RecordAppended { session, record });
             }
             EngineEvent::InteractionRequested(interaction) => {
                 {
@@ -4466,6 +4515,192 @@ mod tests {
     }
 
     #[test]
+    fn an_identical_retained_record_does_not_create_another_history_revision() {
+        let core = Core::new(Vec::new());
+        let key = SessionKey::new(EngineId::Dsh, "s-history-duplicate");
+        let first = record(1, 1, RecordKind::AssistantMessage, Some("one"));
+
+        core.on_engine_event(
+            EngineId::Dsh,
+            EngineEvent::RecordAppended {
+                session: key.clone(),
+                record: first.clone(),
+            },
+        );
+        assert!(
+            core.session_history_revision(&key).is_none(),
+            "an ordinary first append is not a replacement signal"
+        );
+
+        core.on_engine_event(
+            EngineId::Dsh,
+            EngineEvent::RecordAppended {
+                session: key.clone(),
+                record: first,
+            },
+        );
+
+        assert!(core.session_history_revision(&key).is_none());
+        let store = core.store_read();
+        assert_eq!(store.records.get(&key).unwrap().len(), 1);
+        assert_eq!(
+            store.records.get(&key).unwrap()[0].text.as_deref(),
+            Some("one")
+        );
+    }
+
+    #[test]
+    fn history_revision_replacement_updates_the_body_without_replaying_append_effects() {
+        let core = Core::new(Vec::new());
+        let key = SessionKey::new(EngineId::Dsh, "s-history-replacement");
+        let first = record(1, 1, RecordKind::AssistantMessage, Some("old"));
+        core.on_engine_event(
+            EngineId::Dsh,
+            EngineEvent::RecordAppended {
+                session: key.clone(),
+                record: first,
+            },
+        );
+        let current = Session::bare(key.clone(), 1);
+        core.on_engine_event(EngineId::Dsh, EngineEvent::SessionUpdated(current.clone()));
+        let mut events = core.subscribe();
+        let streamed_before = core.stream_of(&key).unwrap();
+
+        let replacement = record(1, 1, RecordKind::AssistantMessage, Some("corrected"));
+        core.on_engine_event(
+            EngineId::Dsh,
+            EngineEvent::RecordAppended {
+                session: key.clone(),
+                record: replacement.clone(),
+            },
+        );
+
+        assert!(core.session_history_revision(&key).is_some());
+        match events.try_recv().expect("the replacement record event") {
+            ApiEvent::RecordAppended {
+                session: event_session,
+                record: event_record,
+            } => {
+                assert_eq!(event_session, key);
+                assert_eq!(event_record, replacement);
+            }
+            other => panic!("unexpected replacement event: {other:?}"),
+        }
+        match events.try_recv().expect("the replacement session event") {
+            ApiEvent::SessionUpdated { session } => assert_eq!(session, current),
+            other => panic!("unexpected replacement event: {other:?}"),
+        }
+        let store = core.store_read();
+        let retained = store.records.get(&key).unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(&retained[0], &replacement);
+        drop(store);
+        assert_eq!(
+            core.stream_of(&key).unwrap(),
+            streamed_before,
+            "replacement changed canonical storage, not the live append journal"
+        );
+    }
+
+    #[test]
+    fn ordinary_appends_do_not_mint_a_history_revision_until_a_replacement() {
+        let core = Core::new(Vec::new());
+        let key = SessionKey::new(EngineId::Dsh, "s-history-append");
+        core.on_engine_event(
+            EngineId::Dsh,
+            EngineEvent::RecordAppended {
+                session: key.clone(),
+                record: record(1, 1, RecordKind::AssistantMessage, Some("one")),
+            },
+        );
+        assert!(core.session_history_revision(&key).is_none());
+
+        core.on_engine_event(
+            EngineId::Dsh,
+            EngineEvent::RecordAppended {
+                session: key.clone(),
+                record: record(2, 1, RecordKind::AssistantMessage, Some("two")),
+            },
+        );
+        assert!(core.session_history_revision(&key).is_none());
+
+        core.on_engine_event(
+            EngineId::Dsh,
+            EngineEvent::RecordAppended {
+                session: key.clone(),
+                record: record(2, 1, RecordKind::AssistantMessage, Some("two corrected")),
+            },
+        );
+        let revision = core
+            .session_history_revision(&key)
+            .expect("a replacement mints the first revision");
+        core.on_engine_event(
+            EngineId::Dsh,
+            EngineEvent::RecordAppended {
+                session: key.clone(),
+                record: record(3, 1, RecordKind::AssistantMessage, Some("three")),
+            },
+        );
+
+        assert_eq!(core.session_history_revision(&key), Some(revision));
+        assert_eq!(core.store_read().records.get(&key).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn history_revisions_do_not_repeat_across_core_lifetimes() {
+        let key = SessionKey::new(EngineId::Dsh, "s-history-restart");
+        let first = record(1, 1, RecordKind::AssistantMessage, Some("same"));
+        let one = Core::new(Vec::new());
+        let two = Core::new(Vec::new());
+        for core in [&one, &two] {
+            core.on_engine_event(
+                EngineId::Dsh,
+                EngineEvent::RecordAppended {
+                    session: key.clone(),
+                    record: first.clone(),
+                },
+            );
+            core.on_engine_event(
+                EngineId::Dsh,
+                EngineEvent::RecordAppended {
+                    session: key.clone(),
+                    record: record(1, 1, RecordKind::AssistantMessage, Some("changed")),
+                },
+            );
+        }
+
+        let first = one.session_history_revision(&key).unwrap();
+        let second = two.session_history_revision(&key).unwrap();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn removing_a_session_retires_its_history_revision() {
+        let core = Core::new(Vec::new());
+        let key = SessionKey::new(EngineId::Dsh, "s-history-removed");
+        core.on_engine_event(
+            EngineId::Dsh,
+            EngineEvent::RecordAppended {
+                session: key.clone(),
+                record: record(1, 1, RecordKind::AssistantMessage, Some("gone")),
+            },
+        );
+        core.on_engine_event(
+            EngineId::Dsh,
+            EngineEvent::RecordAppended {
+                session: key.clone(),
+                record: record(1, 1, RecordKind::AssistantMessage, Some("gone corrected")),
+            },
+        );
+        assert!(core.session_history_revision(&key).is_some());
+
+        core.on_engine_event(EngineId::Dsh, EngineEvent::SessionRemoved(key.clone()));
+
+        assert!(core.session_history_revision(&key).is_none());
+        assert!(!core.store_read().records.contains_key(&key));
+    }
+
+    #[test]
     fn the_lamp_is_bridged_even_with_no_turn_running() {
         let core = Core::new(vec![
             Fake::new(EngineId::Codex, Vec::new(), None) as Arc<dyn Engine>
@@ -5356,6 +5591,59 @@ fn turn_records(bucket: &VecDeque<Record>, turn: Option<u32>) -> Vec<Record> {
     }
     out.reverse();
     out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetainedRecord {
+    NewBody,
+    ForwardAppend,
+    Duplicate,
+    ReplacedBody,
+}
+
+/// Retain one incoming record with the same bounded shape Core has always used.
+///
+/// The normal forward append stays O(1). Duplicates and same-seq replacements
+/// need a backward lookup because an engine may revise an older retained item.
+/// A sequence that has fallen out of the window is indistinguishable from a new
+/// item here, so it follows the append path.
+fn retain_record(bucket: &mut VecDeque<Record>, incoming: &Record) -> RetainedRecord {
+    let outcome = match bucket.back() {
+        None => {
+            bucket.push_back(incoming.clone());
+            RetainedRecord::NewBody
+        }
+        Some(last) if incoming.seq > last.seq => {
+            bucket.push_back(incoming.clone());
+            RetainedRecord::ForwardAppend
+        }
+        Some(last) if incoming.seq == last.seq => {
+            if last == incoming {
+                return RetainedRecord::Duplicate;
+            }
+            *bucket.back_mut().expect("matched the back record") = incoming.clone();
+            return RetainedRecord::ReplacedBody;
+        }
+        Some(_) => match bucket
+            .iter_mut()
+            .rev()
+            .find(|stored| stored.seq == incoming.seq)
+        {
+            Some(stored) if stored == incoming => return RetainedRecord::Duplicate,
+            Some(stored) => {
+                *stored = incoming.clone();
+                return RetainedRecord::ReplacedBody;
+            }
+            None => {
+                bucket.push_back(incoming.clone());
+                RetainedRecord::NewBody
+            }
+        },
+    };
+    while bucket.len() > MAX_RECORDS {
+        bucket.pop_front();
+    }
+    outcome
 }
 
 /// The newest turn in `records` that actually finished, with the records of that

@@ -35,7 +35,7 @@ use agi_core::Core;
 use agi_engine::{EngineError, PromptMode, PromptTurnObservation, MAX_SLICE_BYTES};
 use agi_engine::{FrozenPromptSettings, PromptEngineTurnReceipt, PromptTurnReceipt};
 use agi_protocol::domain::{
-    AttachmentKind, Balance, InteractionKind, RecordKind, SessionKey, Wallet,
+    AttachmentKind, Balance, InteractionKind, RecordKind, Session, SessionKey, Wallet,
 };
 use agi_protocol::engine::{EngineId, ReadCapabilities, ReadCapability};
 use agi_protocol::settings::SessionSettingsConfiguration;
@@ -50,6 +50,7 @@ use futures_util::{future::join_all, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 
+use crate::catalog::{CatalogProjection, CatalogResult, CatalogScope, SessionCatalog};
 use crate::frames::{
     envelope_seq, record_to_envelope, trim_page_bytes, ClientFrame, ErrorCode, Hello, ServerFrame,
     SessionRow, SessionRowContext, WelcomeInput, HTTP_PREFIX, PAGE_BYTES_MAX, PROTOCOL_VERSION,
@@ -145,6 +146,7 @@ pub struct MizarServer {
     /// Durable phone-originated operation keys, beside the device roster.
     operations: Arc<OperationService>,
     sessions: Arc<SessionService>,
+    catalog: SessionCatalog,
 }
 
 /// Where the direct path listens, and the name a phone dials it by.
@@ -295,11 +297,21 @@ fn bootstrap_read_method_allowed(device: &Device, method: &str) -> bool {
         method,
         "host.info"
             | "session.list"
+            | "session.catalog"
             | "workspace.list"
             | "usage.overview"
             | "model.catalog"
             | "permissions.catalog"
     )
+}
+
+/// Whether a catalog read depends on DSH's live directory.
+///
+/// An unscoped phone still sees Claude and Codex on a machine where DSH was
+/// never configured. Only an explicit DSH scope or a hosted, configured DSH can
+/// make DSH availability a completeness requirement.
+fn catalog_requires_dsh(scope: Option<EngineId>, hosted: bool, configured: bool) -> bool {
+    scope == Some(EngineId::Dsh) || (scope.is_none() && hosted && configured)
 }
 
 impl agi_core::DeviceStatusSource for MizarServer {
@@ -789,6 +801,7 @@ impl MizarServer {
             stash: Mutex::new(None),
             operations: Arc::new(OperationService::new(operation_path)),
             sessions: Arc::new(SessionService::new(settings_path)),
+            catalog: SessionCatalog::default(),
         })
     }
 
@@ -1879,6 +1892,7 @@ impl MizarServer {
                 // current build whenever no session happened to support it.
                 capabilities.push("ios.bootstrap.v1");
                 capabilities.push("agent.capabilities.v1");
+                capabilities.push("session.catalog.v1");
                 capabilities.push("session.settings.v1");
                 capabilities.push("session.queue.v1");
                 if operations_ready
@@ -1947,40 +1961,199 @@ impl MizarServer {
                         Self::in_scope(effective_scope, &session.key)
                             && self.peer_owns(device, &session.key)
                     })
-                    .map(|session| SessionRow {
-                        session_id: session.key.to_string(),
-                        updated_at: session.updated_at,
-                        turn_started_at: activity
-                            .rows
-                            .iter()
-                            .find(|row| row.session_id == session.key.to_string())
-                            .map(|row| row.running_since),
-                        running: session.running,
-                        blank: session.title.is_none() && session.turns == 0,
-                        agent_available: true,
-                        cwd: session.cwd.clone(),
-                        parent_session_id: session.parent.clone(),
-                        origin: session.origin.clone(),
-                        engine: session.key.engine.as_str().to_string(),
-                        source: session.source.clone(),
-                        // The three fields the phone used to fetch one
-                        // `session.stats` call per row for. They are already in
-                        // this snapshot, so carrying them here turns a
-                        // round-trip-per-session into bytes on a frame the
-                        // phone was reading anyway.
-                        title: session.title.clone(),
-                        model: session.model.clone(),
-                        // The wire shape, not the domain struct: the phone
-                        // decodes `pressureTokens`, the domain type calls the
-                        // same number `used`.
-                        context: session.context.map(|pressure| SessionRowContext {
-                            window: pressure.window,
-                            pressure_tokens: pressure.used,
-                            percent: pressure.percent.round().clamp(0.0, 100.0) as u64,
-                        }),
-                    })
+                    .map(|session| session_row(session, &activity.rows, None))
                     .collect();
                 ServerFrame::ok(id, json!({ "items": items }))
+            }
+
+            // An incremental directory for clients that can retain cursors.
+            // The old full methods stay below, byte-for-byte compatible, so a
+            // phone that has not learned this method keeps working.
+            "session.catalog" => {
+                // An omitted payload is the same fresh read as `{}`: the
+                // method only takes an optional cursor, so a phone that has
+                // nothing to resume sends no object at all. Null is its wire
+                // spelling for an omitted payload. Anything else is a client
+                // bug and stays rejected.
+                let cursor = match &frame.payload {
+                    Value::Null => None,
+                    Value::Object(payload) => match payload.get("cursor") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(cursor)) if !cursor.is_empty() => Some(cursor.as_str()),
+                        Some(_) => {
+                            return ServerFrame::error(
+                                Some(id),
+                                ErrorCode::MalformedFrame,
+                                "session.catalog cursor must be a non-empty string",
+                            )
+                        }
+                    },
+                    _ => {
+                        return ServerFrame::error(
+                            Some(id),
+                            ErrorCode::MalformedFrame,
+                            "session.catalog payload must be an object or null",
+                        )
+                    }
+                };
+                let stamped_scope = self.catalog_scope(device, scope);
+                let ticket = self.catalog.begin(&stamped_scope);
+                let effective_scope = stamped_scope.engine;
+
+                let mut complete = true;
+                for engine_id in Self::visible_engines(effective_scope) {
+                    let Some(engine) = self.core.engine(engine_id) else {
+                        complete &= effective_scope != Some(engine_id);
+                        continue;
+                    };
+                    let status = self.core.status_of(engine_id);
+                    let configured = status.as_ref().is_some_and(|status| status.configured);
+                    let connected = engine.status().0;
+                    let explicitly_scoped = effective_scope == Some(engine_id);
+                    if explicitly_scoped && !connected {
+                        complete = false;
+                    }
+                    if engine_id == EngineId::Dsh
+                        && !connected
+                        && (explicitly_scoped || (effective_scope.is_none() && configured))
+                    {
+                        complete = false;
+                    }
+                }
+                let refresh_dsh = catalog_requires_dsh(
+                    effective_scope,
+                    self.core.engine(EngineId::Dsh).is_some(),
+                    self.core
+                        .status_of(EngineId::Dsh)
+                        .is_some_and(|status| status.configured),
+                );
+                if refresh_dsh {
+                    complete &= self.core.refresh_sessions(EngineId::Dsh).await;
+                }
+                if !complete {
+                    return ServerFrame::ok(
+                        id,
+                        serde_json::to_value(CatalogResult::incomplete()).unwrap(),
+                    );
+                }
+
+                let activity = self.current_card().unwrap_or_default();
+                let snapshot = self.core.snapshot();
+                let sessions: Vec<Value> = snapshot
+                    .sessions
+                    .iter()
+                    .filter(|session| {
+                        Self::in_scope(effective_scope, &session.key)
+                            && self.peer_owns(device, &session.key)
+                    })
+                    .filter_map(|session| {
+                        // A catalog row builds from projections only and never
+                        // reads a transcript body, so there is nothing to pair a
+                        // before/after read against: publish the one Core
+                        // retained token this row construction observes. A
+                        // staged `session.messages` validates its own token.
+                        let revision = self.core.session_history_revision(&session.key);
+                        let row = session_row(session, &activity.rows, revision);
+                        serde_json::to_value(row).ok()
+                    })
+                    .collect();
+                let visible_session_ids: std::collections::HashSet<String> = sessions
+                    .iter()
+                    .filter_map(|row| row.get("sessionId").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect();
+
+                let peer = Self::peer_key(device).is_some();
+                let (workspaces, workspace_scanned_at) = if let Some((workspaces, scanned_at)) =
+                    self.catalog.reusable_workspaces(
+                        &stamped_scope,
+                        cursor,
+                        &sessions,
+                        Duration::from_secs(15),
+                    ) {
+                    (workspaces, scanned_at)
+                } else {
+                    let mut workspaces = Vec::new();
+                    for engine_id in Self::visible_engines(effective_scope) {
+                        let Some(engine) = self.core.engine(engine_id) else {
+                            continue;
+                        };
+                        if effective_scope.is_none()
+                            && !self
+                                .core
+                                .status_of(engine_id)
+                                .is_some_and(|status| status.configured)
+                        {
+                            continue;
+                        }
+                        match engine.workspaces().await {
+                            Ok(spaces) => {
+                                for (index, space) in spaces.into_iter().enumerate() {
+                                    let mut row = workspace_row(engine_id, index, space);
+                                    if peer {
+                                        if let Some(ids) =
+                                            row.get_mut("sessionIds").and_then(Value::as_array_mut)
+                                        {
+                                            ids.retain(|id| {
+                                                id.as_str().is_some_and(|id| {
+                                                    visible_session_ids.contains(id)
+                                                })
+                                            });
+                                        }
+                                    }
+                                    workspaces.push(row);
+                                }
+                            }
+                            Err(error) if error.code() == "UNSUPPORTED" => {}
+                            Err(_) => {
+                                return ServerFrame::ok(
+                                    id,
+                                    serde_json::to_value(CatalogResult::incomplete()).unwrap(),
+                                )
+                            }
+                        }
+                    }
+                    if peer && !self.core.remote_prefs().allow_all_workspaces {
+                        let allowed = self.core.remote_prefs().workspaces;
+                        workspaces.retain(|row| {
+                            row.get("path").and_then(Value::as_str).is_some_and(|path| {
+                                allowed.iter().any(|candidate| {
+                                    candidate.trim_end_matches('/') == path.trim_end_matches('/')
+                                })
+                            })
+                        });
+                    }
+                    (workspaces, Instant::now())
+                };
+
+                if !self.catalog_scope_is_current(device, effective_scope, &stamped_scope) {
+                    return ServerFrame::ok(
+                        id,
+                        serde_json::to_value(CatalogResult::incomplete()).unwrap(),
+                    );
+                }
+
+                let projection = match CatalogProjection::new(sessions, workspaces) {
+                    Ok(projection) => projection,
+                    Err(message) => {
+                        return ServerFrame::error(Some(id), ErrorCode::Internal, message)
+                    }
+                };
+                let result = self.catalog.commit(
+                    &stamped_scope,
+                    ticket,
+                    cursor,
+                    projection,
+                    workspace_scanned_at,
+                );
+                match serde_json::to_value(result) {
+                    Ok(value) => ServerFrame::ok(id, value),
+                    Err(error) => ServerFrame::error(
+                        Some(id),
+                        ErrorCode::Internal,
+                        format!("could not encode session.catalog: {error}"),
+                    ),
+                }
             }
 
             "session.messages" => {
@@ -2044,6 +2217,11 @@ impl MizarServer {
                     })
                     .unwrap_or(Value::Null);
 
+                // Read the body token before the page so a same-seq replacement
+                // that lands during the read can be detected. It is not part
+                // of the page and must not turn an unchanged read into a
+                // different answer.
+                let revision_before = self.core.session_history_revision(&key);
                 match engine.records(&key, limit, before).await {
                     Ok(mut records) => {
                         // The snapshot's context is folded from the projections
@@ -2140,24 +2318,36 @@ impl MizarServer {
                                 "mizar: trimmed {trimmed} record(s) from a {key} page to fit one frame"
                             );
                         }
-                        ServerFrame::ok(
-                            id,
-                            json!({
-                                "sessionId": key.to_string(),
-                                "asOfSeq": as_of,
-                                "oldestRawSeq": oldest_raw,
-                                "records": records_out,
-                                // A delta page is not the head of history:
-                                // whether older records exist is a fact the
-                                // phone's own backfill already tracks, and
-                                // overwriting it here made every incremental
-                                // sync claim there was more to fetch.
-                                "hasMore": !delta && (page_was_full || trimmed > 0),
-                                // The phone merges this into its cached usage frame;
-                                // `null` means "this host cannot say", not zero.
-                                "context": context,
-                            }),
-                        )
+                        // A same-seq body replacement adds no record, so the
+                        // page above cannot show it on its own. Publish the
+                        // token only when it was known before the read and
+                        // still names the same body after the successful stage;
+                        // a token that moved mid-read is not a claim about this
+                        // page. Absence is "unknown", never "unchanged".
+                        let revision_after = self.core.session_history_revision(&key);
+                        let content_revision = match (&revision_before, &revision_after) {
+                            (Some(before), Some(after)) if before == after => Some(after.clone()),
+                            _ => None,
+                        };
+                        let mut result = json!({
+                            "sessionId": key.to_string(),
+                            "asOfSeq": as_of,
+                            "oldestRawSeq": oldest_raw,
+                            "records": records_out,
+                            // A delta page is not the head of history:
+                            // whether older records exist is a fact the
+                            // phone's own backfill already tracks, and
+                            // overwriting it here made every incremental
+                            // sync claim there was more to fetch.
+                            "hasMore": !delta && (page_was_full || trimmed > 0),
+                            // The phone merges this into its cached usage frame;
+                            // `null` means "this host cannot say", not zero.
+                            "context": context,
+                        });
+                        if let Some(revision) = content_revision {
+                            result["contentRevision"] = json!(revision);
+                        }
+                        ServerFrame::ok(id, result)
                     }
                     Err(error) => ServerFrame::error(
                         Some(id),
@@ -2486,44 +2676,7 @@ impl MizarServer {
                     match engine.workspaces().await {
                         Ok(spaces) => {
                             for (index, space) in spaces.into_iter().enumerate() {
-                                // Prefixed so two engines cannot collide, and
-                                // stable across restarts.
-                                let local = if space.id.is_empty() {
-                                    index.to_string()
-                                } else {
-                                    space.id.clone()
-                                };
-                                let title = space
-                                    .name
-                                    .filter(|name| !name.is_empty())
-                                    .or_else(|| {
-                                        space
-                                            .path
-                                            .rsplit('/')
-                                            .find(|part| !part.is_empty())
-                                            .map(str::to_string)
-                                    })
-                                    .unwrap_or_else(|| space.path.clone());
-                                // The phone compares these against the ids
-                                // `session.list` gave it, which carry the
-                                // engine prefix. Sending the registry's bare
-                                // ids is what makes every session look
-                                // unassigned on the other side.
-                                let mut row = json!({
-                                    "workspaceId": format!("{}:{local}", engine_id.as_str()),
-                                    "path": space.path,
-                                    "title": title,
-                                    // Which agent this folder belongs to. The id
-                                    // already says so, but a phone that wants to
-                                    // label a row (or an unscoped connection
-                                    // that draws all three) should not have to
-                                    // parse an id to find out.
-                                    "engine": engine_id.as_str(),
-                                });
-                                if let Some(ids) = membership(engine_id, space.session_ids) {
-                                    row["sessionIds"] = json!(ids);
-                                }
-                                items.push(row);
+                                items.push(workspace_row(engine_id, index, space));
                             }
                         }
                         // An engine that cannot answer is not an engine with no
@@ -5763,6 +5916,47 @@ impl MizarServer {
             .is_some_and(|sessions| sessions.contains(&key.to_string()))
     }
 
+    /// The cursor namespace for one authenticated connection.
+    ///
+    /// A peer's namespace includes its current remote permission set. Revoking
+    /// the device changes the token identity, and changing which workspaces the
+    /// peer may use changes this subject even if the same token reconnects.
+    fn catalog_scope(
+        &self,
+        device: &crate::store::Device,
+        engine: Option<EngineId>,
+    ) -> CatalogScope {
+        let mut subject = format!("{:?}:{}", device.access, device.id);
+        if let Some(peer) = Self::peer_key(device) {
+            let prefs = self.core.remote_prefs();
+            subject.push_str(&format!(
+                "|peer:{peer}|enabled:{}|lan:{}|wan:{}|all:{}|blocked:{}|workspaces:{}",
+                prefs.enabled,
+                prefs.allow_lan,
+                prefs.allow_wan,
+                prefs.allow_all_workspaces,
+                prefs.blocked.join("\u{1f}"),
+                prefs.workspaces.join("\u{1f}")
+            ));
+        }
+        CatalogScope { engine, subject }
+    }
+
+    /// Authorization can move while a large workspace read is in flight.
+    fn catalog_scope_is_current(
+        &self,
+        device: &crate::store::Device,
+        engine: Option<EngineId>,
+        stamped: &CatalogScope,
+    ) -> bool {
+        let live = self
+            .store
+            .devices()
+            .iter()
+            .any(|candidate| candidate.id == device.id && candidate.is_live());
+        live && self.catalog_scope(device, engine) == *stamped
+    }
+
     /// Remember one session a peer created.
     pub fn load_peer_sessions(&self, path: std::path::PathBuf) {
         let sessions = std::fs::read_to_string(&path)
@@ -5857,6 +6051,73 @@ fn developer_relay_pins(developer: Option<&str>, requested: &str) -> bool {
         return false;
     };
     developer.trim_end_matches('/') != requested.trim_end_matches('/')
+}
+
+/// One phone-facing session row.
+///
+/// Both the legacy full list and the incremental catalog use this function so
+/// a cursor delta cannot drift from the complete method's field semantics.
+/// `content_revision` is only set by the catalog: the legacy method keeps its
+/// exact wire shape.
+fn session_row(
+    session: &Session,
+    activity: &[crate::activity::Row],
+    content_revision: Option<String>,
+) -> SessionRow {
+    SessionRow {
+        session_id: session.key.to_string(),
+        updated_at: session.updated_at,
+        turn_started_at: activity
+            .iter()
+            .find(|row| row.session_id == session.key.to_string())
+            .map(|row| row.running_since),
+        running: session.running,
+        blank: session.title.is_none() && session.turns == 0,
+        agent_available: true,
+        cwd: session.cwd.clone(),
+        parent_session_id: session.parent.clone(),
+        origin: session.origin.clone(),
+        engine: session.key.engine.as_str().to_string(),
+        source: session.source.clone(),
+        title: session.title.clone(),
+        model: session.model.clone(),
+        context: session.context.map(|pressure| SessionRowContext {
+            window: pressure.window,
+            pressure_tokens: pressure.used,
+            percent: pressure.percent.round().clamp(0.0, 100.0) as u64,
+        }),
+        content_revision,
+    }
+}
+
+/// One phone-facing workspace row, including DSH's membership ids.
+fn workspace_row(engine: EngineId, index: usize, space: agi_protocol::domain::Workspace) -> Value {
+    let local = if space.id.is_empty() {
+        index.to_string()
+    } else {
+        space.id.clone()
+    };
+    let title = space
+        .name
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            space
+                .path
+                .rsplit('/')
+                .find(|part| !part.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| space.path.clone());
+    let mut row = json!({
+        "workspaceId": format!("{}:{local}", engine.as_str()),
+        "path": space.path,
+        "title": title,
+        "engine": engine.as_str(),
+    });
+    if let Some(ids) = membership(engine, space.session_ids) {
+        row["sessionIds"] = json!(ids);
+    }
+    row
 }
 
 /// Membership spelled the way the session list spells ids.
@@ -7446,7 +7707,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bootstrap_read_allowlist_is_exactly_host_info_and_five_scoped_reads() {
+    fn an_unconfigured_dsh_does_not_gate_an_unscoped_catalog() {
+        assert!(!catalog_requires_dsh(None, false, false));
+        assert!(!catalog_requires_dsh(None, true, false));
+        assert!(catalog_requires_dsh(None, true, true));
+        assert!(catalog_requires_dsh(Some(EngineId::Dsh), false, false));
+        assert!(!catalog_requires_dsh(Some(EngineId::Codex), true, true));
+    }
+
+    #[test]
+    fn bootstrap_read_allowlist_is_exactly_the_scoped_reads() {
         let dir = tempfile::tempdir().unwrap();
         let store = DeviceStore::open(dir.path().join("devices.json"), "host").unwrap();
         let full = store
@@ -7460,6 +7730,7 @@ mod tests {
         for method in [
             "host.info",
             "session.list",
+            "session.catalog",
             "workspace.list",
             "usage.overview",
             "model.catalog",
@@ -7494,6 +7765,7 @@ mod tests {
         assert!(bootstrap_read_method_allowed(&device, "host.info"));
         for method in [
             "session.list",
+            "session.catalog",
             "workspace.list",
             "usage.overview",
             "model.catalog",
