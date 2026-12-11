@@ -1477,7 +1477,12 @@ impl MizarServer {
                                     // used to leave the island up until the app was
                                     // opened; the session list's running flag is the
                                     // durable second source.
-                                    server.finish_card(&mut tracker, &session.key, true, "completed").await;
+                                    if !server
+                                        .finish_card(&mut tracker, &session.key, true, "completed")
+                                        .await
+                                    {
+                                        retry = true;
+                                    }
                                     continue;
                                 }
                                 if let Some(card) = server.current_card() {
@@ -1492,7 +1497,12 @@ impl MizarServer {
                                 // An archived or vanished session: take it off the
                                 // card, but "a turn finished" would be a claim
                                 // nobody made.
-                                server.finish_card(&mut tracker, &session, false, "completed").await;
+                                if !server
+                                    .finish_card(&mut tracker, &session, false, "completed")
+                                    .await
+                                {
+                                    retry = true;
+                                }
                             }
                             Ok(agi_protocol::api::ApiEvent::InteractionRequested { interaction: _ }) => {
                                 if let Some(card) = server.current_card() {
@@ -1524,7 +1534,12 @@ impl MizarServer {
                                 } else {
                                     "interrupted"
                                 };
-                                server.finish_card(&mut tracker, &session, true, reason).await;
+                                if !server
+                                    .finish_card(&mut tracker, &session, true, reason)
+                                    .await
+                                {
+                                    retry = true;
+                                }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(_) => return,
@@ -5727,8 +5742,13 @@ impl MizarServer {
                 // `sent` is the relay's APNs tally. A start whose transport
                 // failed is not a card; keep it eligible for the activity
                 // loop's periodic retry rather than waiting for the next turn.
-                answer.get("sent").and_then(Value::as_u64).unwrap_or(0) > 0
-                    || answer.get("failed").and_then(Value::as_u64) == Some(0)
+                // `dropped` matters too: an end addressed to a retired activity
+                // token is dropped, and treating that as success is how a card
+                // stayed on the Lock Screen with no further request to fix it.
+                let sent = answer.get("sent").and_then(Value::as_u64).unwrap_or(0);
+                let failed = answer.get("failed").and_then(Value::as_u64);
+                let dropped = answer.get("dropped").and_then(Value::as_u64).unwrap_or(0);
+                sent > 0 || (failed == Some(0) && dropped == 0)
             }
             Err(error) => {
                 // A phone that cannot be reached is a worse app, not a broken host.
@@ -5748,28 +5768,28 @@ impl MizarServer {
     ///   - tracker: the card being edited.
     ///   - session: the session whose turn ended.
     ///   - tell: whether to send the notification at all.
+    /// - Returns: whether the updated card reached the relay. A caller that gets
+    ///   `false` must keep `retry` set: the activity loop's next reconciliation
+    ///   is then the second publication, and the relay's end is not lost to one
+    ///   failed request. With no card to publish (the tracker never knew the
+    ///   session) this is `true`: there is nothing left to retry.
     async fn finish_card(
         &self,
         tracker: &mut crate::activity::Tracker,
         session: &SessionKey,
         tell: bool,
         reason: &str,
-    ) {
+    ) -> bool {
         let title = tracker.title_of(session).unwrap_or_default();
         let Some(card) = tracker.finished(session) else {
-            return;
+            return true;
         };
-        if card.is_empty() {
-            self.publish_card(&card).await;
-            if tell {
-                self.publish_turn_end(session, &title, true, reason).await;
-            }
-            return;
-        }
-        self.publish_card(&card).await;
+        let published = self.publish_card(&card).await;
         if tell {
-            self.publish_turn_end(session, &title, false, reason).await;
+            self.publish_turn_end(session, &title, card.is_empty(), reason)
+                .await;
         }
+        published
     }
 
     /// One turn-end notification, and the end of the card when nothing is left.

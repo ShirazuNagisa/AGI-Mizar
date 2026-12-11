@@ -44,6 +44,11 @@ fn requests_to(seen: &Arc<Mutex<Vec<Received>>>, path: &str) -> Vec<Received> {
 
 /// A relay that records what it is told and answers `{"ok":true}`.
 async fn fake_relay() -> (String, Arc<Mutex<Vec<Received>>>) {
+    fake_relay_answering(r#"{"ok":true}"#).await
+}
+
+/// The same relay, answering an outcome a test needs to inspect.
+async fn fake_relay_answering(answer: &'static str) -> (String, Arc<Mutex<Vec<Received>>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -88,9 +93,11 @@ async fn fake_relay() -> (String, Arc<Mutex<Vec<Received>>>) {
                 let body = serde_json::from_slice::<Value>(&buffer[head_end..head_end + length])
                     .unwrap_or(Value::Null);
                 recorded.lock().unwrap().push(Received { path, body });
-                let _ = socket
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
-                    .await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
                 let _ = socket.flush().await;
             });
         }
@@ -174,6 +181,23 @@ async fn a_running_session_becomes_a_card_the_relay_can_start() {
     assert!(body["exceptDeviceIds"]
         .as_array()
         .is_some_and(Vec::is_empty));
+}
+
+#[tokio::test]
+async fn a_dropped_end_is_not_a_delivered_card() {
+    // An end addressed to a retired activity token comes back as `dropped`.
+    // Treating that as success is how a finished card stayed on the Lock
+    // Screen: the activity loop had no reason to publish the empty card again.
+    let (server, _store, _dir) = start().await;
+    let (base, _seen) =
+        fake_relay_answering(r#"{"ok":true,"sent":0,"failed":0,"dropped":1}"#).await;
+    server.attach_relay(RelayClient::new(base, "a-tunnel-token", 1));
+
+    assert!(
+        !server
+            .publish_card_for_tests(&activity::Card::default())
+            .await
+    );
 }
 
 #[tokio::test]
